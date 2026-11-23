@@ -4,11 +4,104 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Factorio Server Manager</title>
+  <style>
+    body { font-family: sans-serif; margin: 2rem auto; max-width: 90rem; padding: 0 1rem; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #bbb; padding: .5rem; text-align: left; vertical-align: top; }
+    th { background: #eee; }
+    .table-container { overflow-x: auto; }
+    .error { color: #a00000; }
+    ul { margin: 0; padding-left: 1.2rem; }
+  </style>
 </head>
 <body>
   <main>
     <h1>Factorio Server Manager</h1>
-    <p>Project skeleton: server discovery and management are not implemented yet.</p>
+    <p>Read-only discovery. Adoption and controls are not implemented yet.</p>
+    <p>Only containers configured with the official Factorio image name are shown.
+      An image name alone does not establish compatibility or ownership.</p>
+    <button id="refresh" type="button">Refresh</button>
+    <p id="status" role="status" aria-live="polite">Loading servers...</p>
+    <div class="table-container">
+      <table>
+        <thead>
+          <tr><th>Server</th><th>Image / version</th><th>State / health</th>
+            <th>Restart policy</th><th>Network / ports</th><th>Mounts</th></tr>
+        </thead>
+        <tbody id="servers"></tbody>
+      </table>
+    </div>
   </main>
+  <script>
+    const status = document.getElementById('status');
+    const table = document.getElementById('servers');
+    const refresh = document.getElementById('refresh');
+    let loading = false;
+
+    function cell(row, value) {
+      const element = row.insertCell();
+      element.textContent = value;
+      return element;
+    }
+
+    function listCell(row, values) {
+      const element = row.insertCell();
+      if (values.length === 0) {
+        element.textContent = 'None';
+        return;
+      }
+      const list = document.createElement('ul');
+      for (const value of values) {
+        const item = document.createElement('li');
+        item.textContent = value;
+        list.append(item);
+      }
+      element.append(list);
+    }
+
+    async function loadServers() {
+      if (loading) return;
+      loading = true;
+      refresh.disabled = true;
+      try {
+        const response = await fetch('/api/servers', { cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        table.replaceChildren();
+        for (const server of data.servers) {
+          const row = table.insertRow();
+          cell(row, `${server.name} (${server.id.slice(0, 12)})`);
+          cell(row, `${server.image}\nVersion: ${server.version ?? 'unknown'}`).style.whiteSpace = 'pre-line';
+          const state = `${server.state}\nHealth: ${server.health ?? 'not available'}`
+            + (server.exitCode === null ? '' : `\nExit code: ${server.exitCode}`);
+          cell(row, state).style.whiteSpace = 'pre-line';
+          cell(row, server.restartPolicy ?? 'unknown');
+          const ports = server.ports.map((port) => {
+            const published = port.hostPort === null ? 'not published' : `${port.ip ?? '*'}:${port.hostPort}`;
+            return `${published} → ${port.containerPort}/${port.protocol}`;
+          });
+          listCell(row, [`Network: ${server.networkMode ?? 'unknown'}`, ...ports]);
+          listCell(row, server.mounts.map((mount) => (
+            `${mount.type}: ${mount.name ?? mount.source} → ${mount.destination}${mount.readWrite ? '' : ' (read-only)'}`
+          )));
+        }
+        status.className = '';
+        status.textContent = data.servers.length
+          ? `${data.servers.length} candidate server(s). Updated ${new Date().toLocaleTimeString()}.`
+          : 'No matching containers found.';
+      } catch (error) {
+        table.replaceChildren();
+        status.className = 'error';
+        status.textContent = `Unable to load servers: ${error.message}`;
+      } finally {
+        loading = false;
+        refresh.disabled = false;
+      }
+    }
+
+    refresh.addEventListener('click', loadServers);
+    loadServers();
+    setInterval(loadServers, 10000);
+  </script>
 </body>
 </html>

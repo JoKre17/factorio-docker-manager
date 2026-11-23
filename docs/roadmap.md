@@ -1,0 +1,225 @@
+# Feature roadmap and session handoffs
+
+This is a proposed implementation order, not a record of completed features.
+See [progress](progress.md) for the current state and [decisions](decisions.md)
+for constraints. Each numbered item is intended as a separate session; split
+one further if its design or implementation proves too large.
+
+## Starting a new session
+
+Use a prompt such as:
+
+> Implement roadmap feature 1 from `docs/roadmap.md`. Read the project
+> documentation and current code first; preserve existing decisions, update
+> progress and tests, and report any unresolved choices.
+
+Replace the number and make sure its prerequisites have been completed. Each
+session should inspect the current repository and worktree rather than assuming
+the previous session's changes were committed. At completion, update
+[progress](progress.md) with what actually works, validation performed, known
+limitations and the next step. Update the roadmap if the plan changes.
+
+## Shared constraints
+
+- Keep the manager separate from the unmodified upstream Factorio project.
+  Prefer the Node standard library, browser APIs and Docker over additional
+  packages and services.
+- The private UI has no authentication; all users who can reach it are trusted.
+  Keep access private and do not defer checks necessary to avoid accidental
+  data loss or unsafe operations. Docker socket access is effectively host-level
+  privilege even with a read-only mount.
+- Discovery is not adoption. Never automatically restart a failed server or
+  silently revert changes made outside the manager.
+- For Factorio integration tests, create new isolated containers and new
+  dedicated temporary directories for **all** saves and configuration. Do not
+  use existing servers or data. Clean up only explicitly identified test
+  resources. Unit tests should use simulated Docker/filesystem fixtures where
+  practical, and Docker integration tests must also work in CI.
+- Do not assume container paths map directly to host paths, or that a successful
+  archive integrity check proves Factorio can load the save. Stop and surface
+  uncertainty rather than guessing.
+
+## 1. Server registration and persistent state
+
+**Prerequisites:** current read-only discovery.
+
+Define the smallest durable state format and safe persistence location, then
+implement explicit adoption of a discovered container. Record verified
+identity, image and relevant configuration/mounts, but never credentials.
+Display discovered versus adopted status. Registration alone must not modify
+the container or Factorio data.
+
+**Done when:** registrations survive manager restart; duplicate or ambiguous
+identities and uncertain mount ownership are rejected or clearly blocked;
+stopped containers can be adopted; failure to persist is visible. Tests cover
+restart, duplicates, missing/replaced containers and persistence failures.
+Document migration and recovery expectations for the chosen state format.
+
+## 2. Drift detection and ownership checks
+
+**Prerequisites:** 1.
+
+Reinspect adopted containers, detect replacement or changes to image, mounts,
+ports, network and restart policy, and show actionable drift warnings. Define
+safe matching and explicit review of legitimate changes. Reject conflicting
+resolved data paths, including parent/child paths, symlink aliases and named
+volume conflicts; fail closed where ownership cannot be established. External
+changes cannot be prevented by manager-local locks.
+
+**Done when:** drift and conflicts are visible, uncertain cases cannot be
+silently accepted for management, and nothing is automatically reverted or
+recreated. Tests cover replacements, overlapping paths and ambiguous matches.
+Clarify which Docker host paths can be verified from inside the manager.
+
+## 3. Logs and diagnostics
+
+**Prerequisites:** current discovery; feature 1 is recommended for a stable
+server identity. This can be developed independently of feature 2.
+
+Show bounded, timestamped Docker logs and distinguish Docker running state
+from health/readiness. Handle stopped containers and Docker errors explicitly;
+provide refresh or reconnection behavior. Treat logs as sensitive.
+
+**Done when:** users can inspect recent logs without unbounded memory growth;
+disconnects and unavailable logs are visible; log output is rendered as text,
+not HTML. Test running/stopped containers, errors and output bounds.
+
+## 4. Explicit lifecycle controls
+
+**Prerequisites:** 1 and 2.
+
+Implement start, graceful stop and restart only for explicitly adopted,
+verified containers. Reinspect immediately before changes, serialize operations
+per server, confirm disruptive actions, and report progress, failures and
+unexpected changes. Do not change save selection when starting. Never restart
+automatically after an exit; warn about external restart policies.
+
+**Done when:** controls work with isolated test containers; duplicate,
+conflicting, stale or drifted requests are blocked; failures do not report
+success. Test concurrency, external changes, stop timeout and manager restart
+during an operation. Do not expose a general-purpose Docker API.
+
+## 5. Safe data access and save inventory
+
+**Prerequisites:** 1 and 2.
+
+Design explicit host/container data mapping and access permissions before
+reading Factorio data. Add read-only save listing for adopted servers, with
+size, timestamp and current/next-save status only when reliably known.
+
+**Done when:** listing uses verified mounts and cannot escape allowed paths;
+missing, inaccessible or changed mounts produce visible errors. Test symlinks,
+overlapping paths, named volumes, missing files and external interference.
+No save is modified.
+
+## 6. Offline backup and operation recovery
+
+**Prerequisites:** 2, 4 and 5.
+
+Add manual offline backups and the minimum durable operation journal needed
+to detect interruption. Store backups outside live saves, retain required
+version/mod/config metadata, check space and integrity, and surface failures.
+Never silently start a server after an uncertain or failed backup.
+
+**Done when:** backup works only against a verified stopped server; incomplete
+operations are identifiable after a manager restart; failed or interrupted
+backups do not replace usable recovery points. Test disk/write failures,
+concurrent requests, interruption and external state changes.
+
+## 7. Staged restore and rollback
+
+**Prerequisites:** 6.
+
+Preview and confirm a restore, create and verify a protected pre-change backup,
+stage and validate the replacement, and keep a rollback path. Record each
+operation's recovery state; preserve data and keep the server stopped on
+failure or uncertainty.
+
+**Done when:** a successful restore and rollback can be demonstrated using
+isolated test data; interrupted, invalid, insufficient-space and externally
+modified cases are recoverable and never report success. Verify behavior
+against the actual upstream loading mode.
+
+## 8. Save upload and deterministic selection
+
+**Prerequisites:** 5, 6 and 7.
+
+Add upload/staging and explicit next-start save selection. Distinguish the
+running world, selected next save and backups. Determine how the deployed
+upstream image's latest-save and fixed-name modes can be handled safely;
+consider an opt-in wrapper only if required, without changing upstream.
+
+**Done when:** uploads are bounded and path/archive validated; switching has a
+confirmed preview and recovery path; subsequent restarts use the intended save
+without relying on unverified timestamps or assumed environment changes.
+Test invalid uploads, restart and interrupted switching.
+
+## 9. Isolated world creation
+
+**Prerequisites:** 5, 6 and 8.
+
+Generate a world in isolated staging using the target Factorio version, mods
+and map-generation settings; do not overwrite existing live data. Make
+activation a separate confirmed operation through feature 8.
+
+**Done when:** generation can be tested using a newly created Factorio
+container and dedicated temporary configuration and saves; failures leave
+existing worlds untouched. Document image/version and resource requirements.
+
+## 10. Configuration templates and overrides
+
+**Prerequisites:** 2, 5 and 6.
+
+Import complete version-compatible templates, merge per-server overrides,
+preview redacted changes and apply explicitly while stopped with a backup.
+Design protected secret storage before allowing secret editing; preserve
+server-specific identities and player lists.
+
+**Done when:** valid overrides are applied safely and recoverably; invalid
+input, unsupported versions, secrets in previews/logs and concurrent changes
+are handled explicitly. Test JSON values including empty strings, false and
+null, as well as rollback and interrupted writes.
+
+## 11. Backup retention
+
+**Prerequisites:** 6 and 7.
+
+Add configurable time-based retention with a deletion preview, protected
+manual/pre-change backups and last-usable-recovery-point protection. Start
+with offline snapshots; online capture requires a separately verified
+consistency mechanism.
+
+**Done when:** retention preserves the configured time buckets and protected
+backups, reports failures and low disk space, and can be tested with a
+controlled clock. Test boundary times, sparse backups and failed deletions.
+An every-tenth-autosave rule alone cannot guarantee hourly coverage.
+
+## 12. Multiple servers and networking
+
+**Prerequisites:** 2, 4 and 5; apply backup/restore features only after their
+own prerequisites.
+
+Extend workflows across independently adopted servers, validate data and
+UDP/TCP port conflicts, and display configured, published and known advertised
+endpoints separately. Keep RCON private; don't claim external reachability
+without testing it.
+
+**Done when:** two isolated test servers remain independent and overlapping
+data or incompatible port configurations are surfaced. Test both bridge and
+relevant host-network configurations without exposing test services publicly.
+
+## 13. Later: hostnames and security hardening
+
+**Prerequisites:** core management and networking for hostname work;
+authentication and authorization are mandatory before exposing the manager to
+untrusted networks.
+
+Plan DNS SRV hostname discovery and optional Traefik integration separately;
+Traefik cannot route ordinary UDP by hostname alone. Also consider
+authentication, authorization, CSRF protection, secure sessions, transport
+security, auditing, restricted Docker access, dependency/image scanning,
+signed images, off-host backups and restore drills. Authentication alone does
+not make Docker socket access or file operations safe.
+
+**Done when:** each chosen feature has its own design, threat model or network
+validation as appropriate, focused tests and documented operational limits.

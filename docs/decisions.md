@@ -24,6 +24,9 @@
 - Manage separate, preconfigured Factorio containers and their persistent
   directories instead of creating a new container or mount for each world.
   Container discovery is not adoption: explicitly approve management.
+- Start discovery using an opt-in direct Docker socket mount to avoid an extra
+  service. This grants effectively host-level privileges even though the
+  current API performs only reads. Consider a restricted controller later.
 - Do not automatically restart a server that exits. Display the failure; warn
   about external restart policies or supervisors rather than silently changing
   them. Manager-created containers should have Docker restart policy `no`.
@@ -44,5 +47,5 @@
   possible Factorio hostname-to-port mechanism.
 
 These are intended design decisions, not claims that the features exist.
-Detailed design choices such as the controller boundary, persistence format,
+Detailed design choices such as a future controller boundary, persistence format,
 backup retention defaults and secret storage remain open.

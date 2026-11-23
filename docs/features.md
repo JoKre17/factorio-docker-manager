@@ -1,11 +1,15 @@
 # Features and ideas
 
-Everything below is **planned**, not implemented. See [progress](progress.md)
-for what currently works.
+Unless noted otherwise, features below are **planned**, not implemented. See
+[progress](progress.md) for what currently works.
 
 ## First milestone: one server, safely
 
-- Discover running and stopped compatible containers and show state, image and
+- **Initial read-only discovery is implemented:** show candidates by upstream
+  image reference, including running and stopped containers, with state, image,
+  version label, health, exit code, ports, mounts, network and restart policy.
+  Detection is not proof of compatibility or adoption.
+- Expand discovery to identify compatible containers more robustly and show state, image and
   version when identifiable, health, uptime, exit code, state changes,
   restart policy, network mode, UDP/TCP ports, mounts and recent operations.
   Distinguish unhealthy, stopped, starting, stopping and error states.

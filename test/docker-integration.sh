@@ -58,6 +58,7 @@ docker exec "$server_container" node --input-type=module -e '
   assert.deepEqual(await health.json(), { status: "ok" });
   assert.equal((await fetch(`${base}/servers`)).status, 404);
   assert.equal((await fetch(`${base}/servers`, { method: "POST" })).status, 405);
+  assert.equal((await fetch(`${base}/api/servers`)).status, 503);
 '
 docker stop -t 5 "$server_container" >/dev/null
 test "$(docker inspect -f '{{.State.ExitCode}}' "$server_container")" = 0

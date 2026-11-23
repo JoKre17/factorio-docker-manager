@@ -3,11 +3,9 @@
 ## Present
 
 ```text
-Browser -- HTTP --> manager container
-                    Node built-in HTTP server
-                    static HTML + /healthz
-
-Separate third-party Factorio container(s): not connected yet
+Browser -- HTTP --> manager container -- optional Docker socket --> Docker engine
+                    static dashboard + HTTP API                      |
+                                                                    +--> Factorio containers
 ```
 
 The manager image is built from this project, not from the Factorio image. The
@@ -16,6 +14,9 @@ installed application packages. There is no compile step or dependency
 installation, so a separate builder stage would not currently reduce the
 runtime requirements. The image is based on the maintained Node Alpine image;
 it still includes the runtime and tools supplied by that base image.
+The manager currently issues only Docker GET requests for discovery. The
+default Compose setup does not mount the socket; an explicit override enables
+it. Discovery does not adopt, modify, start or stop containers.
 
 The upstream source inspected locally is `../factorio-docker` (outside this
 project); its public source is
@@ -34,11 +35,11 @@ Browser --> manager UI/API --> narrowly scoped controller --> Docker engine
                                          and backups               Factorio containers
 ```
 
-This is a target, not an implemented service boundary. Decide how to scope
-controller privileges and map Docker host paths to the manager before
-implementation. A mounted Docker socket gives effectively host-level control,
-even if mounted read-only; the current image and Compose examples do not mount
-it. Never expose arbitrary Docker operations or arbitrary host paths through
+This is a target, not an implemented service boundary. The first discovery
+implementation uses direct socket access for simplicity; a more restricted
+controller and host-path mapping remain future design work. A mounted Docker
+socket gives effectively host-level control, even if mounted read-only; it is
+opt-in. Never expose arbitrary Docker operations or arbitrary host paths through
 the UI. Avoid adding a database, proxy, broker or other service without a
 demonstrated need.
 
@@ -48,11 +49,14 @@ server data, exposing narrowly defined HTTP endpoints to the frontend. Static
 HTML can include ordinary browser JavaScript to request data, submit changes
 and update the page; log streaming can use an appropriate HTTP mechanism.
 No frontend framework or package is required for these interactions. The
-backend, API and interactive frontend have not been implemented yet.
+dashboard and read-only discovery API are implemented; other APIs and
+interactive management features are not.
 
-Discover candidates through Docker events plus periodic reconciliation of all
-containers, including stopped ones. Show compatible discoveries, but require
-explicit adoption. Verify container identity, actual mounts, configuration,
+Discovery currently polls all containers, including stopped ones, and matches
+the configured upstream image reference. Image IDs, renamed or derived images
+are not detected. Add Docker events and more robust identification later.
+Show candidate discoveries, but require explicit adoption. Verify container
+identity, actual mounts, configuration,
 image, ports and restart policy; names and mutable tags alone are not proof.
 Use stable manager labels and verified mounts for replacement matching, and
 flag ambiguous identity or ownership. Reinspect before operations, detect

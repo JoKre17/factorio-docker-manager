@@ -1,9 +1,9 @@
 # Factorio Docker Manager
 
-A separate, private management service for Factorio Docker servers. This is
-currently a **skeleton**, not a working server manager: it serves a placeholder
-page and a health endpoint. It does not connect to Docker, discover containers,
-edit configuration, or manage saves.
+A separate, private management service for Factorio Docker servers. It can
+discover likely Factorio containers in a **read-only dashboard** when Docker
+access is explicitly enabled. Adoption, server controls, configuration editing
+and save management are not implemented yet.
 
 The project is independent of the third-party
 [Factorio Docker image](https://github.com/factoriotools/factorio-docker);
@@ -33,6 +33,18 @@ docker build -f docker/Dockerfile -t factorio-docker-manager .
 docker run --rm -p 127.0.0.1:3000:3000 factorio-docker-manager
 ```
 
+Docker discovery is opt-in. On a Linux host using `/var/run/docker.sock`:
+
+```sh
+export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
+docker compose -f docker-compose.yml -f docker/docker-compose.socket.yml up --build
+```
+
+The socket gives the manager effectively **host-level Docker privileges**, even
+when mounted read-only. Only enable it on a trusted host and network. The
+dashboard reports an error if Docker access is unavailable; the service's
+`/healthz` endpoint checks only that the HTTP server is responding.
+
 The image entrypoint executes the image command, which defaults to
 `node src/index.js`; a command passed to `docker run` replaces that default.
 See [development and operations](docs/development.md) for the development
@@ -40,12 +52,13 @@ Compose file, parameters, Docker integration tests and CI requirements.
 
 There is **no authentication or authorization**. Anyone who can reach the
 service will eventually be able to administer servers. Do not expose it to the
-internet or untrusted networks, including through a reverse proxy. The current
-Compose files deliberately mount neither the Docker socket nor server data.
+internet or untrusted networks, including through a reverse proxy. The default
+Compose configuration mounts neither the Docker socket nor server data.
 
 ## Documentation
 
 - [Project progress and next steps](docs/progress.md)
+- [Feature roadmap and session handoffs](docs/roadmap.md)
 - [Decisions](docs/decisions.md)
 - [Planned features and safeguards](docs/features.md)
 - [Architecture and upstream integration](docs/architecture.md)
