@@ -2,12 +2,12 @@ import { request } from 'node:http';
 
 const factorioImage = /^(?:(?:docker\.io|index\.docker\.io)\/)?factoriotools\/factorio(?::[^/]+|@sha256:[a-f0-9]{64})?$/i;
 
-function dockerGet(socketPath, path) {
+function dockerGet(socketPath, path, signal) {
   return new Promise((resolve, reject) => {
-    const req = request({ socketPath, path, method: 'GET' }, (response) => {
+    const req = request({ socketPath, path, method: 'GET', signal }, (response) => {
       if (response.statusCode !== 200) {
-        response.resume();
         reject(new Error(`Docker API returned HTTP ${response.statusCode} for ${path}`));
+        response.destroy();
         return;
       }
 
@@ -22,6 +22,7 @@ function dockerGet(socketPath, path) {
         }
       });
       response.on('error', reject);
+      response.on('aborted', () => reject(new Error(`Docker API connection interrupted for ${path}`)));
       response.on('end', () => {
         try {
           resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
@@ -30,7 +31,8 @@ function dockerGet(socketPath, path) {
         }
       });
     });
-    req.setTimeout(5000, () => req.destroy(new Error(`Docker API timed out for ${path}`)));
+    const timer = setTimeout(() => req.destroy(new Error(`Docker API timed out for ${path}`)), 5000);
+    req.on('close', () => clearTimeout(timer));
     req.on('error', reject);
     req.end();
   });
@@ -103,4 +105,75 @@ export async function discoverInventory(socketPath) {
 
 export async function discoverServers(socketPath) {
   return (await discoverInventory(socketPath)).servers;
+}
+
+const logWireLimit = 4 * 1024 * 1024;
+const logOutputLimit = 256 * 1024;
+const logPath = (id) => `/containers/${id}/logs?stdout=1&stderr=1&timestamps=1&tail=200&follow=0`;
+
+export async function readContainerLogs(socketPath, id, signal) {
+  let details;
+  try {
+    details = await dockerGet(socketPath, `/containers/${id}/json`, signal);
+  } catch (error) {
+    const status = /^Docker API returned HTTP (\d+) for /.exec(error.message);
+    if (status) throw new Error(`Docker container inspection unavailable (HTTP ${status[1]}).`);
+    throw error;
+  }
+  if (!details || details.Id !== id || !factorioImage.test(details.Config?.Image ?? '')
+    || typeof details.Config?.Tty !== 'boolean') {
+    throw new Error('Container is missing, is not a Factorio candidate, or has invalid Docker details.');
+  }
+  if (signal.aborted) throw new Error('Log request disconnected.');
+
+  const raw = await new Promise((resolve, reject) => {
+    const req = request({ socketPath, path: logPath(id), method: 'GET', signal }, (response) => {
+      if (response.statusCode !== 200) {
+        reject(new Error(`Docker logs unavailable (HTTP ${response.statusCode}).`));
+        response.destroy();
+        return;
+      }
+      const chunks = [];
+      let size = 0;
+      response.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > logWireLimit) {
+          reject(new Error('Docker logs exceeded the 4 MiB response limit.'));
+          response.destroy();
+        } else {
+          chunks.push(chunk);
+        }
+      });
+      response.on('error', reject);
+      response.on('aborted', () => reject(new Error('Docker logs connection interrupted.')));
+      response.on('end', () => resolve(Buffer.concat(chunks, size)));
+    });
+    const timer = setTimeout(() => req.destroy(new Error('Docker logs request timed out.')), 5000);
+    req.on('close', () => clearTimeout(timer));
+    req.on('error', reject);
+    req.end();
+  });
+
+  let outputLength = raw.length;
+  if (!details.Config.Tty) {
+    let offset = 0;
+    outputLength = 0;
+    while (offset < raw.length) {
+      if (raw.length - offset < 8 || ![1, 2].includes(raw[offset])
+        || raw[offset + 1] !== 0 || raw[offset + 2] !== 0 || raw[offset + 3] !== 0) {
+        throw new Error('Invalid or interrupted Docker log stream.');
+      }
+      const size = raw.readUInt32BE(offset + 4);
+      offset += 8;
+      if (size > raw.length - offset) throw new Error('Invalid or interrupted Docker log stream.');
+      raw.copy(raw, outputLength, offset, offset + size);
+      outputLength += size;
+      offset += size;
+    }
+  }
+  const truncated = outputLength > logOutputLimit;
+  return {
+    text: raw.subarray(Math.max(0, outputLength - logOutputLimit), outputLength).toString('utf8'),
+    truncated,
+  };
 }

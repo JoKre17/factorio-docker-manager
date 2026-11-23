@@ -82,6 +82,10 @@ Clarify which Docker host paths can be verified from inside the manager.
 **Prerequisites:** current discovery; feature 1 is recommended for a stable
 server identity. This can be developed independently of feature 2.
 
+**Implemented:** bounded, timestamped log snapshots with manual refresh and
+visible errors; Docker health is separate from unverified Factorio readiness.
+Continuous streaming, log search and filtering remain future enhancements.
+
 Show bounded, timestamped Docker logs and distinguish Docker running state
 from health/readiness. Handle stopped containers and Docker errors explicitly;
 provide refresh or reconnection behavior. Treat logs as sensitive.

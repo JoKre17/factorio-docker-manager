@@ -14,6 +14,10 @@
   Explicit review updates the registration only; it does not modify containers
   or Factorio data. Exclusive mount ownership remains unverified, so adopted
   entries are registration-only and blocked from management.
+- Running and stopped discovered candidates have on-demand timestamped Docker
+  log snapshots, bounded output and explicit retry/error handling. The dashboard
+  distinguishes Docker state and health from unverified Factorio readiness.
+  Logs are sensitive, unredacted, and visible to all dashboard users.
 - `mergeSettings` is a pure, tested JSON template/override primitive. It does
   not read or write server configuration.
 - A non-root container image, normal and development Compose files, and
@@ -55,6 +59,9 @@ Feature 2 partial validation: 14 Node tests, both Compose configuration checks,
 Docker image/container integration, and actual Docker conflict/drift/review
 checks passed using disposable non-Factorio containers and a new temporary
 directory. No Factorio server or existing server data was modified.
+Feature 3 validation: `npm test` (16 passing tests) with simulated Docker
+fixtures and `git diff --check`. No real Docker containers or Factorio data
+were used for this feature.
 
 ## Next milestone
 
@@ -65,7 +72,7 @@ in the [feature roadmap](roadmap.md).
    data operations. Current conflict checks cannot prove exclusive ownership.
    Uncertain ownership must block management; operator attestation and labels
    are not overrides. Registration and snapshot review remain informational.
-2. Expand discovery and add logs.
+2. Expand discovery; optional log streaming, search and filtering remain future work.
 3. Implement explicit start, graceful stop and restart with per-server
    serialization, reinspection, drift detection and visible failures. Do not
    restart a container automatically after an exit.

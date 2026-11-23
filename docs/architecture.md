@@ -14,7 +14,8 @@ installed application packages. There is no compile step or dependency
 installation, so a separate builder stage would not currently reduce the
 runtime requirements. The image is based on the maintained Node Alpine image;
 it still includes the runtime and tools supplied by that base image.
-The manager uses Docker GET requests for discovery and reinspection. Explicit
+The manager uses Docker GET requests for discovery, reinspection and bounded
+log snapshots. Explicit
 adoption records a credential-free snapshot in a Compose-managed state volume;
 it does not modify, start or stop containers or touch Factorio data. The
 default Compose setup does not mount the socket; an explicit override enables
@@ -46,10 +47,10 @@ the UI. Avoid adding a database, proxy, broker or other service without a
 demonstrated need.
 
 The browser does not need direct access to Docker or server files. The planned
-backend will obtain logs, manage containers, and read or change registered
+backend obtains bounded log snapshots and may later manage containers and read or change registered
 server data, exposing narrowly defined HTTP endpoints to the frontend. Static
 HTML can include ordinary browser JavaScript to request data, submit changes
-and update the page; log streaming can use an appropriate HTTP mechanism.
+and update the page; continuous log streaming is not implemented.
 No frontend framework or package is required for these interactions. The
 dashboard, discovery, explicit registration, drift reporting and explicit
 baseline review are implemented. The manager compares configured port bindings

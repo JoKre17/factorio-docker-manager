@@ -3,7 +3,7 @@
 ## Requirements and commands
 
 Docker with Compose is sufficient to build and run the manager. A Docker socket
-is needed for discovery and adoption, but not for running the HTTP service. No
+is needed for discovery, adoption and logs, but not for running the HTTP service. No
 Factorio container, database, npm install or build tool is needed.
 Alternatively, run locally with Node.js 18 or newer:
 
@@ -114,8 +114,11 @@ the read-only bind mount**. The dashboard is unauthenticated, so use only a
 trusted host and loopback or trusted network. It issues only Docker GET
 requests today, but the socket itself does not enforce that restriction.
 The dashboard displays selected container metadata, including mount sources
-that may reveal host paths. It does not expose environment variables,
-credentials or unfiltered Docker inspection data.
+that may reveal host paths. It does not expose environment variables or
+unfiltered Docker inspection data, but logs can contain credentials and other
+sensitive information. Anyone with dashboard access can read logs, including
+for discovered, unadopted containers. Protect the network and browser session;
+the manager does not redact logs.
 
 The inventory refreshes every 10 seconds and can be refreshed manually. It
 matches only containers whose configured image reference names
@@ -126,6 +129,21 @@ status, image version label if present, port mappings, mounts, network mode and
 restart policy come from Docker. Docker errors are shown rather than treated
 as an empty inventory. Container removal during inspection can cause a
 temporary error until the next refresh.
+
+Select **View logs** for a running or stopped discovered candidate, then
+refresh to obtain a new snapshot or retry after a disconnect. Closing clears
+the displayed output. The manager requests the latest 200 Docker log lines
+with timestamps and does not follow the stream. It keeps at most the last
+256 KiB of log bytes, marking truncated output (which may start mid-line or
+mid-character); a Docker response exceeding 4 MiB fails rather than consuming
+unbounded memory. At most four log requests run concurrently, with a five-second
+log response timeout. Logging drivers may not support reading logs, and a
+removed container, Docker failure or interrupted response is shown as an error.
+Empty logs do not establish readiness. Docker state and Docker health are
+separate; Factorio readiness and external reachability are not verified.
+Logs are returned with `Cache-Control: no-store`, are not persisted by the
+manager, and are rendered as text; browser or infrastructure behavior outside
+the manager is not controlled.
 
 ## Start parameters
 
@@ -152,6 +170,8 @@ The default command is `node src/index.js`; supplying another command to
 `GET /healthz` reports the HTTP process is responding, not Docker connectivity
 or Factorio health. `GET /api/servers` returns discovered candidates and
 registrations, or HTTP 503 with a Docker/state error.
+`GET /api/servers/{full-container-id}/logs` reinspects an official-image
+candidate and returns `{text, truncated}`, or HTTP 503 if unavailable.
 `POST /api/servers/{container-id}/adopt` explicitly registers a currently
 discovered candidate; duplicate IDs return HTTP 409, missing candidates return
 HTTP 404, and persistence failures are reported rather than acknowledged.

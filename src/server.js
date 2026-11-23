@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { discoverInventory } from './docker.js';
+import { discoverInventory, readContainerLogs } from './docker.js';
 import { RegistrationError, RegistrationStore } from './registrations.js';
 import { driftFor, ownershipFor, reviewToken } from './safety.js';
 
@@ -82,7 +82,36 @@ export function createApp({
   hostRoot = process.env.DOCKER_HOST_ROOT,
 } = {}) {
   const registrations = new RegistrationStore(stateFilePath);
+  let activeLogs = 0;
   return createServer(async (request, response) => {
+    const logs = /^\/api\/servers\/([a-f0-9]{64})\/logs$/.exec(request.url ?? '');
+    if (logs) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeLogs >= 4) {
+        json(response, 503, { error: 'Too many log requests; retry shortly.' });
+        return;
+      }
+      activeLogs++;
+      const controller = new AbortController();
+      response.on('close', () => controller.abort());
+      try {
+        const result = await readContainerLogs(dockerSocketPath, logs[1], controller.signal);
+        if (!response.destroyed) json(response, 200, result);
+      } catch (error) {
+        if (!response.destroyed) {
+          const known = /^(Docker (?:logs|container inspection) unavailable \(HTTP \d+\)\.|Docker logs exceeded the 4 MiB response limit\.|Docker logs connection interrupted\.|Docker logs request timed out\.|Invalid or interrupted Docker log stream\.|Container is missing, is not a Factorio candidate, or has invalid Docker details\.)$/.test(error.message);
+          json(response, 503, { error: `Logs unavailable: ${known ? error.message : 'Docker request failed.'} Retry; check the container and logging driver.` });
+        }
+      } finally {
+        activeLogs--;
+      }
+      return;
+    }
+
     const adoption = /^\/api\/servers\/([a-f0-9]{64})\/adopt$/.exec(request.url ?? '');
     if (adoption) {
       if (request.method !== 'POST') {

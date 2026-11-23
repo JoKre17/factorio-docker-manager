@@ -2,7 +2,9 @@
 
 A separate, private management service for Factorio Docker servers. It can
 discover likely Factorio containers and explicitly register them when Docker
-access is enabled. Registration is informational only: it does not change a
+access is enabled. It can also show bounded snapshots of recent Docker logs.
+Logs may contain credentials and are accessible to anyone who can reach the
+unauthenticated dashboard; keep it private. Registration is informational only: it does not change a
 container or Factorio data. Server controls, configuration editing and save
 management are not implemented yet.
 

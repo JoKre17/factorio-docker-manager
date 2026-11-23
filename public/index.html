@@ -12,6 +12,7 @@
     .table-container { overflow-x: auto; }
     .error { color: #a00000; }
     ul { margin: 0; padding-left: 1.2rem; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30rem; overflow: auto; background: #eee; padding: 1rem; }
   </style>
 </head>
 <body>
@@ -28,17 +29,72 @@
       <table>
         <thead>
           <tr><th>Server</th><th>Registration</th><th>Image / version</th><th>State / health</th>
-            <th>Restart policy</th><th>Network / ports</th><th>Mounts</th></tr>
+            <th>Restart policy</th><th>Network / ports</th><th>Mounts</th><th>Diagnostics</th></tr>
         </thead>
         <tbody id="servers"></tbody>
       </table>
     </div>
+    <section id="diagnostics" hidden>
+      <h2 id="logs-title"></h2>
+      <p>Logs may contain credentials or other sensitive information. Anyone with access to this dashboard can read them.</p>
+      <button id="refresh-logs" type="button">Refresh logs / reconnect</button>
+      <button id="close-logs" type="button">Close and clear logs</button>
+      <p id="logs-status" role="status" aria-live="polite"></p>
+      <pre id="logs-output"></pre>
+    </section>
   </main>
   <script>
     const status = document.getElementById('status');
     const table = document.getElementById('servers');
     const refresh = document.getElementById('refresh');
     let loading = false;
+    const diagnostics = document.getElementById('diagnostics');
+    const logsTitle = document.getElementById('logs-title');
+    const logsStatus = document.getElementById('logs-status');
+    const logsOutput = document.getElementById('logs-output');
+    let selectedServer = null;
+    let logRequest = null;
+
+    async function loadLogs() {
+      if (!selectedServer) return;
+      logRequest?.abort();
+      const controller = new AbortController();
+      logRequest = controller;
+      const id = selectedServer.id;
+      logsOutput.textContent = '';
+      logsStatus.className = '';
+      logsStatus.textContent = 'Loading recent logs...';
+      try {
+        const response = await fetch(`/api/servers/${id}/logs`, { cache: 'no-store', signal: controller.signal });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (logRequest !== controller) return;
+        logsOutput.textContent = data.text;
+        logsStatus.textContent = `${data.truncated ? 'Output truncated to the most recent bytes. ' : ''}${data.text ? '' : 'No log output returned. '}Snapshot updated ${new Date().toLocaleTimeString()}; refresh to reconnect.`;
+      } catch (error) {
+        if (logRequest !== controller || controller.signal.aborted) return;
+        logsStatus.className = 'error';
+        logsStatus.textContent = `Unable to load logs: ${error.message}. Refresh to retry.`;
+      }
+    }
+
+    document.getElementById('refresh-logs').addEventListener('click', loadLogs);
+    document.getElementById('close-logs').addEventListener('click', () => {
+      logRequest?.abort();
+      logRequest = null;
+      selectedServer = null;
+      logsOutput.textContent = '';
+      logsStatus.textContent = '';
+      logsTitle.textContent = '';
+      diagnostics.hidden = true;
+    });
+
+    function showLogs(server) {
+      selectedServer = server;
+      diagnostics.hidden = false;
+      logsTitle.textContent = `Recent logs: ${server.name} (${server.id.slice(0, 12)})`;
+      loadLogs();
+    }
 
     function cell(row, value) {
       const element = row.insertCell();
@@ -147,7 +203,7 @@
           cell(row, `${server.name} (${server.id.slice(0, 12)})`);
           registrationCell(row, server);
           cell(row, `${server.image}\nVersion: ${server.version ?? 'unknown'}`).style.whiteSpace = 'pre-line';
-          const state = `${server.state}\nHealth: ${server.health ?? 'not available'}`
+          const state = `Docker state: ${server.state}\nDocker health: ${server.health ?? 'not available'}\nFactorio readiness: not verified`
             + (server.exitCode === null ? '' : `\nExit code: ${server.exitCode}`);
           cell(row, state).style.whiteSpace = 'pre-line';
           cell(row, server.restartPolicy ?? 'unknown');
@@ -159,6 +215,16 @@
           listCell(row, server.mounts.map((mount) => (
             `${mount.type}: ${mount.name ?? mount.source} → ${mount.destination}${mount.readWrite ? '' : ' (read-only)'}`
           )));
+          const diagnosticCell = row.insertCell();
+          if (server.registrationStatus === 'missing') {
+            diagnosticCell.textContent = 'Container missing';
+          } else {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = 'View logs';
+            button.addEventListener('click', () => showLogs(server));
+            diagnosticCell.append(button);
+          }
         }
         status.className = '';
         const candidates = data.servers.filter((server) => !server.adopted).length;
