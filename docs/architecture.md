@@ -1,0 +1,93 @@
+# Architecture
+
+## Present
+
+```text
+Browser -- HTTP --> manager container
+                    Node built-in HTTP server
+                    static HTML + /healthz
+
+Separate third-party Factorio container(s): not connected yet
+```
+
+The manager image is built from this project, not from the Factorio image. The
+runtime contains Node and application files, runs as a non-root user and has no
+installed application packages. There is no compile step or dependency
+installation, so a separate builder stage would not currently reduce the
+runtime requirements. The image is based on the maintained Node Alpine image;
+it still includes the runtime and tools supplied by that base image.
+
+The upstream source inspected locally is `../factorio-docker` (outside this
+project); its public source is
+[factoriotools/factorio-docker](https://github.com/factoriotools/factorio-docker).
+Its image's entrypoint owns Factorio startup, configuration initialization,
+save selection, and health checking. Versions and custom entrypoints may
+behave differently: inspect the deployed container rather than assuming it
+matches this checkout. See the [configuration inventory](factorio-configuration.md).
+
+## Intended integration
+
+```text
+Browser --> manager UI/API --> narrowly scoped controller --> Docker engine
+                                    |                         |
+                                    +--> managed data         +--> existing
+                                         and backups               Factorio containers
+```
+
+This is a target, not an implemented service boundary. Decide how to scope
+controller privileges and map Docker host paths to the manager before
+implementation. A mounted Docker socket gives effectively host-level control,
+even if mounted read-only; the current image and Compose examples do not mount
+it. Never expose arbitrary Docker operations or arbitrary host paths through
+the UI. Avoid adding a database, proxy, broker or other service without a
+demonstrated need.
+
+The browser does not need direct access to Docker or server files. The planned
+backend will obtain logs, manage containers, and read or change registered
+server data, exposing narrowly defined HTTP endpoints to the frontend. Static
+HTML can include ordinary browser JavaScript to request data, submit changes
+and update the page; log streaming can use an appropriate HTTP mechanism.
+No frontend framework or package is required for these interactions. The
+backend, API and interactive frontend have not been implemented yet.
+
+Discover candidates through Docker events plus periodic reconciliation of all
+containers, including stopped ones. Show compatible discoveries, but require
+explicit adoption. Verify container identity, actual mounts, configuration,
+image, ports and restart policy; names and mutable tags alone are not proof.
+Use stable manager labels and verified mounts for replacement matching, and
+flag ambiguous identity or ownership. Reinspect before operations, detect
+drift and reject overlapping directories, parent/child paths, symlink aliases
+and named-volume conflicts. Manager locks serialize its own operations, not
+external Docker or filesystem changes.
+
+Conceptual storage, after a safe host/container path mapping is designed:
+
+```text
+servers/<server-id>/
+  live/                 # Factorio data; mounted into that server
+  backups/manual/       # manual and protected pre-change backups
+  backups/retention/    # automatically retained snapshots
+  staging/              # uploads and prepared restores
+```
+
+Keep backups outside live saves, so the upstream latest-save behavior cannot
+select them accidentally. Separate the running world, next-start selection and
+backups. Upstream supports latest-save and fixed `SAVE_NAME` modes; deterministic
+switching must respect the actual configured mode and must not rely solely on
+timestamps. An optional wrapper or derived image may be considered later
+without changing upstream or altering its defaults. Back up, validate, stage
+and allow rollback before destructive operations; after uncertainty or failure
+leave the server stopped and recovery data intact.
+
+## Networking
+
+Under bridge networking, map a unique host UDP port for each game server.
+Optionally publish distinct host TCP ports for RCON, preferably not publicly.
+For host networking, listening ports themselves must be distinct. `BIND` with
+an explicit port overrides `PORT` in the upstream image. Display configured,
+published and, when known, advertised endpoints separately; external
+reachability is unknown until tested. Public server-list discovery and NAT
+behavior depend on the deployed version and network. Factorio supports DNS
+SRV records for named servers, except on Nintendo Switch according to the
+[multiplayer guide](https://wiki.factorio.com/Multiplayer#DNS_SRV_Records);
+defer this and optional Traefik integration until core management works.

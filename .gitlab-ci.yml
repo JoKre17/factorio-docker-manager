@@ -1,0 +1,16 @@
+stages:
+  - test
+
+docker-integration:
+  stage: test
+  image: docker:29-cli
+  services:
+    - name: docker:29-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - docker info
+    - docker build -f docker/Dockerfile -t factorio-docker-manager:ci .
+    - sh test/docker-integration.sh factorio-docker-manager:ci

@@ -1,0 +1,17 @@
+# Development source build. Run from the project root:
+# docker compose -f docker/docker-compose.yml up --build
+services:
+  manager:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: factorio-docker-manager:dev
+    environment:
+      HOST: "${HOST:-0.0.0.0}"
+      PORT: "${PORT:-3000}"
+    ports:
+      - "127.0.0.1:${MANAGER_PORT:-3000}:${PORT:-3000}"
+    volumes:
+      - ../src:/app/src:ro
+      - ../public:/app/public:ro
+    command: ["node", "--watch", "src/index.js"]

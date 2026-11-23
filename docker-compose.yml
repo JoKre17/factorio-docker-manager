@@ -1,0 +1,11 @@
+services:
+  manager:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: factorio-docker-manager:local
+    environment:
+      HOST: "${HOST:-0.0.0.0}"
+      PORT: "${PORT:-3000}"
+    ports:
+      - "127.0.0.1:${MANAGER_PORT:-3000}:${PORT:-3000}"

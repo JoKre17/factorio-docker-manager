@@ -1,0 +1,14 @@
+{
+  "name": "factorio-docker-manager",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A separate management service for Factorio Docker servers",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  }
+}

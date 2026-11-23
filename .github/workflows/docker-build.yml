@@ -1,0 +1,20 @@
+name: Docker build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build image
+        run: docker build -f docker/Dockerfile -t factorio-docker-manager:ci .
+      - name: Run container tests
+        run: sh test/docker-integration.sh factorio-docker-manager:ci
