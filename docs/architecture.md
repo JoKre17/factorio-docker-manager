@@ -14,9 +14,11 @@ installed application packages. There is no compile step or dependency
 installation, so a separate builder stage would not currently reduce the
 runtime requirements. The image is based on the maintained Node Alpine image;
 it still includes the runtime and tools supplied by that base image.
-The manager currently issues only Docker GET requests for discovery. The
+The manager uses Docker GET requests for discovery and reinspection. Explicit
+adoption records a credential-free snapshot in a Compose-managed state volume;
+it does not modify, start or stop containers or touch Factorio data. The
 default Compose setup does not mount the socket; an explicit override enables
-it. Discovery does not adopt, modify, start or stop containers.
+it.
 
 The upstream source inspected locally is `../factorio-docker` (outside this
 project); its public source is
@@ -49,8 +51,11 @@ server data, exposing narrowly defined HTTP endpoints to the frontend. Static
 HTML can include ordinary browser JavaScript to request data, submit changes
 and update the page; log streaming can use an appropriate HTTP mechanism.
 No frontend framework or package is required for these interactions. The
-dashboard and read-only discovery API are implemented; other APIs and
-interactive management features are not.
+dashboard, discovery, explicit registration, drift reporting and explicit
+baseline review are implemented. The manager compares configured port bindings
+rather than runtime port mappings, so stopping a server is not port drift.
+Adopted records remain informational only: exclusive ownership is not proven
+and lifecycle and data-management APIs are not implemented.
 
 Discovery currently polls all containers, including stopped ones, and matches
 the configured upstream image reference. Image IDs, renamed or derived images
@@ -63,6 +68,18 @@ flag ambiguous identity or ownership. Reinspect before operations, detect
 drift and reject overlapping directories, parent/child paths, symlink aliases
 and named-volume conflicts. Manager locks serialize its own operations, not
 external Docker or filesystem changes.
+
+The manager compares mounts against Docker's list of **all** containers,
+including unmarked and stopped containers, and reports matching volume names,
+equal or parent/child source paths, and optionally resolvable filesystem
+aliases. Labels are metadata, not exclusive ownership. Docker host paths are
+not automatically accessible inside the manager: without an explicitly
+configured host-root view, the manager cannot resolve host symlinks. Even with
+one, mount namespaces, bind aliases, volume drivers, external processes and
+race conditions prevent a guarantee of exclusive ownership. Current
+registrations therefore always remain blocked from management; future
+operations must implement their own immediate reinspection and fail-closed
+ownership checks.
 
 Conceptual storage, after a safe host/container path mapping is designed:
 

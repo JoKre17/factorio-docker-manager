@@ -53,7 +53,7 @@ docker exec "$server_container" node --input-type=module -e '
   const base = "http://127.0.0.1:3100";
   const page = await fetch(base);
   assert.equal(page.status, 200);
-  assert.match(await page.text(), /not implemented yet/);
+  assert.match(await page.text(), /Management remains blocked/);
   const health = await fetch(`${base}/healthz`);
   assert.deepEqual(await health.json(), { status: "ok" });
   assert.equal((await fetch(`${base}/servers`)).status, 404);

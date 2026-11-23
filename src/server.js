@@ -1,11 +1,151 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { discoverServers } from './docker.js';
+import { discoverInventory } from './docker.js';
+import { RegistrationError, RegistrationStore } from './registrations.js';
+import { driftFor, ownershipFor, reviewToken } from './safety.js';
 
 const page = await readFile(new URL('../public/index.html', import.meta.url));
 
-export function createApp({ dockerSocketPath = '/var/run/docker.sock' } = {}) {
+function json(response, status, value) {
+  response.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  response.end(JSON.stringify(value));
+}
+
+async function withRegistration(server, registration, containers, hostRoot) {
+  if (!registration) {
+    return { ...server, adopted: false, registrationStatus: 'discovered' };
+  }
+  const drift = driftFor(server, registration);
+  const ownership = await ownershipFor(server, containers, hostRoot);
+  return {
+    ...server,
+    adopted: true,
+    registrationStatus: 'adopted',
+    registeredAt: registration.registeredAt,
+    drift,
+    ownership,
+    reviewToken: drift.length && !ownership.conflicts.length ? reviewToken(server, registration, ownership) : null,
+    managementBlocked: true,
+    managementBlockReason: 'Management is not implemented; exclusive mount ownership cannot be verified.',
+  };
+}
+
+async function mergeInventory(servers, registrations, containers, hostRoot) {
+  const byId = new Map(registrations.map((registration) => [registration.id, registration]));
+  const inventory = await Promise.all(servers.map((server) => {
+    const registration = byId.get(server.id);
+    byId.delete(server.id);
+    return withRegistration(server, registration, containers, hostRoot);
+  }));
+
+  for (const registration of byId.values()) {
+    inventory.push({
+      id: registration.id,
+      name: registration.name,
+      image: registration.image,
+      imageId: registration.imageId,
+      version: registration.version,
+      restartPolicy: registration.restartPolicy,
+      networkMode: registration.networkMode,
+      ports: registration.ports,
+      mounts: registration.mounts,
+      registeredAt: registration.registeredAt,
+      state: 'missing',
+      health: null,
+      exitCode: null,
+      startedAt: null,
+      finishedAt: null,
+      adopted: true,
+      registrationStatus: 'missing',
+      managementBlocked: true,
+      managementBlockReason: 'The registered container is missing; replacements are not adopted automatically.',
+    });
+  }
+  return inventory;
+}
+
+function registrationError(response, error) {
+  console.error('Server registration failed:', error.message);
+  const status = error instanceof RegistrationError ? error.statusCode : 503;
+  const message = error instanceof RegistrationError
+    ? error.message
+    : 'Docker discovery failed; registration was not changed.';
+  json(response, status, { error: message });
+}
+
+export function createApp({
+  dockerSocketPath = '/var/run/docker.sock',
+  stateFilePath = process.env.STATE_FILE || '/data/registrations.json',
+  hostRoot = process.env.DOCKER_HOST_ROOT,
+} = {}) {
+  const registrations = new RegistrationStore(stateFilePath);
   return createServer(async (request, response) => {
+    const adoption = /^\/api\/servers\/([a-f0-9]{64})\/adopt$/.exec(request.url ?? '');
+    if (adoption) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
+        response.end('Method not allowed\n');
+        return;
+      }
+      if ((request.headers['content-length'] && request.headers['content-length'] !== '0')
+        || request.headers['transfer-encoding']) {
+        request.resume();
+        json(response, 400, { error: 'Adoption requests must not include a body.' });
+        return;
+      }
+      try {
+        const { servers, containers } = await discoverInventory(dockerSocketPath);
+        const server = servers.find((candidate) => candidate.id === adoption[1]);
+        if (!server) {
+          throw new RegistrationError('The container is not a discovered Factorio candidate.', 404);
+        }
+        const ownership = await ownershipFor(server, containers, hostRoot);
+        if (ownership.conflicts.length) {
+          throw new RegistrationError(`Mount conflict: ${ownership.conflicts.join(' ')}`, 409);
+        }
+        const registration = await registrations.adopt(server);
+        json(response, 201, { registration });
+      } catch (error) {
+        registrationError(response, error);
+      }
+      return;
+    }
+
+    const review = /^\/api\/servers\/([a-f0-9]{64})\/review\/([a-f0-9]{64})$/.exec(request.url ?? '');
+    if (review) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
+        response.end('Method not allowed\n');
+        return;
+      }
+      if ((request.headers['content-length'] && request.headers['content-length'] !== '0')
+        || request.headers['transfer-encoding']) {
+        request.resume();
+        json(response, 400, { error: 'Review requests must not include a body.' });
+        return;
+      }
+      try {
+        const [{ servers, containers }, stored] = await Promise.all([
+          discoverInventory(dockerSocketPath), registrations.list(),
+        ]);
+        const server = servers.find((item) => item.id === review[1]);
+        const registration = stored.find((item) => item.id === review[1]);
+        if (!server || !registration) throw new RegistrationError('Registered container is missing.', 404);
+        const ownership = await ownershipFor(server, containers, hostRoot);
+        if (ownership.conflicts.length || !driftFor(server, registration).length
+          || reviewToken(server, registration, ownership) !== review[2]) {
+          throw new RegistrationError('Review is stale or a mount conflict exists; refresh and review again.', 409);
+        }
+        json(response, 200, { registration: await registrations.review(server, registration) });
+      } catch (error) {
+        registrationError(response, error);
+      }
+      return;
+    }
+
     if (request.method !== 'GET') {
       response.writeHead(405, { Allow: 'GET', 'Content-Type': 'text/plain; charset=utf-8' });
       response.end('Method not allowed\n');
@@ -26,19 +166,18 @@ export function createApp({ dockerSocketPath = '/var/run/docker.sock' } = {}) {
 
     if (request.url === '/api/servers') {
       try {
-        const servers = await discoverServers(dockerSocketPath);
-        response.writeHead(200, {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-        });
-        response.end(JSON.stringify({ servers }));
+        const [{ servers, containers }, adopted] = await Promise.all([
+          discoverInventory(dockerSocketPath),
+          registrations.list(),
+        ]);
+        json(response, 200, { servers: await mergeInventory(servers, adopted, containers, hostRoot) });
       } catch (error) {
-        console.error('Docker discovery failed:', error.message);
-        response.writeHead(503, {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-        });
-        response.end(JSON.stringify({ error: `Docker discovery failed: ${error.message}` }));
+        console.error('Server inventory failed:', error.message);
+        if (error instanceof RegistrationError) {
+          json(response, error.statusCode, { error: error.message });
+        } else {
+          json(response, 503, { error: `Docker discovery failed: ${error.message}` });
+        }
       }
       return;
     }

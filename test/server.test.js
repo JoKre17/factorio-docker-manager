@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
@@ -24,10 +24,12 @@ test('serves the dashboard and health endpoint without exposing management opera
   const base = `http://127.0.0.1:${app.address().port}`;
   const page = await fetch(base);
   assert.equal(page.status, 200);
-  assert.match(await page.text(), /not implemented yet/);
+  assert.match(await page.text(), /Management remains blocked/);
   const health = await fetch(`${base}/healthz`);
   assert.deepEqual(await health.json(), { status: 'ok' });
   assert.equal((await fetch(`${base}/servers`, { method: 'POST' })).status, 405);
+  assert.equal((await fetch(`${base}/api/servers/${'a'.repeat(64)}/adopt`)).headers.get('allow'), 'POST');
+  assert.equal((await fetch(`${base}/api/servers`, { method: 'POST' })).headers.get('allow'), 'GET');
   assert.equal((await fetch(`${base}/servers`)).status, 404);
 });
 
@@ -50,15 +52,21 @@ test('discovers matching running and stopped containers without exposing configu
     }
     const running = request.url === `/containers/${runningId}/json`;
     response.end(JSON.stringify({
+      Id: running ? runningId : stoppedId,
       Name: running ? '/world-a' : '/world-b',
+      Image: `sha256:${'d'.repeat(64)}`,
       State: { Status: running ? 'running' : 'exited', Running: running, ExitCode: running ? 0 : 7, Health: running ? { Status: 'healthy' } : undefined, StartedAt: 'start', FinishedAt: 'finish' },
-      Config: { Labels: { 'factorio.version': '2.0.0' }, Env: ['SECRET=do-not-expose'] },
-      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge' },
+      Config: {
+        Image: running ? 'factoriotools/factorio:stable' : 'docker.io/factoriotools/factorio:2.0',
+        Labels: { 'factorio.version': '2.0.0' },
+        Env: ['SECRET=do-not-expose'],
+      },
+      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null },
       Mounts: [{ Type: 'bind', Source: '/test/world', Destination: '/factorio', RW: true }],
     }));
   });
   await listen(docker, socketPath);
-  const app = createApp({ dockerSocketPath: socketPath });
+  const app = createApp({ dockerSocketPath: socketPath, stateFilePath: join(directory, 'registrations.json') });
   await listen(app, 0, '127.0.0.1');
   t.after(async () => {
     await close(app);
@@ -75,11 +83,13 @@ test('discovers matching running and stopped containers without exposing configu
   const { servers } = JSON.parse(body);
   assert.equal(servers.length, 2);
   assert.deepEqual(servers[0], {
-    id: runningId, name: 'world-a', image: 'factoriotools/factorio:stable', version: '2.0.0',
+    id: runningId, name: 'world-a', image: 'factoriotools/factorio:stable', imageId: `sha256:${'d'.repeat(64)}`, version: '2.0.0',
     state: 'running', health: 'healthy', exitCode: null, startedAt: 'start', finishedAt: 'finish',
-    restartPolicy: 'no', networkMode: 'bridge',
+    restartPolicy: 'no', restartRetries: null, networkMode: 'bridge',
+    portBindings: {},
     ports: [{ ip: '0.0.0.0', hostPort: 34197, containerPort: 34197, protocol: 'udp' }],
     mounts: [{ type: 'bind', source: '/test/world', destination: '/factorio', readWrite: true, name: null }],
+    adopted: false, registrationStatus: 'discovered',
   });
   assert.equal(servers[1].state, 'exited');
   assert.equal(servers[1].exitCode, 7);
@@ -94,7 +104,10 @@ test('discovers matching running and stopped containers without exposing configu
 
 test('reports Docker failures instead of returning an empty inventory', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'factorio-manager-test-'));
-  const app = createApp({ dockerSocketPath: join(directory, 'missing.sock') });
+  const app = createApp({
+    dockerSocketPath: join(directory, 'missing.sock'),
+    stateFilePath: join(directory, 'registrations.json'),
+  });
   await listen(app, 0, '127.0.0.1');
   t.after(async () => {
     await close(app);
@@ -109,18 +122,22 @@ test('reports invalid Docker responses and containers removed during discovery',
   const directory = await mkdtemp(join(tmpdir(), 'factorio-manager-test-'));
   const socketPath = join(directory, 'docker.sock');
   let invalidList = true;
+  let duplicateIdentity = false;
   const docker = createServer((request, response) => {
     if (request.url === '/containers/json?all=1') {
-      response.end(invalidList ? '{}' : JSON.stringify([
-        { Id: 'a'.repeat(64), Image: 'factoriotools/factorio:stable', Ports: [] },
-      ]));
+      response.end(invalidList ? '{}' : JSON.stringify(duplicateIdentity
+        ? [
+          { Id: 'a'.repeat(64), Image: 'factoriotools/factorio:stable', Ports: [] },
+          { Id: 'a'.repeat(64), Image: 'factoriotools/factorio:stable', Ports: [] },
+        ]
+        : [{ Id: 'a'.repeat(64), Image: 'factoriotools/factorio:stable', Ports: [] }]));
     } else {
       response.writeHead(404);
       response.end();
     }
   });
   await listen(docker, socketPath);
-  const app = createApp({ dockerSocketPath: socketPath });
+  const app = createApp({ dockerSocketPath: socketPath, stateFilePath: join(directory, 'registrations.json') });
   await listen(app, 0, '127.0.0.1');
   t.after(async () => {
     await close(app);
@@ -135,4 +152,272 @@ test('reports invalid Docker responses and containers removed during discovery',
   response = await fetch(url);
   assert.equal(response.status, 503);
   assert.match((await response.json()).error, /HTTP 404/);
+  duplicateIdentity = true;
+  response = await fetch(url);
+  assert.equal(response.status, 503);
+  assert.match((await response.json()).error, /Ambiguous Docker container identity/);
+});
+
+test('adopts a stopped candidate explicitly and preserves a credential-free registration across app restarts', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'factorio-manager-test-'));
+  const socketPath = join(directory, 'docker.sock');
+  const stateFilePath = join(directory, 'registrations.json');
+  const id = 'e'.repeat(64);
+  const imageId = `sha256:${'f'.repeat(64)}`;
+  const dockerMethods = [];
+  const docker = createServer((request, response) => {
+    dockerMethods.push(request.method);
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/containers/json?all=1') {
+      response.end(JSON.stringify([
+        { Id: id, Image: 'factoriotools/factorio:2.0', Ports: [] },
+      ]));
+      return;
+    }
+    response.end(JSON.stringify({
+      Id: id,
+      Image: imageId,
+      Name: '/stopped-world',
+      State: { Status: 'exited', Running: false, ExitCode: 0 },
+      Config: {
+        Image: 'factoriotools/factorio:2.0',
+        Labels: { 'factorio.version': '2.0.0' },
+        Env: ['RCON_PASSWORD=secret-value'],
+      },
+      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null },
+      Mounts: [{ Type: 'bind', Source: '/test/stopped-world', Destination: '/factorio', RW: true }],
+    }));
+  });
+  await listen(docker, socketPath);
+  let app = createApp({ dockerSocketPath: socketPath, stateFilePath });
+  await listen(app, 0, '127.0.0.1');
+  t.after(async () => {
+    await close(app);
+    await close(docker);
+    await rm(directory, { recursive: true });
+  });
+
+  const base = `http://127.0.0.1:${app.address().port}`;
+  let response = await fetch(`${base}/api/servers/${id}/adopt`, { method: 'POST' });
+  assert.equal(response.status, 201);
+  const body = await response.text();
+  assert.doesNotMatch(body, /RCON_PASSWORD|secret-value/);
+  const { registration } = JSON.parse(body);
+  assert.equal(registration.id, id);
+  assert.equal(registration.imageId, imageId);
+  assert.equal(registration.version, '2.0.0');
+  assert.deepEqual(registration.mounts, [
+    { type: 'bind', source: '/test/stopped-world', destination: '/factorio', readWrite: true, name: null },
+  ]);
+  assert.equal(registration.state, undefined);
+  assert.equal((await fetch(`${base}/api/servers/${id}/adopt`, { method: 'POST' })).status, 409);
+  assert.deepEqual(new Set(dockerMethods), new Set(['GET']));
+
+  response = await fetch(`${base}/api/servers`);
+  let { servers } = await response.json();
+  assert.equal(servers[0].state, 'exited');
+  assert.equal(servers[0].adopted, true);
+  assert.equal(servers[0].registrationStatus, 'adopted');
+  assert.equal(servers[0].managementBlocked, true);
+  assert.match(servers[0].managementBlockReason, /ownership cannot be verified/);
+
+  const saved = await readFile(stateFilePath, 'utf8');
+  assert.doesNotMatch(saved, /RCON_PASSWORD|secret-value|Env/);
+  assert.equal((await stat(stateFilePath)).mode & 0o777, 0o600);
+
+  await close(app);
+  app = createApp({ dockerSocketPath: socketPath, stateFilePath });
+  await listen(app, 0, '127.0.0.1');
+  response = await fetch(`http://127.0.0.1:${app.address().port}/api/servers`);
+  ({ servers } = await response.json());
+  assert.equal(servers[0].adopted, true);
+  assert.equal(servers[0].registeredAt, registration.registeredAt);
+});
+
+test('shows missing registrations separately from same-name replacement containers', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'factorio-manager-test-'));
+  const socketPath = join(directory, 'docker.sock');
+  const stateFilePath = join(directory, 'registrations.json');
+  const oldId = '1'.repeat(64);
+  const replacementId = '2'.repeat(64);
+  let candidates = [{ Id: oldId, Image: 'factoriotools/factorio:stable', Ports: [] }];
+  const docker = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/containers/json?all=1') {
+      response.end(JSON.stringify(candidates));
+      return;
+    }
+    const id = request.url.split('/')[2];
+    response.end(JSON.stringify({
+      Id: id,
+      Image: `sha256:${'3'.repeat(64)}`,
+      Name: '/same-name',
+      State: { Status: 'running', Running: true, ExitCode: 0 },
+      Config: { Image: 'factoriotools/factorio:stable', Labels: {} },
+      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null },
+      Mounts: [{ Type: 'bind', Source: `/test/${id}`, Destination: '/factorio', RW: true }],
+    }));
+  });
+  await listen(docker, socketPath);
+  const app = createApp({ dockerSocketPath: socketPath, stateFilePath });
+  await listen(app, 0, '127.0.0.1');
+  t.after(async () => {
+    await close(app);
+    await close(docker);
+    await rm(directory, { recursive: true });
+  });
+
+  const base = `http://127.0.0.1:${app.address().port}`;
+  assert.equal((await fetch(`${base}/api/servers/${oldId}/adopt`, { method: 'POST' })).status, 201);
+  candidates = [{ Id: replacementId, Image: 'factoriotools/factorio:stable', Ports: [] }];
+  const response = await fetch(`${base}/api/servers`);
+  const { servers } = await response.json();
+  const oldRegistration = servers.find((server) => server.id === oldId);
+  const replacement = servers.find((server) => server.id === replacementId);
+  assert.equal(oldRegistration.state, 'missing');
+  assert.equal(oldRegistration.registrationStatus, 'missing');
+  assert.equal(replacement.name, 'same-name');
+  assert.equal(replacement.adopted, false);
+  assert.equal(replacement.registrationStatus, 'discovered');
+  assert.equal((await fetch(`${base}/api/servers/${replacementId}/adopt`, { method: 'POST' })).status, 409);
+});
+
+test('reports drift, blocks conflicts, and accepts only a fresh explicit review', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'factorio-manager-test-'));
+  const socketPath = join(directory, 'docker.sock');
+  const stateFilePath = join(directory, 'registrations.json');
+  const id = '5'.repeat(64);
+  const otherId = '6'.repeat(64);
+  let conflict = false;
+  let hostPort = '34197';
+  let restart = 'no';
+  const docker = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/containers/json?all=1') {
+      response.end(JSON.stringify([
+        { Id: id, Image: 'factoriotools/factorio:stable', Ports: [], Mounts: [] },
+        { Id: otherId, Image: 'unrelated:latest', Mounts: conflict
+          ? [{ Type: 'bind', Source: '/test/world/subdir', Destination: '/data' }] : [] },
+      ]));
+      return;
+    }
+    response.end(JSON.stringify({
+      Id: id, Image: `sha256:${'7'.repeat(64)}`, Name: '/world',
+      State: { Status: 'exited', Running: false, ExitCode: 0 },
+      Config: { Image: 'factoriotools/factorio:stable', Labels: {} },
+      HostConfig: { RestartPolicy: { Name: restart }, NetworkMode: 'bridge',
+        PortBindings: { '34197/udp': [{ HostIp: '', HostPort: hostPort }] } },
+      Mounts: [{ Type: 'bind', Source: '/test/world', Destination: '/factorio', RW: true }],
+    }));
+  });
+
+  await listen(docker, socketPath);
+  const app = createApp({ dockerSocketPath: socketPath, stateFilePath });
+  await listen(app, 0, '127.0.0.1');
+  t.after(async () => { await close(app); await close(docker); await rm(directory, { recursive: true }); });
+  const base = `http://127.0.0.1:${app.address().port}`;
+  const inventory = async () => (await (await fetch(`${base}/api/servers`)).json()).servers[0];
+  const adopt = () => fetch(`${base}/api/servers/${id}/adopt`, { method: 'POST' });
+  const review = (token) => fetch(`${base}/api/servers/${id}/review/${token}`, { method: 'POST' });
+
+  conflict = true;
+  assert.equal((await adopt()).status, 409);
+  conflict = false;
+  assert.equal((await adopt()).status, 201);
+  let server = await inventory();
+  assert.deepEqual(server.drift, []);
+  assert.equal(server.ownership.status, 'unverified');
+  assert.equal(server.managementBlocked, true);
+  hostPort = '34198';
+  restart = 'unless-stopped';
+  server = await inventory();
+  assert.deepEqual(server.drift.map((change) => change.field), ['restartPolicy', 'portBindings']);
+  const token = server.reviewToken;
+  hostPort = '34199';
+  assert.equal((await review(token)).status, 409);
+  server = await inventory();
+  conflict = true;
+  assert.equal((await review(server.reviewToken)).status, 409);
+  server = await inventory();
+  assert.equal(server.ownership.status, 'conflict');
+  assert.equal(server.reviewToken, null);
+  conflict = false;
+  server = await inventory();
+  assert.equal((await review(server.reviewToken)).status, 200);
+  server = await inventory();
+  assert.deepEqual(server.drift, []);
+  assert.equal(server.managementBlocked, true);
+});
+
+test('reports registration persistence failures instead of claiming adoption succeeded', { skip: process.platform !== 'linux' }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'factorio-manager-test-'));
+  const socketPath = join(directory, 'docker.sock');
+  const id = '3'.repeat(64);
+  const docker = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/containers/json?all=1') {
+      response.end(JSON.stringify([
+        { Id: id, Image: 'factoriotools/factorio:stable', Ports: [] },
+      ]));
+      return;
+    }
+    response.end(JSON.stringify({
+      Id: id,
+      Image: `sha256:${'4'.repeat(64)}`,
+      Name: '/persist-failure',
+      State: { Status: 'exited', Running: false, ExitCode: 0 },
+      Config: { Image: 'factoriotools/factorio:stable', Labels: {} },
+      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null },
+      Mounts: [],
+    }));
+  });
+
+  await listen(docker, socketPath);
+  const stateFilePath = '/proc/self/registrations.json';
+  const app = createApp({ dockerSocketPath: socketPath, stateFilePath });
+  await listen(app, 0, '127.0.0.1');
+  t.after(async () => {
+    await close(app);
+    await close(docker);
+    await rm(directory, { recursive: true });
+  });
+
+  const response = await fetch(`http://127.0.0.1:${app.address().port}/api/servers/${id}/adopt`, {
+    method: 'POST',
+  });
+  assert.equal(response.status, 500);
+  assert.match((await response.json()).error, /Registration state could not be saved/);
+});
+
+test('preserves legacy registrations and requires review of missing port configuration', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'factorio-manager-test-'));
+  const socketPath = join(directory, 'docker.sock');
+  const stateFilePath = join(directory, 'registrations.json');
+  const id = '8'.repeat(64);
+  const registration = {
+    id, name: 'legacy', image: 'factoriotools/factorio:stable', imageId: 'sha256:old',
+    version: null, restartPolicy: 'no', networkMode: 'bridge', ports: [], mounts: [],
+    registeredAt: '2026-01-01T00:00:00.000Z',
+  };
+  await writeFile(stateFilePath, JSON.stringify({ version: 1, registrations: [registration] }));
+  const docker = createServer((request, response) => {
+    response.end(JSON.stringify(request.url === '/containers/json?all=1'
+      ? [{ Id: id, Image: registration.image, Ports: [], Mounts: [] }]
+      : { Id: id, Name: '/legacy', Image: 'sha256:old',
+        State: { Status: 'exited', Running: false, ExitCode: 0 },
+        Config: { Image: registration.image }, HostConfig: { NetworkMode: 'bridge', RestartPolicy: { Name: 'no' }, PortBindings: null },
+        Mounts: [] }));
+  });
+  await listen(docker, socketPath);
+  const app = createApp({ dockerSocketPath: socketPath, stateFilePath });
+  await listen(app, 0, '127.0.0.1');
+  t.after(async () => { await close(app); await close(docker); await rm(directory, { recursive: true }); });
+  const base = `http://127.0.0.1:${app.address().port}`;
+  const { servers } = await (await fetch(`${base}/api/servers`)).json();
+  assert.deepEqual(servers[0].drift.map((change) => change.field), ['restartRetries', 'portBindings']);
+  assert.equal((await fetch(`${base}/api/servers/${id}/review/${servers[0].reviewToken}`, { method: 'POST' })).status, 200);
+  const state = JSON.parse(await readFile(stateFilePath, 'utf8'));
+  assert.equal(state.version, 2);
+  assert.deepEqual(state.registrations[0].portBindings, {});
+  assert.equal(state.registrations[0].restartRetries, null);
 });

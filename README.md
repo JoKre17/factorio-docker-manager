@@ -1,9 +1,10 @@
 # Factorio Docker Manager
 
 A separate, private management service for Factorio Docker servers. It can
-discover likely Factorio containers in a **read-only dashboard** when Docker
-access is explicitly enabled. Adoption, server controls, configuration editing
-and save management are not implemented yet.
+discover likely Factorio containers and explicitly register them when Docker
+access is enabled. Registration is informational only: it does not change a
+container or Factorio data. Server controls, configuration editing and save
+management are not implemented yet.
 
 The project is independent of the third-party
 [Factorio Docker image](https://github.com/factoriotools/factorio-docker);
@@ -44,6 +45,14 @@ The socket gives the manager effectively **host-level Docker privileges**, even
 when mounted read-only. Only enable it on a trusted host and network. The
 dashboard reports an error if Docker access is unavailable; the service's
 `/healthz` endpoint checks only that the HTTP server is responding.
+
+Registrations are stored in the Compose-managed `manager-state` volume at
+`/data/registrations.json`. They survive container recreation and contain
+container identity/configuration and mount metadata, but never container
+environment variables or credentials. The dashboard reports drift and known
+mount conflicts; exclusive ownership remains unverified and management is
+blocked. See [development and operations](docs/development.md) for the state
+format, limitations and recovery guidance.
 
 The image entrypoint executes the image command, which defaults to
 `node src/index.js`; a command passed to `docker run` replaces that default.

@@ -3,8 +3,8 @@
 ## Requirements and commands
 
 Docker with Compose is sufficient to build and run the manager. A Docker socket
-is needed for discovery, but not for running the HTTP service. No Factorio
-container, database, npm install or build tool is needed.
+is needed for discovery and adoption, but not for running the HTTP service. No
+Factorio container, database, npm install or build tool is needed.
 Alternatively, run locally with Node.js 18 or newer:
 
 ```sh
@@ -17,6 +17,61 @@ HTTP tests use a temporary loopback port and a simulated Docker socket in a new
 temporary directory. Docker integration tests use isolated manager containers.
 No test starts Factorio or uses its data. Follow the
 isolated integration-test rules in [progress](progress.md).
+
+## Registration state
+
+The manager stores explicit container registrations in the versioned JSON file
+`/data/registrations.json` by default. Set `STATE_FILE` to change the path when
+running Node directly. Both Compose configurations mount a dedicated named
+volume at `/data`, so registrations survive manager-container recreation.
+`docker compose down` preserves the volume; removing it explicitly also removes
+the registrations.
+
+The file records the full immutable Docker container ID, configured image and
+image ID, Factorio version label, network/restart settings, ports, mounts, and
+registration time. It does not record container environment variables,
+credentials, or arbitrary Docker inspection data. Writes use a versioned
+schema, a private temporary file, file/directory synchronization, and atomic
+replacement. A new state directory is created with mode `0700` and the state
+file is written with mode `0600`.
+
+Adoption is `POST /api/servers/{container-id}/adopt`; it re-discovers the
+container before recording it and rejects known mount conflicts. The dashboard
+keeps missing registrations visible and never associates a replacement by
+name; same-name adoption is rejected until the old registration is resolved.
+Adoption and review do not change containers or Factorio data. Every adopted
+registration remains informational only and blocked from management.
+
+The dashboard compares image identity, name, version label, mounts, configured
+port bindings, network mode and restart policy with the registered snapshot.
+Environment variables and other configuration are not compared; credentials
+are not stored.
+Review displays previous and current values and requires confirmation. The
+server reinspects before accepting a review and rejects stale reviews and known
+mount conflicts. Review changes only the snapshot; it does not certify mount
+ownership, accept replacements, or prevent subsequent external changes.
+
+Mount checks compare all Docker container mount metadata, including unmarked
+and stopped containers. Equal and parent/child source paths and equal named
+volumes are conflicts. By default host paths are not visible in the manager
+container, and lexical comparisons cannot detect symlink or mount aliases.
+Optionally set `DOCKER_HOST_ROOT` to an absolute path that genuinely exposes
+the Docker daemon host's filesystem root to the manager, for best-effort
+resolution of existing, accessible paths. This variable does not create a mount;
+using a root bind mount exposes sensitive host files to the manager. Absolute
+symlinks, inaccessible paths, different mount namespaces, remote daemons,
+volume drivers, and aliases can defeat resolution. A resolved path is used
+only to detect additional conflicts, never to claim ownership is verified.
+Non-Docker processes and changes between checks remain outside its control.
+
+If state is malformed or its version is unsupported, the API reports an error
+instead of resetting it. Stop the manager and back up the state volume/file
+before recovery. Restore a known-good copy or deliberately repair the JSON
+while preserving unique container IDs. Version 1 files are read without
+rewriting; their existing records show port configuration and restart retry
+count as requiring review. A successful write upgrades the
+file to version 2, preserving other unreviewed records. Back up state before
+upgrading; older manager versions cannot read version 2.
 
 Normal container build and run:
 
@@ -58,8 +113,9 @@ Socket access grants effectively host-level Docker control, **including with
 the read-only bind mount**. The dashboard is unauthenticated, so use only a
 trusted host and loopback or trusted network. It issues only Docker GET
 requests today, but the socket itself does not enforce that restriction.
-The Docker API may contain sensitive host paths; no environment variables,
-credentials or arbitrary Docker inspection data are sent to the browser.
+The dashboard displays selected container metadata, including mount sources
+that may reveal host paths. It does not expose environment variables,
+credentials or unfiltered Docker inspection data.
 
 The inventory refreshes every 10 seconds and can be refreshed manually. It
 matches only containers whose configured image reference names
@@ -78,6 +134,7 @@ temporary error until the next refresh.
 | `HOST` | local Node: `127.0.0.1`; image/Compose: `0.0.0.0` | HTTP bind address inside the process. Binding to container loopback prevents normal Docker port forwarding. |
 | `PORT` | `3000` | HTTP listener port, an integer from 1 through 65535. Compose also uses it as the container-side mapped port. |
 | `MANAGER_PORT` | `3000` | Compose host-side port, bound to `127.0.0.1`; not an application setting. |
+| `DOCKER_HOST_ROOT` | unset | Optional absolute host-root view for best-effort alias conflict detection; does not establish exclusive ownership. |
 
 For direct Docker use with a different internal port, set `PORT` and adjust
 the container side of `-p`, for example:
@@ -93,8 +150,12 @@ The default command is `node src/index.js`; supplying another command to
 `docker run` or Compose replaces it.
 
 `GET /healthz` reports the HTTP process is responding, not Docker connectivity
-or Factorio health. `GET /api/servers` returns candidates or HTTP 503 with a
-discovery error. Invalid `PORT` values cause startup to fail.
+or Factorio health. `GET /api/servers` returns discovered candidates and
+registrations, or HTTP 503 with a Docker/state error.
+`POST /api/servers/{container-id}/adopt` explicitly registers a currently
+discovered candidate; duplicate IDs return HTTP 409, missing candidates return
+HTTP 404, and persistence failures are reported rather than acknowledged.
+Invalid `PORT` values cause startup to fail.
 
 ## Container integration tests
 

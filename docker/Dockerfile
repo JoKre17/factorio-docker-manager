@@ -5,6 +5,7 @@ ENV NODE_ENV=production \
     PORT=3000
 
 WORKDIR /app
+RUN mkdir -p /data && chmod 700 /data && chown node:node /data
 COPY --chown=node:node package.json ./
 COPY --chown=node:node src/ ./src/
 COPY --chown=node:node public/ ./public/

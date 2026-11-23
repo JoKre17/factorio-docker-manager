@@ -17,7 +17,9 @@
 <body>
   <main>
     <h1>Factorio Server Manager</h1>
-    <p>Read-only discovery. Adoption and controls are not implemented yet.</p>
+    <p>Discovery and explicit registration are available. Registration records a container identity;
+      it does not change the container or Factorio data. Management remains blocked:
+      lifecycle controls are not implemented and exclusive ownership cannot be guaranteed.</p>
     <p>Only containers configured with the official Factorio image name are shown.
       An image name alone does not establish compatibility or ownership.</p>
     <button id="refresh" type="button">Refresh</button>
@@ -25,7 +27,7 @@
     <div class="table-container">
       <table>
         <thead>
-          <tr><th>Server</th><th>Image / version</th><th>State / health</th>
+          <tr><th>Server</th><th>Registration</th><th>Image / version</th><th>State / health</th>
             <th>Restart policy</th><th>Network / ports</th><th>Mounts</th></tr>
         </thead>
         <tbody id="servers"></tbody>
@@ -59,6 +61,78 @@
       element.append(list);
     }
 
+    function registrationCell(row, server) {
+      const element = row.insertCell();
+      if (!server.adopted) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = 'Adopt';
+        button.addEventListener('click', () => adoptServer(server.id));
+        element.append(button);
+        return;
+      }
+
+      const label = document.createElement('strong');
+      label.textContent = server.registrationStatus === 'missing'
+        ? 'Registered container missing'
+        : 'Adopted (registration only)';
+      element.append(label);
+      const details = document.createElement('p');
+      details.textContent = server.managementBlockReason;
+      element.append(details);
+      if (server.drift?.length) {
+        const heading = document.createElement('p');
+        heading.textContent = 'Changes since registration:';
+        element.append(heading);
+        const list = document.createElement('ul');
+        for (const change of server.drift) {
+          const item = document.createElement('li');
+          item.textContent = `${change.field}: ${JSON.stringify(change.previous)} → ${JSON.stringify(change.current)}`;
+          list.append(item);
+        }
+        element.append(list);
+      }
+      if (server.ownership) {
+        const ownership = document.createElement('p');
+        ownership.textContent = `Ownership: ${server.ownership.status}. ${[...server.ownership.conflicts, ...server.ownership.issues].join(' ')}`;
+        element.append(ownership);
+      }
+      if (server.reviewToken) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = 'Review and accept changes';
+        button.addEventListener('click', () => reviewServer(server));
+        element.append(button);
+      }
+    }
+
+    async function reviewServer(server) {
+      if (!confirm(`Accept the displayed changes for ${server.name}? This updates the registration only and does not verify ownership.`)) return;
+      try {
+        const response = await fetch(`/api/servers/${server.id}/review/${server.reviewToken}`, { method: 'POST' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        await loadServers();
+      } catch (error) {
+        status.className = 'error';
+        status.textContent = `Unable to accept changes: ${error.message}`;
+      }
+    }
+
+    async function adoptServer(id) {
+      try {
+        const response = await fetch(`/api/servers/${id}/adopt`, { method: 'POST' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        status.className = '';
+        status.textContent = `Registered ${data.registration.name}. Refreshing inventory...`;
+        await loadServers();
+      } catch (error) {
+        status.className = 'error';
+        status.textContent = `Unable to register server: ${error.message}`;
+      }
+    }
+
     async function loadServers() {
       if (loading) return;
       loading = true;
@@ -71,6 +145,7 @@
         for (const server of data.servers) {
           const row = table.insertRow();
           cell(row, `${server.name} (${server.id.slice(0, 12)})`);
+          registrationCell(row, server);
           cell(row, `${server.image}\nVersion: ${server.version ?? 'unknown'}`).style.whiteSpace = 'pre-line';
           const state = `${server.state}\nHealth: ${server.health ?? 'not available'}`
             + (server.exitCode === null ? '' : `\nExit code: ${server.exitCode}`);
@@ -86,8 +161,10 @@
           )));
         }
         status.className = '';
+        const candidates = data.servers.filter((server) => !server.adopted).length;
+        const adopted = data.servers.length - candidates;
         status.textContent = data.servers.length
-          ? `${data.servers.length} candidate server(s). Updated ${new Date().toLocaleTimeString()}.`
+          ? `${candidates} discovered candidate(s), ${adopted} registration(s). Updated ${new Date().toLocaleTimeString()}.`
           : 'No matching containers found.';
       } catch (error) {
         table.replaceChildren();

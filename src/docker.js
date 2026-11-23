@@ -36,29 +36,43 @@ function dockerGet(socketPath, path) {
   });
 }
 
-export async function discoverServers(socketPath) {
+export async function discoverInventory(socketPath) {
   const containers = await dockerGet(socketPath, '/containers/json?all=1');
   if (!Array.isArray(containers)) {
     throw new Error('Invalid Docker container list');
   }
 
+  const identities = new Set();
+  for (const container of containers) {
+    if (!container || typeof container.Id !== 'string' || !/^[a-f0-9]{64}$/.test(container.Id)) {
+      throw new Error('Invalid Docker container ID');
+    }
+    if (identities.has(container.Id)) {
+      throw new Error(`Ambiguous Docker container identity: ${container.Id}`);
+    }
+    identities.add(container.Id);
+  }
+
   const candidates = containers.filter((container) => (
     typeof container.Image === 'string' && factorioImage.test(container.Image)
   ));
-  return Promise.all(candidates.map(async (container) => {
-    if (typeof container.Id !== 'string' || !/^[a-f0-9]{64}$/.test(container.Id)) {
-      throw new Error('Invalid Docker container ID');
-    }
+  const servers = await Promise.all(candidates.map(async (container) => {
     const details = await dockerGet(socketPath, `/containers/${container.Id}/json`);
     if (!details || !details.State || !details.Config || !details.HostConfig
-      || !Array.isArray(details.Mounts) || !Array.isArray(container.Ports)) {
+      || typeof details.Image !== 'string' || !Object.hasOwn(details.HostConfig, 'PortBindings')
+      || !Array.isArray(details.Mounts)
+      || !Array.isArray(container.Ports)) {
       throw new Error(`Invalid Docker container details for ${container.Id}`);
+    }
+    if (details.Id !== container.Id || details.Config.Image !== container.Image) {
+      throw new Error(`Docker container identity changed during inspection: ${container.Id}`);
     }
 
     return {
       id: container.Id,
       name: typeof details.Name === 'string' ? details.Name.replace(/^\//, '') : container.Id,
       image: container.Image,
+      imageId: details.Image,
       version: details.Config.Labels?.['factorio.version'] ?? null,
       state: details.State.Status,
       health: details.State.Health?.Status ?? null,
@@ -66,6 +80,7 @@ export async function discoverServers(socketPath) {
       startedAt: details.State.StartedAt,
       finishedAt: details.State.FinishedAt,
       restartPolicy: details.HostConfig.RestartPolicy?.Name ?? null,
+      restartRetries: details.HostConfig.RestartPolicy?.MaximumRetryCount ?? null,
       networkMode: details.HostConfig.NetworkMode,
       ports: container.Ports.map((port) => ({
         ip: port.IP ?? null,
@@ -73,6 +88,7 @@ export async function discoverServers(socketPath) {
         containerPort: port.PrivatePort,
         protocol: port.Type,
       })),
+      portBindings: details.HostConfig.PortBindings ?? {},
       mounts: details.Mounts.map((mount) => ({
         type: mount.Type,
         source: mount.Source,
@@ -82,4 +98,9 @@ export async function discoverServers(socketPath) {
       })),
     };
   }));
+  return { servers, containers };
+}
+
+export async function discoverServers(socketPath) {
+  return (await discoverInventory(socketPath)).servers;
 }

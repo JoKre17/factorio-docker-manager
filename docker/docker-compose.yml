@@ -9,9 +9,15 @@ services:
     environment:
       HOST: "${HOST:-0.0.0.0}"
       PORT: "${PORT:-3000}"
+      STATE_FILE: /data/registrations.json
+      DOCKER_HOST_ROOT: "${DOCKER_HOST_ROOT:-}"
     ports:
       - "127.0.0.1:${MANAGER_PORT:-3000}:${PORT:-3000}"
     volumes:
+      - manager-state-dev:/data
       - ../src:/app/src:ro
       - ../public:/app/public:ro
     command: ["node", "--watch", "src/index.js"]
+
+volumes:
+  manager-state-dev:

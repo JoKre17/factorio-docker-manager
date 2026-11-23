@@ -32,7 +32,15 @@
   them. Manager-created containers should have Docker restart policy `no`.
 - Detect manual changes and container replacement; do not silently revert or
   recreate containers. Reinspect before operations and fail closed on
-  uncertain ownership or conflicting mounts.
+  uncertain ownership or conflicting mounts. An operator's attestation or
+  container labels alone must not override uncertain ownership. Registration
+  and snapshot review remain informational and do not authorize management.
+- Persist explicit registrations as versioned JSON under `/data`, using a
+  Compose-managed volume and atomic replacement. Registration snapshots omit
+  environment variables and credentials. Drift is reviewed explicitly and
+  known conflicts checked against all Docker containers, not only labeled
+  ones. Exclusive ownership cannot yet be proven; adoption remains
+  informational only and management is blocked.
 - Each server needs its own host UDP game port; optional published RCON uses
   a separate TCP port. Keep RCON private. Do not equate the running container,
   health status, and externally reachable endpoint.
@@ -47,5 +55,5 @@
   possible Factorio hostname-to-port mechanism.
 
 These are intended design decisions, not claims that the features exist.
-Detailed design choices such as a future controller boundary, persistence format,
-backup retention defaults and secret storage remain open.
+Detailed design choices such as a future controller boundary, backup retention
+defaults and secret storage remain open.
