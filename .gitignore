@@ -4,3 +4,4 @@ data/
 .env.*
 !.env.example
 npm-debug.log*
+.e2e-*/

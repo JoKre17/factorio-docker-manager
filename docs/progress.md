@@ -13,8 +13,16 @@
   recorded in the registration snapshot.
   Explicit review updates the registration only; it does not modify containers
   or Factorio data. An optional dedicated-root trusted-host deployment can
-  verify supported mappings without proving absolute exclusivity. Adopted
-  entries remain registration-only and management is unimplemented.
+  verify supported mappings without proving absolute exclusivity.
+- Adopted containers with verified ownership and no drift/conflict can be
+  started, gracefully stopped (60 s grace, force-kill reported as failure) and
+  restarted from the dashboard or API. Requests are token-checked, reinspected,
+  serialized per server and recorded in a small durable journal; stop and
+  restart need confirmation. Timeouts and manager restarts during an operation
+  yield `uncertain`/`interrupted` results that block that server until
+  acknowledged. Restart-policy warnings are shown; nothing is restarted
+  automatically and save selection is not touched. See
+  [architecture](architecture.md#lifecycle-controls).
 - Running and stopped discovered candidates have on-demand timestamped Docker
   log snapshots, bounded output and explicit retry/error handling. The dashboard
   distinguishes Docker state and health from unverified Factorio readiness.
@@ -24,7 +32,7 @@
 - A non-root container image, normal and development Compose files, and
   GitHub Actions and GitLab CI image-build/test workflows provide the initial
   packaging.
-- No Factorio servers are created or controlled; there is no configuration
+- No Factorio servers are created; there is no configuration
   editor, save handling, or authentication. Discovery and adoption are separate
   operations.
 
@@ -73,6 +81,20 @@ test passed after adding filesystem-type and data-child permission checks. A
 real ext4 manager bind with a simulated server mapping also changed from
 verified to unverified when its new test directory lost write permission.
 
+Feature 4 validation: `npm test` (simulated Docker fixtures covering
+running/stopped, concurrency, external changes, stop timeout/force-kill and
+manager restart during an operation, restart never starting after a
+force-kill/changes, and post-Docker journal write failure) and the opt-in real-Docker test with two
+new disposable containers (graceful stop, restart, 304 no-change and a
+SIGTERM-ignoring container force-killed after 1 s). No Factorio image, data or
+existing container was used. The manager-API end-to-end script
+(`e2e/docker-e2e.sh`) could **not** verify ownership on the development
+daemon because an unrelated existing Compose container has a named volume
+(correctly fail closed); it confirmed that controls were refused and its test
+containers were untouched, so API-level control against real Docker is
+**not validated** there. Known limitations: see
+[development](development.md#lifecycle-controls).
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is
@@ -83,9 +105,9 @@ in the [feature roadmap](roadmap.md).
    operator attestation and labels are not overrides. Registration and snapshot
    review remain informational and external races remain possible.
 2. Expand discovery; optional log streaming, search and filtering remain future work.
-3. Implement explicit start, graceful stop and restart with per-server
-   serialization, reinspection, drift detection and visible failures. Do not
-   restart a container automatically after an exit.
+3. Validate feature 4 end-to-end through the manager API on a compatible
+   isolated Docker daemon. Feature 5 can proceed independently on features 1
+   and 2, but feature 6 requires feature 4 to be complete.
 4. Add offline backups and staged restore only after safe mount resolution,
    pre-change backups and recovery behavior are implemented and tested.
 

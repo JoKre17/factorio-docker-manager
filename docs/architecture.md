@@ -17,7 +17,9 @@ it still includes the runtime and tools supplied by that base image.
 The manager uses Docker GET requests for discovery, reinspection and bounded
 log snapshots. Explicit
 adoption records a credential-free snapshot in a Compose-managed state volume;
-it does not modify, start or stop containers or touch Factorio data. The
+it does not modify, start or stop containers or touch Factorio data. The only
+mutating Docker requests are `POST /containers/{id}/start` and `stop?t=N` for one validated, adopted and verified container (see
+[lifecycle controls](#lifecycle-controls)); no general Docker API is exposed. The
 default Compose setup does not mount the socket; an explicit override enables
 it.
 
@@ -55,8 +57,9 @@ No frontend framework or package is required for these interactions. The
 dashboard, discovery, explicit registration, drift reporting and explicit
 baseline review are implemented. The manager compares configured port bindings
 rather than runtime port mappings, so stopping a server is not port drift.
-Adopted records remain informational only; scoped ownership verification does
-not prove absolute exclusivity, and lifecycle and data-management APIs are not implemented.
+Scoped ownership verification does
+not prove absolute exclusivity. Lifecycle controls are implemented; data-management
+APIs are not.
 
 Discovery currently polls all containers, including stopped ones, and matches
 the configured upstream image reference. Image IDs, renamed or derived images
@@ -80,7 +83,60 @@ never mounts the host root or offers arbitrary path access. See the detailed
 [setup and limitations](development.md#dedicated-data-directory-and-ownership-checks).
 Registration and snapshot review cannot override an unverified result. Future
 operations must re-inspect immediately, reject drift and conflicts and account
-for TOCTOU and external changes. Management remains unimplemented.
+for TOCTOU and external changes.
+
+## Lifecycle controls
+
+`src/operations.js` implements start, graceful stop and restart. Each request
+carries a per-action control token, a hash of the container's identity, state,
+start/finish times, configuration, ownership result and registration, which the
+dashboard obtains from `/api/servers`. For stop and restart the body must also
+contain `confirm: true`. The flow is:
+
+1. Reject requests for a server that already has an operation running (no
+   queueing; other servers are independent), or whose previous operation is
+   `uncertain` or `interrupted` and not acknowledged.
+2. Write a `running` record to the durable journal (`operations.json` beside
+   the registration file; owner-only, atomic). If that fails, nothing is sent
+   to Docker.
+3. Reinspect the container and all mounts immediately. Require an adopted
+   registration, verified ownership, no conflicts, no drift, a matching token
+   and a compatible state (start: exited/created; stop and restart: running).
+   Otherwise return HTTP 409 and restore the previous record.
+4. Return HTTP 202 and perform the Docker request in the background, with
+   progress phases (`checking`, `stopping`, `starting`, `verifying`) visible in
+   `/api/servers` and `GET /api/servers/{id}/operation`. Stop passes a grace
+   period (default 60 s, `STOP_TIMEOUT_SECONDS` 1-600); Docker sends SIGTERM
+   and force-kills after that. The HTTP request timeout is the grace period
+   plus 30 s.
+   **Restart is not Docker's restart endpoint**, which would hide a force-kill
+   and start anyway. It is a confirmed stop, verification that the container
+   exited with code 0, a fresh reinspection (same ID and image, verified
+   ownership, no drift or conflict, state exited), and only then a start. A
+   force-kill (137), failed, uncertain or nonzero stop, or any change during the
+   stop, aborts with the container left stopped and a message saying it was not
+   started.
+5. Reinspect and classify the outcome: `succeeded`, `failed` (definitive Docker
+   rejection, a state that does not match, a start that exited, a stop that
+   ended in exit code 137 after force-kill, or no change because someone else
+   already changed the state) or `uncertain` (timeout, connection failure,
+   Docker 5xx, or an unverifiable result). The journal receives the final
+   result. Success means only that Docker reports the expected state; Factorio
+   readiness is not verified.
+
+`uncertain` results, force-killed stops, results whose final journal write
+failed (`journalUnresolved`; the durable record still says `running`), and
+`running` records found after a manager restart (shown as `interrupted`), block
+further controls for that server until the operator checks the container,
+logs and saves and explicitly acknowledges the record, which also saves the
+result durably (acknowledgement fails and stays blocked while the journal is
+unwritable) (`POST /api/servers/{id}/operations/acknowledge`). Docker keeps running
+or completes an operation that the manager no longer awaits. A journal that
+cannot be read, is invalid or cannot be written disables controls (fail closed).
+Requests must be `application/json` and, when an `Origin` header is present,
+same-origin; the body is limited to 2 KiB. The manager does not set a restart
+policy, change environment or save selection, or remove containers; Docker
+restart policies other than `no` are displayed as warnings.
 
 Conceptual future storage (not implemented):
 

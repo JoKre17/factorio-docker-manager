@@ -1,10 +1,20 @@
 import { createServer } from 'node:http';
+import { dirname, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { discoverInventory, readContainerLogs } from './docker.js';
 import { RegistrationError, RegistrationStore } from './registrations.js';
+import { LifecycleController, OperationError, lifecycleFor } from './operations.js';
 import { driftFor, ownershipFor, reviewToken } from './safety.js';
 
 const page = await readFile(new URL('../public/index.html', import.meta.url));
+
+function configuredStopTimeout() {
+  const text = process.env.STOP_TIMEOUT_SECONDS ?? '60';
+  if (!/^\d+$/.test(text) || Number(text) < 1 || Number(text) > 600) {
+    throw new Error('STOP_TIMEOUT_SECONDS must be an integer between 1 and 600');
+  }
+  return Number(text);
+}
 
 function json(response, status, value) {
   response.writeHead(status, {
@@ -14,13 +24,14 @@ function json(response, status, value) {
   response.end(JSON.stringify(value));
 }
 
-async function withRegistration(server, registration, containers, ownershipContext) {
+async function withRegistration(server, registration, containers, ownershipContext, operations) {
   if (!registration) {
     return { ...server, adopted: false, registrationStatus: 'discovered' };
   }
   const ownership = await ownershipFor(server, containers, ownershipContext);
   server = { ...server, mappingFingerprint: ownership.mappingFingerprint };
   const drift = driftFor(server, registration);
+  const lifecycle = lifecycleFor({ server, registration, ownership, drift }, operations.get(server.id), operations.error);
   return {
     ...server,
     adopted: true,
@@ -29,19 +40,20 @@ async function withRegistration(server, registration, containers, ownershipConte
     drift,
     ownership,
     reviewToken: drift.length && !ownership.conflicts.length ? reviewToken(server, registration, ownership) : null,
-    managementBlocked: true,
-    managementBlockReason: ownership.status === 'verified'
-      ? 'Management is not implemented; verification is limited to the supported trusted-host model.'
-      : 'Management is not implemented; ownership cannot be verified under the supported model.',
+    lifecycle,
+    operation: operations.get(server.id),
+    managementBlocked: lifecycle.blockedReason !== null,
+    managementBlockReason: lifecycle.blockedReason
+      ?? 'Verified under the supported trusted-host model; external changes remain possible.',
   };
 }
 
-async function mergeInventory(servers, registrations, containers, ownershipContext) {
+async function mergeInventory(servers, registrations, containers, ownershipContext, operations) {
   const byId = new Map(registrations.map((registration) => [registration.id, registration]));
   const inventory = await Promise.all(servers.map((server) => {
     const registration = byId.get(server.id);
     byId.delete(server.id);
-    return withRegistration(server, registration, containers, ownershipContext);
+    return withRegistration(server, registration, containers, ownershipContext, operations);
   }));
 
   for (const registration of byId.values()) {
@@ -63,6 +75,7 @@ async function mergeInventory(servers, registrations, containers, ownershipConte
       finishedAt: null,
       adopted: true,
       registrationStatus: 'missing',
+      operation: operations.get(registration.id),
       managementBlocked: true,
       managementBlockReason: 'The registered container is missing; replacements are not adopted automatically.',
     });
@@ -85,6 +98,10 @@ export function createApp({
   dataView = process.env.DEDICATED_DATA_ENABLED === '1' ? '/managed-data' : null,
   selfId = process.env.HOSTNAME,
   readMountInfo,
+  operationsFilePath = join(dirname(stateFilePath), 'operations.json'),
+  stopTimeoutSeconds = configuredStopTimeout(),
+  requestMarginMs = 30000,
+  settleMs = 2000,
 } = {}) {
   const registrations = new RegistrationStore(stateFilePath);
   let activeLogs = 0;
@@ -95,7 +112,68 @@ export function createApp({
       : null;
     return result;
   }
+  async function evaluate(id) {
+    const [{ servers, containers, ownershipContext }, stored] = await Promise.all([inventory(), registrations.list()]);
+    const registration = stored.find((item) => item.id === id) ?? null;
+    const found = servers.find((item) => item.id === id);
+    if (!registration || !found) return { registration, server: null };
+    const ownership = await ownershipFor(found, containers, ownershipContext);
+    const server = { ...found, mappingFingerprint: ownership.mappingFingerprint };
+    return { registration, server, ownership, drift: driftFor(server, registration) };
+  }
+  const lifecycle = new LifecycleController({
+    socketPath: dockerSocketPath, journalPath: operationsFilePath, evaluate, stopTimeoutSeconds, requestMarginMs, settleMs,
+  });
   return createServer(async (request, response) => {
+    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|acknowledge)$/.exec(request.url ?? '');
+    if (operation) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
+        response.end('Method not allowed\n');
+        return;
+      }
+      try {
+        const origin = request.headers.origin;
+        if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+          throw new OperationError('Cross-origin lifecycle requests are not accepted.', 403);
+        }
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new OperationError('Lifecycle requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 2048) throw new OperationError('Lifecycle request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new OperationError('Lifecycle requests need a JSON object body.', 400);
+        }
+        if (operation[2] === 'acknowledge') {
+          json(response, 200, { operation: await lifecycle.acknowledge(operation[1], body.operationId) });
+        } else {
+          json(response, 202, { operation: await lifecycle.request(operation[1], operation[2], body) });
+        }
+      } catch (error) {
+        const known = error instanceof OperationError || error instanceof RegistrationError;
+        if (!known) console.error('Lifecycle request failed:', error.message);
+        json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Docker inspection failed; no operation was started.',
+        });
+      }
+      return;
+    }
+
+    const status = /^\/api\/servers\/([a-f0-9]{64})\/operation$/.exec(request.url ?? '');
+    if (status && request.method === 'GET') {
+      const records = await lifecycle.records();
+      json(response, 200, { operation: records.get(status[1]), journalError: records.error });
+      return;
+    }
+
     const logs = /^\/api\/servers\/([a-f0-9]{64})\/logs$/.exec(request.url ?? '');
     if (logs) {
       if (request.method !== 'GET') {
@@ -208,11 +286,12 @@ export function createApp({
 
     if (request.url === '/api/servers') {
       try {
-        const [{ servers, containers, ownershipContext }, adopted] = await Promise.all([
+        const [{ servers, containers, ownershipContext }, adopted, operations] = await Promise.all([
           inventory(),
           registrations.list(),
+          lifecycle.records(),
         ]);
-        json(response, 200, { servers: await mergeInventory(servers, adopted, containers, ownershipContext) });
+        json(response, 200, { servers: await mergeInventory(servers, adopted, containers, ownershipContext, operations) });
       } catch (error) {
         console.error('Server inventory failed:', error.message);
         if (error instanceof RegistrationError) {

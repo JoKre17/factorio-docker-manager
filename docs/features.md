@@ -16,7 +16,9 @@ Unless noted otherwise, features below are **planned**, not implemented. See
 - Require explicit registration/adoption; reject ambiguous matches and
   overlapping data mounts. Detect external changes and require review rather
   than silently reverting them.
-- Provide explicit start, graceful stop and restart with confirmation for
+- **Implemented (feature 4):** explicit start, graceful stop and restart for
+  verified adopted containers, with the safeguards in
+  [architecture](architecture.md#lifecycle-controls). Original intent: provide explicit start, graceful stop and restart with confirmation for
   disruptive actions, progress and errors. Starting without selecting a new
   world must not implicitly change it. Never automatically restart on failure.
 - Show timestamped logs with bounded history, filtering, search and reconnect
@@ -58,8 +60,10 @@ Unless noted otherwise, features below are **planned**, not implemented. See
 
 ## Additional ideas and future security improvements
 
-- Add a visible operation journal and recovery checklist for interrupted
-  operations; include a dry-run preview for restore and retention actions.
+- Extend the minimal lifecycle journal into a general operation journal with
+  history, a recovery checklist for interrupted operations, and notification
+  of external restarts or unexpected exits; add a Factorio-aware readiness
+  check (for example RCON or log markers) instead of Docker state alone; include a dry-run preview for restore and retention actions.
 - Add a read-only diagnostics/export view with secrets redacted and an explicit
   test for backup restorability in an isolated environment.
 - Add authentication, authorization, CSRF protection, secure session

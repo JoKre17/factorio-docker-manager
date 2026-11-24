@@ -293,3 +293,10 @@ export function reviewToken(server, registration, ownership) {
   const snapshot = Object.fromEntries(fields.map((field) => [field, server[field]]));
   return createHash('sha256').update(JSON.stringify(stable({ snapshot, registration, ownership }))).digest('hex');
 }
+
+export function controlToken(server, registration, ownership, action) {
+  const fields = ['id', 'name', 'image', 'imageId', 'version', 'state', 'startedAt', 'finishedAt', 'exitCode',
+    'restartPolicy', 'restartRetries', 'networkMode', 'mounts', 'portBindings', 'mappingFingerprint'];
+  const snapshot = Object.fromEntries(fields.map((field) => [field, server[field]]));
+  return createHash('sha256').update(JSON.stringify(stable({ action, snapshot, registration, ownership }))).digest('hex');
+}

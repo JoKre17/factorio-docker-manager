@@ -219,7 +219,7 @@ test('adopts a stopped candidate explicitly and preserves a credential-free regi
   assert.equal(servers[0].adopted, true);
   assert.equal(servers[0].registrationStatus, 'adopted');
   assert.equal(servers[0].managementBlocked, true);
-  assert.match(servers[0].managementBlockReason, /ownership cannot be verified/);
+  assert.match(servers[0].managementBlockReason, /not verified/);
 
   const saved = await readFile(stateFilePath, 'utf8');
   assert.doesNotMatch(saved, /RCON_PASSWORD|secret-value|Env/);
@@ -474,7 +474,7 @@ test('verifies a scoped volume through Docker inspection and detects backend map
   let server = await inventory();
   assert.equal(server.ownership.status, 'verified');
   assert.deepEqual(server.drift, []);
-  assert.equal(server.managementBlocked, true);
+  assert.equal(server.managementBlocked, false);
   filesystemType = 'nfs';
   server = await inventory();
   assert.equal(server.ownership.status, 'unverified');

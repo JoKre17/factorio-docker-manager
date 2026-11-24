@@ -19,9 +19,12 @@
   <main>
     <h1>Factorio Server Manager</h1>
     <p>Discovery and explicit registration are available. Registration records a container identity;
-      it does not change the container or Factorio data. Management remains blocked:
-      lifecycle controls are not implemented. Verified ownership is limited to the documented
-      trusted-host model; absolute exclusivity cannot be guaranteed.</p>
+      it does not change the container or Factorio data. Management remains blocked unless an
+      adopted container has verified ownership, no unreviewed changes, no mount conflict and no
+      unresolved operation. Start, stop and restart are the only controls; stop and restart
+      interrupt players and need confirmation. Verified ownership is limited to the documented
+      trusted-host model; absolute exclusivity cannot be guaranteed, and nothing prevents
+      external changes.</p>
     <p>Only containers configured with the official Factorio image name are shown.
       An image name alone does not establish compatibility or ownership.</p>
     <button id="refresh" type="button">Refresh</button>
@@ -49,6 +52,8 @@
     const table = document.getElementById('servers');
     const refresh = document.getElementById('refresh');
     let loading = false;
+    let operationRunning = false;
+    let lastLoad = 0;
     const diagnostics = document.getElementById('diagnostics');
     const logsTitle = document.getElementById('logs-title');
     const logsStatus = document.getElementById('logs-status');
@@ -132,7 +137,7 @@
       const label = document.createElement('strong');
       label.textContent = server.registrationStatus === 'missing'
         ? 'Registered container missing'
-        : 'Adopted (registration only)';
+        : 'Adopted';
       element.append(label);
       const details = document.createElement('p');
       details.textContent = server.managementBlockReason;
@@ -154,11 +159,69 @@
         ownership.textContent = `Ownership: ${server.ownership.status}. ${[...server.ownership.conflicts, ...server.ownership.issues].join(' ')}`;
         element.append(ownership);
       }
+      lifecycleControls(element, server);
       if (server.reviewToken) {
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = 'Review and accept changes';
         button.addEventListener('click', () => reviewServer(server));
+        element.append(button);
+      }
+    }
+
+    const actionText = {
+      start: 'Start', stop: 'Stop gracefully', restart: 'Restart',
+    };
+
+    async function lifecycleRequest(server, action, body) {
+      try {
+        const response = await fetch(`/api/servers/${server.id}/operations/${action}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        status.className = '';
+        status.textContent = action === 'acknowledge' ? 'Result acknowledged.' : `${actionText[action]} requested; progress is shown below.`;
+      } catch (error) {
+        status.className = 'error';
+        status.textContent = `${actionText[action] ?? 'Acknowledgement'} was not performed: ${error.message}`;
+      }
+      await loadServers();
+    }
+
+    function lifecycleControls(element, server) {
+      const operation = server.operation;
+      if (operation) {
+        const line = document.createElement('p');
+        line.className = ['failed', 'uncertain', 'interrupted'].includes(operation.status) || operation.needsAcknowledgement ? 'error' : '';
+        line.textContent = `Last operation: ${operation.action} ${operation.status}`
+          + `${operation.status === 'running' ? ` (${operation.phase})` : ''}. ${operation.message ?? ''}`
+          + (operation.warnings?.length ? ` Warnings: ${operation.warnings.join(' ')}` : '');
+        element.append(line);
+        if (operation.needsAcknowledgement) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = 'I checked the container; acknowledge result';
+          button.addEventListener('click', () => lifecycleRequest(server, 'acknowledge', { operationId: operation.id }));
+          element.append(button);
+        }
+      }
+      if (!server.lifecycle) return;
+      if (server.lifecycle.restartPolicyWarning) {
+        const warning = document.createElement('p');
+        warning.textContent = server.lifecycle.restartPolicyWarning;
+        element.append(warning);
+      }
+      for (const [action, entry] of Object.entries(server.lifecycle.actions)) {
+        if (!entry.available) continue;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = actionText[action];
+        button.addEventListener('click', () => {
+          if (entry.requiresConfirmation && !confirm(`${actionText[action]} ${server.name}? Connected players will be disconnected. The manager will reinspect first and will not change the save selection.`
+            + (action === 'stop' ? ` Docker force-kills the server if it has not stopped after the grace period.` : ''))) return;
+          lifecycleRequest(server, action, { token: entry.token, confirm: entry.requiresConfirmation ? true : undefined });
+        });
         element.append(button);
       }
     }
@@ -227,6 +290,8 @@
             diagnosticCell.append(button);
           }
         }
+        operationRunning = data.servers.some((server) => server.operation?.status === 'running');
+        lastLoad = Date.now();
         status.className = '';
         const candidates = data.servers.filter((server) => !server.adopted).length;
         const adopted = data.servers.length - candidates;
@@ -245,7 +310,7 @@
 
     refresh.addEventListener('click', loadServers);
     loadServers();
-    setInterval(loadServers, 10000);
+    setInterval(() => { if (operationRunning || Date.now() - lastLoad >= 10000) loadServers(); }, 1500);
   </script>
 </body>
 </html>

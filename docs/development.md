@@ -228,8 +228,10 @@ configured mount and permissions; they are not covered by this example.
 
 Socket access grants effectively host-level Docker control, **including with
 the read-only bind mount**. The dashboard is unauthenticated, so use only a
-trusted host and loopback or trusted network. It issues only Docker GET
-requests today, but the socket itself does not enforce that restriction.
+trusted host and loopback or trusted network. The manager sends Docker GET
+requests, plus start and stop POSTs for verified adopted containers (restart is
+a verified stop followed by a rechecked start, never Docker's `/restart`; see [lifecycle controls](#lifecycle-controls)); the socket itself, including a
+read-only mount, does not enforce any such restriction.
 The dashboard displays selected container metadata, including mount sources
 that may reveal host paths. It does not expose environment variables or
 unfiltered Docker inspection data, but logs can contain credentials and other
@@ -289,10 +291,37 @@ or Factorio health. `GET /api/servers` returns discovered candidates and
 registrations, or HTTP 503 with a Docker/state error.
 `GET /api/servers/{full-container-id}/logs` reinspects an official-image
 candidate and returns `{text, truncated}`, or HTTP 503 if unavailable.
+`POST /api/servers/{id}/operations/{start|stop|restart}` takes
+`{"token", "confirm"}` and returns HTTP 202 with an operation record, or 400
+(missing confirmation/token, bad content type), 403 (cross-origin), 404, 409
+(stale, blocked, duplicate or conflicting) or 503 (journal/Docker failure).
+`POST .../operations/acknowledge` takes `{"operationId"}`.
 `POST /api/servers/{container-id}/adopt` explicitly registers a currently
 discovered candidate; duplicate IDs return HTTP 409, missing candidates return
 HTTP 404, and persistence failures are reported rather than acknowledged.
 Invalid `PORT` values cause startup to fail.
+
+## Lifecycle controls
+
+Controls appear on adopted containers whose ownership is verified (see the
+dedicated-directory setup above) and have no drift. **Start** needs no
+confirmation and does not change Factorio configuration or save selection;
+note that upstream's own latest-save behavior still applies. **Stop** and
+**restart** ask for confirmation and use a stop grace period of 60 s by default
+(`STOP_TIMEOUT_SECONDS`, 1-600). Restart is a verified graceful stop followed by
+a freshly checked start; it never starts after a force-kill, failure,
+uncertainty or change. A force-kill (exit code 137) is a failure because the
+latest save may be incomplete, and must be acknowledged before any start. Operation state is stored in `operations.json` beside
+`STATE_FILE` (owner-only); recovery means checking the container with Docker
+and its logs, then acknowledging the dashboard entry, or deleting a corrupt
+journal only after verifying nothing is running. The manager never restarts a
+container after an exit and never changes its Docker restart policy; if the
+policy is not `no`, the dashboard warns that Docker or the host may restart it.
+Known limitations: external actors can still change containers between
+reinspection and the Docker call; Docker state is not Factorio readiness;
+a restarted manager
+cannot learn the outcome of an interrupted operation beyond current Docker
+state; pause, kill, remove and create are not offered.
 
 ## Container integration tests
 
@@ -300,6 +329,28 @@ Invalid `PORT` values cause startup to fail.
 docker build -f docker/Dockerfile -t factorio-docker-manager:test .
 sh test/docker-integration.sh factorio-docker-manager:test
 ```
+
+The opt-in test `test/docker-lifecycle.test.js` runs the Docker control layer
+against two new disposable containers (no Factorio image, mounts or data;
+they are removed by ID afterwards), including a graceful exit and a
+SIGTERM-ignoring container force-killed after a 1 s grace period:
+
+```sh
+DOCKER_LIFECYCLE_TEST_IMAGE=factorio-docker-manager:test node --test test/docker-lifecycle.test.js
+```
+
+`e2e/docker-e2e.sh MANAGER_IMAGE` is an opt-in end-to-end test of the manager
+API against a real daemon, using a `mktemp -d` directory under the project (`.e2e-*`),
+a temporary local image tag (only if it did not already exist) and new
+containers; cleanup removes only the container IDs, tag and directory it
+successfully created. It needs ownership to verify,
+which fails closed if **any** other container on the daemon has an unsupported
+mount (for example a Compose named volume). It then exits with status 3 after
+confirming that controls are refused and the container is untouched. Run it on
+a clean, dedicated rootful daemon with ext4/xfs/btrfs storage to exercise
+start, restart, stop and force-kill through the API.
+The API exposes a server-side `operation.needsAcknowledgement` flag that the
+dashboard uses to show the acknowledge button for every blocking result.
 
 The script runs the Node tests, including simulated Docker API discovery, inside
 the built image and checks the actual entrypoint, non-root user, HTTP responses,

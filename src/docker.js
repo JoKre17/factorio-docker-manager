@@ -212,3 +212,44 @@ export async function readContainerLogs(socketPath, id, signal) {
     truncated,
   };
 }
+
+// Docker's own restart endpoint is deliberately absent: it hides force-kills and starts regardless.
+const lifecycleActions = new Set(['start', 'stop']);
+
+export class DockerControlError extends Error {
+  constructor(message, { status = null, definitive = false } = {}) {
+    super(message);
+    this.name = 'DockerControlError';
+    this.status = status;
+    this.definitive = definitive;
+  }
+}
+
+// The only mutating Docker requests the manager can send; the path is fixed to
+// start or stop of one validated container ID.
+export function controlContainer(socketPath, id, action, { graceSeconds, timeoutMs }) {
+  if (!lifecycleActions.has(action) || !/^[a-f0-9]{64}$/.test(id)) {
+    return Promise.reject(new TypeError('Unsupported container operation'));
+  }
+  const query = action === 'stop' ? `?t=${Number(graceSeconds)}` : '';
+  return new Promise((resolve, reject) => {
+    const req = request({ socketPath, path: `/containers/${id}/${action}${query}`, method: 'POST' }, (response) => {
+      response.resume();
+      response.on('aborted', () => reject(new DockerControlError('Docker connection was interrupted.')));
+      response.on('end', () => {
+        const status = response.statusCode;
+        if (status === 204) resolve({ changed: true });
+        else if (status === 304) resolve({ changed: false });
+        else {
+          reject(new DockerControlError(`Docker rejected the ${action} request (HTTP ${status}).`,
+            { status, definitive: status >= 400 && status < 500 }));
+        }
+      });
+    });
+    const timer = setTimeout(() => req.destroy(new DockerControlError(`Docker did not answer the ${action} request within ${Math.round(timeoutMs / 1000)} s.`)), timeoutMs);
+    req.on('close', () => clearTimeout(timer));
+    req.on('error', (error) => reject(error instanceof DockerControlError ? error
+      : new DockerControlError('Docker connection failed.')));
+    req.end();
+  });
+}

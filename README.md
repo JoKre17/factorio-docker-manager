@@ -5,8 +5,10 @@ discover likely Factorio containers and explicitly register them when Docker
 access is enabled. It can also show bounded snapshots of recent Docker logs.
 Logs may contain credentials and are accessible to anyone who can reach the
 unauthenticated dashboard; keep it private. Registration is informational only: it does not change a
-container or Factorio data. Server controls, configuration editing and save
-management are not implemented yet.
+container or Factorio data. For adopted containers with verified ownership, it
+can explicitly start, gracefully stop and restart the container (restart is a
+verified graceful stop followed by a rechecked start). Configuration
+editing and save management are not implemented yet.
 
 The project is independent of the third-party
 [Factorio Docker image](https://github.com/factoriotools/factorio-docker);
@@ -54,7 +56,10 @@ container identity/configuration and mount metadata, but never container
 environment variables or credentials. The dashboard reports drift and known
 mount conflicts. An optional dedicated-directory deployment can verify mappings
 within a strict trusted-host model; it does not guarantee absolute exclusivity.
-Management remains unimplemented and blocked. See
+Start, stop and restart are blocked unless ownership is verified, nothing has
+drifted and no earlier operation is unresolved; stop and restart require
+confirmation, and the manager never restarts a container automatically or
+changes its restart policy or save selection. See
 [development and operations](docs/development.md) for setup, limitations and
 state recovery.
 

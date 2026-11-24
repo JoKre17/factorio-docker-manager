@@ -96,6 +96,15 @@ not HTML. Test running/stopped containers, errors and output bounds.
 
 **Prerequisites:** 1 and 2.
 
+**Partial:** start, graceful stop (60 s default grace) and restart (a verified stop then a rechecked start) for verified,
+undrifted adopted containers with token/confirmation checks, per-server
+serialization, immediate reinspection, progress, a minimal durable operation
+journal and explicit acknowledgement of uncertain or interrupted results. See
+[architecture](architecture.md#lifecycle-controls) for limits; Docker state is
+not Factorio readiness. The complete manager API workflow still needs a
+successful real-Docker test on a compatible isolated daemon before this feature
+is complete. Feature 6 may extend the journal.
+
 Implement start, graceful stop and restart only for explicitly adopted,
 verified containers. Reinspect immediately before changes, serialize operations
 per server, confirm disruptive actions, and report progress, failures and
