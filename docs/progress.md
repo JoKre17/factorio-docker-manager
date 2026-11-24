@@ -99,11 +99,16 @@ force-kill/changes, and post-Docker journal write failure) and the opt-in real-D
 new disposable containers (graceful stop, restart, 304 no-change and a
 SIGTERM-ignoring container force-killed after 1 s). No Factorio image, data or
 existing container was used. The manager-API end-to-end script
-(`e2e/docker-e2e.sh`) could **not** verify ownership on the development
-daemon because an unrelated existing Compose container has a named volume
-(correctly fail closed); it confirmed that controls were refused and its test
-containers were untouched, so API-level control against real Docker is
-**not validated** there. Known limitations: see
+(`e2e/docker-e2e.sh`) cannot verify ownership on the development daemon because
+an unrelated existing Compose container has a named volume (correctly fail
+closed; it exits 3 after confirming controls are refused). It **passed** on a
+separate disposable privileged Docker-in-Docker daemon (`docker:dind`, no host
+socket or host networking, `/var/lib/docker` and the work directory bind-mounted
+from a new ext4 directory, script run as a non-root user with the nested socket
+group): manager API start, restart, graceful stop, a SIGTERM-ignoring container
+force-killed (exit 137, failed, blocked until acknowledged) and refusal of stale
+requests, all with real Docker and new containers only. The nested daemon,
+directory and image were removed afterwards. Known limitations: see
 [development](development.md#lifecycle-controls).
 Feature 5 initial focused validation: five tests cover metadata-only reporting with
 unchanged save bytes, symlink escapes, missing and over-limit directories,
@@ -145,10 +150,8 @@ in the [feature roadmap](roadmap.md).
    operator attestation and labels are not overrides. Registration and snapshot
    review remain informational and external races remain possible.
 2. Expand discovery; optional log streaming, search and filtering remain future work.
-3. Validate feature 4 end-to-end through the manager API on a compatible
-   isolated Docker daemon. Feature 5 remains partial: the limited folder
-   listing does not establish Factorio's actual save paths. Feature 6 still
-   requires feature 4 to be complete and verified save-path behavior.
+3. Complete feature 5: the limited folder listing does not establish
+   Factorio's actual save paths. Feature 6 requires verified save-path behavior.
 4. Add offline backups and staged restore only after safe mount resolution,
    pre-change backups and recovery behavior are implemented and tested.
 

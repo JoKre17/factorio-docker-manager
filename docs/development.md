@@ -371,7 +371,14 @@ which fails closed if **any** other container on the daemon has an unsupported
 mount (for example a Compose named volume). It then exits with status 3 after
 confirming that controls are refused and the container is untouched. Run it on
 a clean, dedicated rootful daemon with ext4/xfs/btrfs storage to exercise
-start, restart, stop and force-kill through the API.
+start, restart, stop and force-kill through the API, for example inside a
+disposable `docker run --privileged --network none -e DOCKER_TLS_CERTDIR= docker:dind` with
+new ext4 bind mounts for `/var/lib/docker` and the work directory (copy `e2e/`
+there, load the manager image with `docker save | docker exec -i ... docker
+load`, and run the script with `docker exec -u 1000:<socket gid>`; ownership
+verification requires a non-root manager). Never share the host socket with the
+nested daemon. Privileged containers carry host-level risks; use only a trusted
+image and isolated test resources.
 The API exposes a server-side `operation.needsAcknowledgement` flag that the
 dashboard uses to show the acknowledge button for every blocking result.
 
