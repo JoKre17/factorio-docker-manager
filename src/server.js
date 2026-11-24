@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { discoverInventory, inspectSaveFolderConfiguration, readContainerLogs } from './docker.js';
+import { BackupError, BackupStore, backupLimits } from './backups.js';
 import { RegistrationError, RegistrationStore } from './registrations.js';
 import { LifecycleController, OperationError, lifecycleFor } from './operations.js';
 import { dataDirectoryFor, driftFor, ownershipFor, reviewToken } from './safety.js';
@@ -13,6 +14,15 @@ function configuredStopTimeout() {
   const text = process.env.STOP_TIMEOUT_SECONDS ?? '60';
   if (!/^\d+$/.test(text) || Number(text) < 1 || Number(text) > 600) {
     throw new Error('STOP_TIMEOUT_SECONDS must be an integer between 1 and 600');
+  }
+  return Number(text);
+}
+
+function configuredBytes(name, fallback, minimum) {
+  const text = process.env[name];
+  if (text === undefined) return fallback;
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text)) || Number(text) < minimum) {
+    throw new Error(`${name} must be an integer of at least ${minimum} bytes`);
   }
   return Number(text);
 }
@@ -103,10 +113,18 @@ export function createApp({
   stopTimeoutSeconds = configuredStopTimeout(),
   requestMarginMs = 30000,
   settleMs = 2000,
+  backupLimitOverrides = {
+    maxBytes: configuredBytes('BACKUP_MAX_BYTES', backupLimits.maxBytes, 1),
+    reserveBytes: configuredBytes('BACKUP_RESERVE_BYTES', backupLimits.reserveBytes, 0),
+  },
+  backupHooks = null,
+  statfsFn,
 } = {}) {
   const registrations = new RegistrationStore(stateFilePath);
   let activeLogs = 0;
   let activeSaves = 0;
+  let activeBackupLists = 0;
+  const backups = new BackupStore({ limits: backupLimitOverrides, hooks: backupHooks, ...(statfsFn ? { statfsFn } : {}) });
   async function inventory() {
     const result = await discoverInventory(dockerSocketPath, { selfId: dataView ? selfId : null });
     result.ownershipContext = dataView
@@ -125,9 +143,10 @@ export function createApp({
   }
   const lifecycle = new LifecycleController({
     socketPath: dockerSocketPath, journalPath: operationsFilePath, evaluate, stopTimeoutSeconds, requestMarginMs, settleMs,
+    backups, configuration: (server) => inspectSaveFolderConfiguration(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
   });
   return createServer(async (request, response) => {
-    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|acknowledge)$/.exec(request.url ?? '');
+    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|acknowledge)$/.exec(request.url ?? '');
     if (operation) {
       if (request.method !== 'POST') {
         response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
@@ -173,6 +192,35 @@ export function createApp({
     if (status && request.method === 'GET') {
       const records = await lifecycle.records();
       json(response, 200, { operation: records.get(status[1]), journalError: records.error });
+      return;
+    }
+
+    const backupList = /^\/api\/servers\/([a-f0-9]{64})\/backups$/.exec(request.url ?? '');
+    if (backupList) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeBackupLists >= 2) {
+        json(response, 503, { error: 'Too many backup list requests; retry shortly.' });
+        return;
+      }
+      activeBackupLists++;
+      try {
+        if (!dataView) throw new BackupError('The dedicated data directory is not configured.', 'failed', 409);
+        const stored = await registrations.list();
+        if (!stored.some((item) => item.id === backupList[1])) {
+          throw new BackupError('Only explicitly adopted servers have backups.', 'failed', 404);
+        }
+        json(response, 200, await backups.list(dataView, backupList[1]));
+      } catch (error) {
+        const known = error instanceof BackupError;
+        if (!known) console.error('Backup listing failed:', error.message);
+        json(response, known ? error.statusCode : 503, { error: known ? error.message : 'Backups could not be listed.' });
+      } finally {
+        activeBackupLists--;
+      }
       return;
     }
 

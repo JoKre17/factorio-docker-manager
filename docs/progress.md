@@ -45,9 +45,18 @@
 - A non-root container image, normal and development Compose files, and
   GitHub Actions and GitLab CI image-build/test workflows provide the initial
   packaging.
+- Stopped, verified, undrifted servers can be backed up manually (offline
+  backup, feature 6; see below). Start/stop/restart and backup are the only
+  container or data operations.
 - No Factorio servers are created; there is no configuration editor, save
-  mutation, upload, selection, backup, restore or authentication. Discovery
-  and adoption are separate operations.
+  upload, selection, restore or authentication. Discovery and adoption are
+  separate operations.
+- Single-instance assumption: the per-server locks, the global backup lock and
+  the operation journal are in-process and assume exactly one active manager
+  per state/data root. They are not cross-process locks; a second manager (or
+  any other writer) is an external actor and running simultaneous managers is
+  unsupported. The restart/interruption test keeps the old instance alive
+  only to simulate a restart; it is not a supported production setup.
 
 Registration state defaults to `/data/registrations.json` (override with
 `STATE_FILE`) and is stored in the root Compose named volume. The JSON file
@@ -64,7 +73,8 @@ adopt a same-name replacement without verifying the container identity.
 
 `POST /api/servers/{container-id}/adopt` re-discovers the candidate immediately
 before recording it. The API reports adopted/missing status, drift and known
-mount conflicts; it exposes no container control operation.
+mount conflicts. Adoption itself never changes a container; controls and backups
+are separate, token-checked operations (see above).
 
 See [development](development.md) to run and test the skeleton. Unit tests use
 in-memory fixtures, a temporary simulated Docker socket and an ephemeral
@@ -178,6 +188,58 @@ with 45 tests passing and two skips (the opt-in real-Docker lifecycle test was
 not configured; device-node creation was unavailable). `git diff --check`
 passed.
 
+## Feature 6: offline backups
+
+Implemented in `src/backups.js` and the `backup` journal action in
+`src/operations.js`. A backup is offered only for an adopted, ownership-verified,
+undrifted server in the supported upstream configuration profile whose container
+is `exited`. It runs under the same per-server journal/serialization as
+lifecycle actions (one backup at a time globally), reinspects the container
+before commit and never starts the server. Any non-successful backup requires
+acknowledgement and blocks start/backup until acknowledged; an interrupted
+`running` record is shown as interrupted after a manager restart.
+
+Layout: `<data>/.manager/backups/<server>/<UTCstamp-random>/{manifest.json,saves,config,mods}`,
+staged in `incomplete-<id>` and committed by rename + fsync; existing backups are
+never overwritten and leftovers are only listed (`incomplete`), never deleted.
+Sources are traversed with pinned descriptors; symlinks, special files, foreign
+mounts and unpacked mod directories fail closed. Caps: 500 saves, 64 config files,
+2000 mod entries, 8 MiB small files, 200 backups/server, `BACKUP_MAX_BYTES`
+(16 GiB) and `BACKUP_RESERVE_BYTES` (256 MiB) free-space reserve. Integrity: sha256
+while copying, read-back comparison, structural ZIP check (EOCD/central directory/local headers).
+Config contents and environment are never returned by the API or logged.
+Listing marks a backup `invalid` if the manifest is malformed or any copied save,
+config or mod settings file is missing, truncated or not a regular file (pinned
+size checks only; contents are not re-hashed).
+Backups are refused if any `SERVER_SETTINGS_FILE`, `SERVER_ID_FILE`,
+`SERVER_ADMINLIST_FILE`, `SERVER_BANLIST_FILE` or `SERVER_WHITELIST_FILE` is set
+to anything but a canonical `/factorio/config/<name>`, so active settings outside
+the copied directory are never silently omitted. ZIP64 archives are rejected as
+unsupported. Mod archives are not copied but every mod file is sha256-hashed in
+the manifest, which records `selfContained: false`; a future restore must fail
+closed unless every listed mod file is available with an identical hash. Before
+commit the data root, server directory, saves/config/mods (including optional
+absence) and the backup directory are reopened and compared with the pinned
+handles, and Docker is rechecked again after the rescan immediately before the
+rename. Only the backup that owns the global lock releases it.
+
+Validation: `npm test` and the rebuilt Docker image integration each passed
+62 tests, with two skips (opt-in real-Docker lifecycle test and unavailable
+device-node creation), including disk-full/EIO,
+size cap, concurrency with lifecycle, external change during copy, interruption
+and restart, symlink/permission refusals. `e2e/docker-e2e.sh` passed on a
+disposable `docker:dind` (new data dirs, new containers; all removed) covering start,
+refused backup while running, stop, backup and listing with real Docker state.
+The Docker-in-Docker run preceded the final listing and concurrency tests.
+
+Known limitations: a valid archive structure does not prove Factorio can load
+it; read-back may be served from page cache; backups are on the same disk (no
+off-host copy); mod archives are not copied (hashes only, not self-contained); no retention
+(feature 11), restore (7) or listing re-hash; residual race window between
+final rescan, recheck and rename; a non-zero exit code only warns; Docker
+state is not game readiness; interrupted staging directories need manual removal; a
+journal with a `backup` action is unreadable by older managers (downgrade caveat).
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is
@@ -190,8 +252,7 @@ in the [feature roadmap](roadmap.md).
 2. Expand discovery; optional log streaming, search and filtering remain future work.
 3. Preserve the feature 5 listing's scoped semantics; later operations must
    independently establish the paths and behavior they rely on.
-4. Add offline backups and staged restore only after safe mount resolution,
-   pre-change backups and recovery behavior are implemented and tested.
+4. Offline backups exist (feature 6); add staged restore (feature 7) using them.
 
 For integration tests, create **new isolated containers and new dedicated
 temporary directories for every save and configuration file**. Never reuse

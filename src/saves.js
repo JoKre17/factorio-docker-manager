@@ -17,7 +17,7 @@ export class SaveInventoryError extends Error {
   }
 }
 
-function descriptorPath(handle, child = '') {
+export function descriptorPath(handle, child = '') {
   return child ? `/proc/self/fd/${handle.fd}/${child}` : `/proc/self/fd/${handle.fd}`;
 }
 
@@ -29,7 +29,7 @@ export async function openSaveMetadataDescriptor(parent, name) {
   return open(descriptorPath(parent, name), fileFlags);
 }
 
-async function mountId(handle) {
+export async function mountId(handle) {
   const info = await readFile(`/proc/self/fdinfo/${handle.fd}`, 'utf8');
   const match = /^mnt_id:\s+(\d+)$/m.exec(info);
   if (!match) throw new SaveInventoryError('The data mount identity is unavailable; save inventory was not read.');

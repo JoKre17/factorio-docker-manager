@@ -348,6 +348,21 @@ a restarted manager
 cannot learn the outcome of an interrupted operation beyond current Docker
 state; pause, kill, remove and create are not offered.
 
+## Offline backups
+
+`POST /api/servers/:id/operations/backup` (with the token from
+`lifecycle.backup`) and `GET /api/servers/:id/backups`. Requires the dedicated
+data deployment, ownership verification and a stopped, undrifted server in the
+supported upstream profile. `BACKUP_MAX_BYTES` and `BACKUP_RESERVE_BYTES` tune
+the size cap and free-space reserve. After a failed or interrupted backup,
+acknowledge the operation; remove `incomplete-*` directories under
+`.manager/backups/<server>/` manually. Limitations are listed in
+[progress](progress.md#feature-6-offline-backups).
+
+Run exactly one manager per state/data root: operation locks and the journal
+are in-process, not cross-process, so a second manager is an unsupported
+external actor.
+
 ## Container integration tests
 
 ```sh

@@ -21,7 +21,7 @@
     <p>Discovery and explicit registration are available. Registration records a container identity;
       it does not change the container or Factorio data. Management remains blocked unless an
       adopted container has verified ownership, no unreviewed changes, no mount conflict and no
-      unresolved operation. Start, stop and restart are the only controls; stop and restart
+      unresolved operation. Start, stop, restart and offline backup of a stopped server are the only controls; stop and restart
       interrupt players and need confirmation. Verified ownership is limited to the documented
       trusted-host model; absolute exclusivity cannot be guaranteed, and nothing prevents
       external changes.</p>
@@ -53,6 +53,14 @@
       <button id="close-saves" type="button">Close and clear inventory</button>
       <p id="saves-status" role="status" aria-live="polite"></p>
       <ul id="saves-list"></ul>
+    </section>
+    <section id="backup-list" hidden>
+      <h2 id="backups-title"></h2>
+      <p>Offline backups are stored under the manager's private data directory, outside the live saves. Archive checks are structural only and do not prove that Factorio can load a save; mod archives are not copied. Backups are on the same disk as the live data and are not off-host copies. Configuration contents are never displayed.</p>
+      <button id="refresh-backups" type="button">Refresh backups</button>
+      <button id="close-backups" type="button">Close</button>
+      <p id="backups-status" role="status" aria-live="polite"></p>
+      <ul id="backups-items"></ul>
     </section>
   </main>
   <script>
@@ -156,6 +164,49 @@
       saveInventory.hidden = true;
     });
 
+    const backupSection = document.getElementById('backup-list');
+    const backupsStatus = document.getElementById('backups-status');
+    const backupsItems = document.getElementById('backups-items');
+    let selectedBackupServer = null;
+
+    async function loadBackups() {
+      if (!selectedBackupServer) return;
+      backupsStatus.className = '';
+      backupsStatus.textContent = 'Reading backup manifests...';
+      backupsItems.replaceChildren();
+      try {
+        const response = await fetch(`/api/servers/${selectedBackupServer.id}/backups`, { cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        backupsStatus.textContent = `${data.backups.length} backup(s); ${data.incomplete.length} incomplete staging director${data.incomplete.length === 1 ? 'y' : 'ies'} (not usable); ${data.unrecognized} unrecognized entr${data.unrecognized === 1 ? 'y' : 'ies'}.`;
+        for (const backup of data.backups) {
+          const item = document.createElement('li');
+          item.textContent = backup.status === 'complete'
+            ? `${backup.id} — ${backup.completedAt} — ${backup.totalBytes.toLocaleString()} bytes — ${backup.saves.length} save file(s), Factorio ${backup.source.factorioVersion ?? 'version unknown'}, ${backup.mods.files.length} mod file(s) hashed (archives not copied; not self-contained)`
+            : `${backup.id} — INVALID: ${backup.reason}`;
+          backupsItems.append(item);
+        }
+      } catch (error) {
+        backupsStatus.className = 'error';
+        backupsStatus.textContent = `Backups unavailable: ${error.message}`;
+      }
+    }
+
+    document.getElementById('refresh-backups').addEventListener('click', loadBackups);
+    document.getElementById('close-backups').addEventListener('click', () => {
+      selectedBackupServer = null;
+      backupsItems.replaceChildren();
+      backupsStatus.textContent = '';
+      backupSection.hidden = true;
+    });
+
+    function showBackups(server) {
+      selectedBackupServer = server;
+      document.getElementById('backups-title').textContent = `Backups: ${server.name}`;
+      backupSection.hidden = false;
+      loadBackups();
+    }
+
     function showSaves(server) {
       selectedSaveServer = server;
       saveInventory.hidden = false;
@@ -231,7 +282,7 @@
     }
 
     const actionText = {
-      start: 'Start', stop: 'Stop gracefully', restart: 'Restart',
+      start: 'Start', stop: 'Stop gracefully', restart: 'Restart', backup: 'Create offline backup',
     };
 
     async function lifecycleRequest(server, action, body) {
@@ -272,6 +323,17 @@
         const warning = document.createElement('p');
         warning.textContent = server.lifecycle.restartPolicyWarning;
         element.append(warning);
+      }
+      if (server.lifecycle.backup?.available) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = actionText.backup;
+        button.addEventListener('click', () => {
+          if (confirm(`Back up ${server.name}? The stopped server's saves, configuration and mod metadata are copied and verified; the server is never started by this operation.`)) {
+            lifecycleRequest(server, 'backup', { token: server.lifecycle.backup.token });
+          }
+        });
+        element.append(button);
       }
       for (const [action, entry] of Object.entries(server.lifecycle.actions)) {
         if (!entry.available) continue;
@@ -355,6 +417,11 @@
               savesButton.textContent = 'View saves folder';
               savesButton.addEventListener('click', () => showSaves(server));
               diagnosticCell.append(savesButton);
+              const backupsButton = document.createElement('button');
+              backupsButton.type = 'button';
+              backupsButton.textContent = 'View backups';
+              backupsButton.addEventListener('click', () => showBackups(server));
+              diagnosticCell.append(backupsButton);
             }
           }
         }

@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { controlContainer } from './docker.js';
-import { controlToken } from './safety.js';
+import { BackupError, newBackupId } from './backups.js';
+import { controlToken, dataDirectoryFor } from './safety.js';
 
 const actions = ['start', 'stop', 'restart'];
+const journalActions = [...actions, 'backup'];
 const disruptive = new Set(['stop', 'restart']);
 const statuses = ['running', 'succeeded', 'failed', 'uncertain'];
 const configFields = ['id', 'name', 'image', 'imageId', 'version', 'restartPolicy', 'restartRetries', 'networkMode',
@@ -24,7 +26,7 @@ function validJournal(value) {
   return value && value.version === 1 && value.operations && typeof value.operations === 'object'
     && !Array.isArray(value.operations)
     && Object.entries(value.operations).every(([id, record]) => /^[a-f0-9]{64}$/.test(id) && record
-      && record.serverId === id && typeof record.id === 'string' && actions.includes(record.action)
+      && record.serverId === id && typeof record.id === 'string' && journalActions.includes(record.action)
       && statuses.includes(record.status) && typeof record.startedAt === 'string'
       && typeof record.acknowledged === 'boolean');
 }
@@ -115,9 +117,17 @@ export function lifecycleFor(evaluation, record, journalError = null) {
       token: reason === null ? controlToken(server, evaluation.registration, ownership, action) : null,
     };
   }
+  const backupReason = blockedReason
+    ?? (server.state === 'exited' ? null : `A backup needs a confirmed stopped container; it is ${server.state}.`);
   return {
     blockedReason,
     actions: result,
+    backup: {
+      available: backupReason === null,
+      reason: backupReason,
+      requiresConfirmation: false,
+      token: backupReason === null ? controlToken(server, evaluation.registration, ownership, 'backup') : null,
+    },
     restartPolicyWarning: server.restartPolicy === 'no' ? null
       : `Docker restart policy "${server.restartPolicy ?? 'unknown'}" can restart this container without the manager (for example after a Docker daemon or host restart). The manager does not change it.`,
   };
@@ -132,8 +142,14 @@ export class LifecycleController {
   #settle;
   #active = new Set();
   #latest = new Map();
+  #backups;
+  #configuration;
+  #backupId = null;
 
-  constructor({ socketPath, journalPath, evaluate, stopTimeoutSeconds = 60, requestMarginMs = 30000, settleMs = 2000 }) {
+  constructor({ socketPath, journalPath, evaluate, stopTimeoutSeconds = 60, requestMarginMs = 30000, settleMs = 2000,
+    backups = null, configuration = async () => null }) {
+    this.#backups = backups;
+    this.#configuration = configuration;
     this.#socketPath = socketPath;
     this.#journal = new Journal(journalPath);
     this.#evaluate = evaluate;
@@ -146,7 +162,9 @@ export class LifecycleController {
     const record = this.#latest.get(id) ?? stored[id] ?? null;
     if (record?.status === 'running' && !this.#active.has(id)) {
       return { ...record, status: 'interrupted', phase: 'interrupted',
-        message: 'The manager stopped or restarted during this operation, so its Docker outcome is unknown.' };
+        message: record.action === 'backup'
+          ? `The manager stopped or restarted during this backup. No recovery point was replaced, but an incomplete staging directory (incomplete-${record.backupId}) may remain and is not a usable backup. The server was not started.`
+          : 'The manager stopped or restarted during this operation, so its Docker outcome is unknown.' };
     }
     return record;
   }
@@ -189,7 +207,7 @@ export class LifecycleController {
   }
 
   async request(id, action, { token, confirm }) {
-    if (!actions.includes(action)) throw new OperationError('Unsupported operation.', 404);
+    if (!journalActions.includes(action)) throw new OperationError('Unsupported operation.', 404);
     if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) {
       throw new OperationError('A current control token is required.', 400);
     }
@@ -197,8 +215,10 @@ export class LifecycleController {
       throw new OperationError(`Confirm the ${action} explicitly; it interrupts connected players.`, 400);
     }
     if (this.#active.has(id)) throw new OperationError('Another operation is already running for this server.', 409);
+    if (action === 'backup' && this.#backupId) throw new OperationError('Another backup is already running; backups run one at a time.', 409);
     this.#active.add(id);
     let background = false;
+    if (action === 'backup') this.#backupId = newBackupId();
     try {
       const { operations } = await this.#journal.read();
       const blocked = previousBlock(this.#effective(id, operations));
@@ -209,6 +229,7 @@ export class LifecycleController {
         message: 'Reinspecting the container before changing it.', warnings: [],
         startedAt: new Date().toISOString(), finishedAt: null, acknowledged: false,
       };
+      if (action === 'backup') record.backupId = this.#backupId;
       try {
         await this.#journal.update((current) => ({ ...current, [id]: record }));
       } catch (error) {
@@ -217,15 +238,20 @@ export class LifecycleController {
       const previous = this.#latest.get(id);
       this.#latest.set(id, record);
       let evaluation;
+      let context = null;
       try {
         evaluation = await this.#evaluate(id);
         if (!evaluation.registration) throw new OperationError('The container is not adopted.', 404);
         if (!evaluation.server) throw new OperationError('The registered container is missing.', 409);
         const lifecycle = lifecycleFor(evaluation, null);
-        const entry = lifecycle.actions[action];
+        const entry = action === 'backup' ? lifecycle.backup : lifecycle.actions[action];
         if (!entry.available) throw new OperationError(entry.reason, 409);
         if (entry.token !== token) {
           throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
+        }
+        if (action === 'backup') {
+          context = await this.#backupContext(evaluation);
+          record.message = 'Reinspected the stopped container; preparing the backup.';
         }
         record.serverName = evaluation.server.name;
         record.previousState = evaluation.server.state;
@@ -247,28 +273,33 @@ export class LifecycleController {
         throw error;
       }
       background = true;
-      this.#execute(id, action, record, evaluation).catch((error) => {
+      this.#execute(id, action, record, evaluation, context).catch((error) => {
         console.error('Lifecycle operation failed unexpectedly:', error.message);
         this.#active.delete(id);
+        if (action === 'backup') this.#backupId = null;
       });
       return this.#view(record);
     } finally {
-      if (!background) this.#active.delete(id);
+      if (!background) {
+        this.#active.delete(id);
+        if (action === 'backup') this.#backupId = null;
+      }
     }
   }
 
-  async #execute(id, action, record, before) {
+  async #execute(id, action, record, before, context) {
     let outcome;
     try {
-      outcome = action === 'restart' ? await this.#restart(id, record, before)
-        : await this.#step(id, action, record, before.server);
+      if (action === 'backup') outcome = await this.#backup(id, record, before, context);
+      else if (action === 'restart') outcome = await this.#restart(id, record, before);
+      else outcome = await this.#step(id, action, record, before.server);
     } catch (error) {
       console.error('Lifecycle operation failed unexpectedly:', error.message);
       outcome = { status: 'uncertain', message: 'The operation could not be verified.' };
     }
     const final = { ...record, status: outcome.status, phase: 'finished', message: outcome.message,
       finishedAt: new Date().toISOString() };
-    if (outcome.forced) final.requiresAcknowledgement = true;
+    if (outcome.forced || (action === 'backup' && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
     try {
       await this.#journal.update((current) => ({ ...current, [id]: final }));
     } catch (error) {
@@ -279,6 +310,63 @@ export class LifecycleController {
     }
     this.#latest.set(id, final);
     this.#active.delete(id);
+    if (action === 'backup') this.#backupId = null;
+  }
+
+  async #backupContext(evaluation) {
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !location) throw new OperationError('The verified server data mapping is unavailable; no backup was started.', 409);
+    const configuration = await this.#configuration(evaluation.server);
+    if (!configuration) {
+      throw new OperationError('The inspected save configuration is missing, ambiguous or unsupported; no backup was started.', 409);
+    }
+    return { location, configuration };
+  }
+
+  // A backup never starts the container, whatever its outcome.
+  async #backup(id, record, before, context) {
+    const unchanged = (value, other, fields) => fields.every((field) => same(value[field], other[field]));
+    const recheck = async () => {
+      let evaluation;
+      let configuration;
+      try {
+        evaluation = await this.#evaluate(id);
+        if (evaluation.server) configuration = await this.#configuration(evaluation.server);
+      } catch {
+        throw new BackupError('The container could not be reinspected before the backup was committed; its consistency is unknown. The server was not started.', 'uncertain');
+      }
+      if (!evaluation.registration || !evaluation.server) {
+        throw new BackupError('The container is no longer present; the backup was discarded.', 'uncertain');
+      }
+      const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+      const entry = lifecycleFor(evaluation, null).backup;
+      if (!entry.available || !location || location.view !== context.location.view || location.child !== context.location.child
+        || configuration !== context.configuration || !same(evaluation.registration, before.registration)
+        || evaluation.ownership.mappingFingerprint !== before.ownership.mappingFingerprint
+        || !unchanged(evaluation.server, before.server, [...configFields, 'state', 'startedAt', 'finishedAt', 'exitCode'])) {
+        throw new BackupError('The container, registration, ownership or data mapping changed during the backup (it may have been started); the backup was discarded as inconsistent. The server was not started by the manager.');
+      }
+    };
+    const server = before.server;
+    try {
+      const summary = await this.#backups.create({
+        view: context.location.view, child: context.location.child, serverId: id, backupId: record.backupId, recheck,
+        onPhase: (phase, message) => { record.phase = phase; record.message = message; },
+        metadata: {
+          createdAt: record.startedAt, operationId: record.id,
+          source: { name: server.name, image: server.image, imageId: server.imageId, factorioVersion: server.version,
+            exitCode: server.exitCode, startedAt: server.startedAt, finishedAt: server.finishedAt, restartPolicy: server.restartPolicy },
+        },
+      });
+      if (server.exitCode !== 0) record.warnings.push(`The container had exited with code ${server.exitCode}; the latest save may be incomplete.`);
+      return { status: 'succeeded', message: `Backup ${summary.id} was created and its copies verified (${summary.totalBytes} bytes; structural archive checks only, loadability is not verified). The server remains stopped.` };
+    } catch (error) {
+      if (!(error instanceof BackupError)) {
+        console.error('Backup failed unexpectedly:', error.message);
+        return { status: 'uncertain', message: 'The backup could not be verified; the server was not started.' };
+      }
+      return { status: error.outcome, message: `${error.message} The server was not started.` };
+    }
   }
 
   // Docker's restart endpoint would hide a force-kill and start anyway, so restart is a verified stop followed by a start.

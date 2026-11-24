@@ -152,6 +152,9 @@ No save is modified.
 
 ## 6. Offline backup and operation recovery
 
+**Status: implemented** (same-disk backups; see [progress](progress.md) and
+[development](development.md#offline-backups) for limits).
+
 **Prerequisites:** 2, 4 and 5.
 
 Add manual offline backups and the minimum durable operation journal needed

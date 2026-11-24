@@ -12,8 +12,9 @@ dedicated-data deployment, it can also show a bounded, read-only listing of
 case-insensitive `.zip` files and metadata in `/factorio/saves`; it never reads
 or modifies save contents. The listing has strict configuration and folder-layout
 requirements and is not an authoritative inventory of saves used by Factorio.
-Configuration editing and save upload/selection/backup/restore are not
-implemented.
+Manual offline backups of stopped, verified servers are available
+(see [development](docs/development.md#offline-backups)). Configuration editing
+and save upload/selection/restore are not implemented.
 
 The project is independent of the third-party
 [Factorio Docker image](https://github.com/factoriotools/factorio-docker);

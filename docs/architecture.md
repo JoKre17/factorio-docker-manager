@@ -183,7 +183,8 @@ same-origin; the body is limited to 2 KiB. The manager does not set a restart
 policy, change environment or save selection, or remove containers; Docker
 restart policies other than `no` are displayed as warnings.
 
-Conceptual future storage (not implemented):
+Implemented backup storage is `<data>/.manager/backups/<server-id>/<id>/`
+(manifest.json, saves, config, mods). Conceptual future storage (not implemented):
 
 ```text
 servers/<server-id>/

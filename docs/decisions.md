@@ -56,6 +56,11 @@
   routing cannot select a backend by DNS hostname alone; DNS SRV is a
   possible Factorio hostname-to-port mechanism.
 
+Backup decisions (implemented): backups live under `.manager/backups`, are
+immutable once committed, are staged and committed by atomic rename, never
+auto-deleted, and a failed backup blocks starting until acknowledged. Retention,
+off-host copies, mod archive copying and restore remain open.
+
 These are intended design decisions, not claims that the features exist.
 Detailed design choices such as a future controller boundary, backup retention
 defaults and secret storage remain open.

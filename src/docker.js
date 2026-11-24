@@ -160,7 +160,11 @@ const saveFixedEnvironment = {
 };
 
 // Configuration values stay in memory and never enter registration snapshots or API responses.
-export async function inspectSaveFolderConfiguration(socketPath, server) {
+const configFileKeys = ['SERVER_SETTINGS_FILE', 'SERVER_ID_FILE', 'SERVER_ADMINLIST_FILE', 'SERVER_BANLIST_FILE', 'SERVER_WHITELIST_FILE'];
+
+// With requireDefaultConfigFiles, an active settings/admin/ban/whitelist/id file must be a canonical
+// path directly inside /factorio/config, so a backup of that directory covers it.
+export async function inspectSaveFolderConfiguration(socketPath, server, { requireDefaultConfigFiles = false } = {}) {
   const details = await dockerGet(socketPath, `/containers/${server.id}/json`);
   const config = details?.Config;
   if (details?.Id !== server.id || details.Image !== server.imageId || config?.Image !== server.image
@@ -185,6 +189,14 @@ export async function inspectSaveFolderConfiguration(socketPath, server) {
     if (value !== undefined && !['', 'true', 'false'].includes(value)) return null;
   }
   if (values.get('UPDATE_MODS_ON_START') === 'true') return null;
+  if (requireDefaultConfigFiles) {
+    for (const key of configFileKeys) {
+      const value = values.get(key);
+      if (value === undefined || value === '') continue;
+      const file = value.startsWith('/factorio/config/') ? value.slice('/factorio/config/'.length) : null;
+      if (!file || file === '.' || file === '..' || /[\\/\0]/.test(file)) return null;
+    }
+  }
   const name = values.get('SAVE_NAME');
   if (name && (name === '.' || name === '..' || name.includes('/') || name.includes('\\'))) return null;
   return createHash('sha256')

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 
 const base = 'http://127.0.0.1:3000';
-const [graceful, stubborn] = [process.env.SERVER_GRACEFUL, process.env.SERVER_STUBBORN];
+const [graceful, stubborn, backupTarget] = [process.env.SERVER_GRACEFUL, process.env.SERVER_STUBBORN, process.env.SERVER_BACKUP];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const inventory = async (id) => (await (await fetch(`${base}/api/servers`)).json()).servers.find((s) => s.id === id);
 const post = (id, action, body) => fetch(`${base}/api/servers/${id}/operations/${action}`, {
@@ -23,7 +23,7 @@ async function control(id, action) {
   throw new Error('operation did not finish');
 }
 
-for (const id of [graceful, stubborn]) {
+for (const id of [graceful, stubborn, backupTarget]) {
   const server = await inventory(id);
   if (server.state !== 'created') throw new Error('unexpected initial state');
   const adopted = await fetch(`${base}/api/servers/${id}/adopt`, { method: 'POST' });
@@ -64,4 +64,27 @@ assert.equal(after.managementBlocked, true);
 assert.equal((await post(stubborn, 'start', { token: 'f'.repeat(64) })).status, 409);
 assert.equal((await (await post(stubborn, 'acknowledge', { operationId: killed.id })).json()).operation.acknowledged, true);
 assert.equal((await inventory(stubborn)).lifecycle.actions.start.available, true);
-console.log('end-to-end lifecycle checks passed');
+
+// Offline backup of a verified, stopped server with real Docker state; the manager never starts it.
+const createdTarget = await inventory(backupTarget);
+assert.equal(createdTarget.lifecycle.backup.available, false);
+assert.equal((await control(backupTarget, 'start')).status, 'succeeded');
+const live = await inventory(backupTarget);
+assert.equal(live.lifecycle.backup.available, false);
+assert.equal((await post(backupTarget, 'backup', { token: 'f'.repeat(64) })).status, 409);
+assert.equal((await control(backupTarget, 'stop')).status, 'succeeded');
+const backupResponse = await post(backupTarget, 'backup', { token: (await inventory(backupTarget)).lifecycle.backup.token });
+assert.equal(backupResponse.status, 202, await backupResponse.text());
+let backupOperation;
+for (let i = 0; i < 120; i++) {
+  backupOperation = (await inventory(backupTarget)).operation;
+  if (backupOperation.status !== 'running') break;
+  await sleep(500);
+}
+assert.equal(backupOperation.status, 'succeeded', backupOperation.message);
+assert.equal((await inventory(backupTarget)).state, 'exited');
+const listing = await (await fetch(`${base}/api/servers/${backupTarget}/backups`)).json();
+assert.equal(listing.backups.length, 1);
+assert.equal(listing.backups[0].saves[0].archive, 'central-directory-ok');
+assert.doesNotMatch(JSON.stringify(listing) + JSON.stringify(backupOperation), /e2e-secret/);
+console.log('end-to-end lifecycle and backup checks passed');
