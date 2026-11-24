@@ -111,27 +111,30 @@ export async function readSaveInventory(view, child) {
         if (seen > maxEntries) {
           throw new SaveInventoryError(`The saves directory exceeds the ${maxEntries}-entry inventory limit.`);
         }
-        if (!entry.name.endsWith('.zip')) continue;
-        if (entry.name === '.' || entry.name === '..' || entry.name.includes('/')) {
+        const name = entry.name;
+        if (name.includes('\uFFFD') || name === '.' || name === '..' || name.includes('/')) {
           throw new SaveInventoryError('The saves directory contains an invalid entry; inventory was blocked.', 409);
         }
         let file;
         try {
-          file = await openSaveMetadataDescriptor(saves.handle, entry.name);
+          file = await openSaveMetadataDescriptor(saves.handle, name);
           const first = await file.stat({ bigint: true });
           if (first.isSymbolicLink()) {
-            throw new SaveInventoryError('A save symlink was found; save inventory was blocked.', 409);
+            throw new SaveInventoryError('A symlink was found in the saves directory; inventory was blocked.', 409);
           }
-          if (!first.isFile() || await mountId(file) !== rootMountId || first.size > BigInt(Number.MAX_SAFE_INTEGER)) {
-            throw new SaveInventoryError('A save entry is not a regular file on the verified data mount.', 409);
+          if (!first.isFile() || await mountId(file) !== rootMountId) {
+            throw new SaveInventoryError('A saves directory entry is not a regular file on the verified data mount; nested directories and special files are unsupported.', 409);
+          }
+          if (first.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+            throw new SaveInventoryError('A saves directory entry is too large to represent safely.', 409);
           }
           const second = await file.stat({ bigint: true });
           if (first.dev !== second.dev || first.ino !== second.ino || first.size !== second.size
             || first.mtimeNs !== second.mtimeNs || first.ctimeNs !== second.ctimeNs) {
             throw new SaveInventoryError('A save changed while inventory was being read; refresh and retry.', 409);
           }
-          items.push({ name: entry.name, size: Number(second.size), modifiedAt: modifiedAt(second) });
-          fileSnapshots.push([entry.name, second.dev, second.ino, second.size, second.mtimeNs, second.ctimeNs]
+          if (/\.zip$/i.test(name)) items.push({ name, size: Number(second.size), modifiedAt: modifiedAt(second) });
+          fileSnapshots.push([name, second.dev, second.ino, second.size, second.mtimeNs, second.ctimeNs]
             .map(String));
         } catch (error) {
           if (error instanceof SaveInventoryError) throw error;

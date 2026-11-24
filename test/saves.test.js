@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -37,15 +39,30 @@ async function fixture(t) {
 test('save inventory reports bounded metadata only and leaves save bytes unchanged', async (t) => {
   const { view, world, savePath } = await fixture(t);
   await writeFile(join(world, 'saves', 'notes.txt'), 'not a save');
+  await writeFile(join(world, 'saves', 'UPPER.ZIP'), 'second save');
   const original = await readFile(savePath);
   const result = await readSaveInventory(view, 'world');
-  assert.equal(result.saves.length, 1);
-  assert.equal(result.saves[0].name, 'world.zip');
-  assert.equal(result.saves[0].size, original.length);
+  assert.deepEqual(result.saves.map((item) => item.name), ['UPPER.ZIP', 'world.zip']);
+  assert.equal(result.saves[1].size, original.length);
   assert.equal(result.scope, 'limited-folder-listing');
   assert.ok(Number.isFinite(Date.parse(result.saves[0].modifiedAt)));
   assert.deepEqual([result.currentSave, result.nextSave, result.selectionStatus], [null, null, 'unknown']);
   assert.deepEqual(await readFile(savePath), original);
+});
+
+test('blocks nested directories, non-zip symlinks and undecodable names rather than omitting saves', async (t) => {
+  const { view, world } = await fixture(t);
+  const saves = join(world, 'saves');
+  await mkdir(join(saves, 'nested'));
+  await writeFile(join(saves, 'nested', 'world.zip'), 'nested');
+  await assert.rejects(readSaveInventory(view, 'world'), /nested directories/);
+  await rm(join(saves, 'nested'), { recursive: true });
+  await symlink('.', join(saves, 'alias'));
+  await assert.rejects(readSaveInventory(view, 'world'), /symlink/);
+  await rm(join(saves, 'alias'));
+  const invalid = Buffer.concat([Buffer.from(`${saves}/`), Buffer.from([0xff]), Buffer.from('.zip')]);
+  await writeFile(invalid, 'invalid');
+  await assert.rejects(readSaveInventory(view, 'world'), /invalid entry/);
 });
 
 test('FIFO save entries are rejected without opening the FIFO', async (t) => {
@@ -110,6 +127,27 @@ test('missing saves directories and oversized inventories are visible errors', a
   await assert.rejects(readSaveInventory(view, 'world'), /500-entry inventory limit/);
 });
 
+test('a save removed between directory enumeration and metadata open fails closed', async (t) => {
+  const { view, savePath } = await fixture(t);
+  const originalOpen = fsPromises.open;
+  let removed = false;
+  fsPromises.open = async (path, ...args) => {
+    if (!removed && typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/world\.zip$/.test(path)) {
+      removed = true;
+      await rm(savePath);
+    }
+    return originalOpen(path, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(readSaveInventory(view, 'world'), /missing or inaccessible/);
+    assert.equal(removed, true);
+  } finally {
+    fsPromises.open = originalOpen;
+    syncBuiltinESMExports();
+  }
+});
+
 test('named volume mapping resolves only the verified immediate child without exposing source paths', () => {
   const mount = {
     type: 'volume', source: '/docker/volumes/world/_data', name: 'world',
@@ -142,7 +180,12 @@ test('save endpoint requires adopted verified data and reinspection catches a ch
   let mountChecks = 0;
   let externalFileChange = false;
   let configChange = null;
-  let env = ['SECRET=hidden', 'SAVES=/factorio/saves'];
+  const defaultEnv = [
+    'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    'SAVES=/factorio/saves', 'CONFIG=/factorio/config', 'MODS=/factorio/mods',
+    'SCENARIOS=/factorio/scenarios', 'SCRIPTOUTPUT=/factorio/script-output', 'TOKEN=hidden',
+  ];
+  let env = [...defaultEnv];
   let entrypoint = ['/docker-entrypoint.sh'];
   let cmd = null;
   let inspections = 0;
@@ -206,7 +249,7 @@ test('save endpoint requires adopted verified data and reinspection catches a ch
   const response = await fetch(`${base}/api/servers/${id}/saves`);
   assert.equal(response.status, 200);
   const body = await response.text();
-  assert.doesNotMatch(body, /host-data|SECRET|save contents/);
+  assert.doesNotMatch(body, /host-data|TOKEN|hidden|save contents/);
   assert.equal(JSON.parse(body).saves[0].name, 'world.zip');
   assert.equal(JSON.parse(body).scope, 'limited-folder-listing');
   assert.equal((await readFile(savePath, 'utf8')), 'save contents must not be read or changed');
@@ -228,38 +271,48 @@ test('save endpoint requires adopted verified data and reinspection catches a ch
   namedMapping = false;
 
   for (const invalid of [
-    ['SECRET=hidden'],
-    ['SAVES=/elsewhere'],
-    ['SAVES='],
-    ['SAVES=/factorio/saves/../other'],
-    ['SAVES=/factorio/saves', 'SAVES=/factorio/saves'],
-    ['SAVES=/factorio/saves', 'SAVE_NAME=/elsewhere/secret.zip'],
-    ['SAVES=/factorio/saves', 'SAVE_NAME=../secret.zip'],
-    ['SAVES=/factorio/saves', 'SAVE_NAME=one.zip', 'SAVE_NAME=two.zip'],
-    ['SAVES=/factorio/saves', 'bad-env'],
+    defaultEnv.filter((entry) => !entry.startsWith('SAVES=')),
+    defaultEnv.map((entry) => entry === 'SAVES=/factorio/saves' ? 'SAVES=/elsewhere' : entry),
+    defaultEnv.map((entry) => entry === 'SAVES=/factorio/saves' ? 'SAVES=' : entry),
+    defaultEnv.map((entry) => entry === 'SAVES=/factorio/saves' ? 'SAVES=/factorio/saves/../other' : entry),
+    [...defaultEnv, 'SAVES=/factorio/saves'],
+    [...defaultEnv, 'SAVE_NAME=/elsewhere/secret.zip'],
+    [...defaultEnv, 'SAVE_NAME=../secret.zip'],
+    [...defaultEnv, 'SAVE_NAME=one.zip', 'SAVE_NAME=two.zip'],
+    [...defaultEnv, 'bad-env'],
+    [...defaultEnv, 'BASH_ENV=/factorio/injected'],
+    [...defaultEnv, 'LD_PRELOAD=/factorio/injected'],
+    [...defaultEnv, 'UPDATE_MODS_ON_START=true'],
+    [...defaultEnv, 'LOAD_LATEST_SAVE=invalid'],
+    [...defaultEnv, 'GENERATE_NEW_SAVE=invalid'],
+    defaultEnv.filter((entry) => !entry.startsWith('CONFIG=')),
+    defaultEnv.map((entry) => entry === 'MODS=/factorio/mods' ? 'MODS=/elsewhere' : entry),
+    defaultEnv.map((entry) => entry.startsWith('PATH=') ? 'PATH=/factorio/bin:/bin' : entry),
     null,
   ]) {
     env = invalid;
     const refused = await fetch(`${base}/api/servers/${id}/saves`);
     assert.equal(refused.status, 409);
     const message = await refused.text();
-    assert.doesNotMatch(message, /elsewhere|secret\.zip|host-data|SECRET/);
+    assert.doesNotMatch(message, /elsewhere|secret\.zip|host-data|TOKEN|hidden/);
   }
-  env = ['SECRET=hidden', 'SAVES=/factorio/saves', 'SAVE_NAME=world.zip'];
+  env = [...defaultEnv, 'SAVE_NAME=world.zip'];
   entrypoint = ['/custom-entrypoint'];
   cmd = ['custom-command'];
   const custom = await fetch(`${base}/api/servers/${id}/saves`);
-  assert.equal(custom.status, 200);
-  assert.equal((await custom.json()).scope, 'limited-folder-listing');
+  assert.equal(custom.status, 409);
+  entrypoint = ['/docker-entrypoint.sh'];
+  assert.equal((await fetch(`${base}/api/servers/${id}/saves`)).status, 409);
+  cmd = null;
   entrypoint = null;
   assert.equal((await fetch(`${base}/api/servers/${id}/saves`)).status, 409);
   entrypoint = ['/docker-entrypoint.sh'];
-  cmd = null;
-  env = ['SECRET=hidden', 'SAVES=/factorio/saves'];
+  env = [...defaultEnv];
 
   for (const change of [
-    () => { env = ['SECRET=hidden', 'SAVES=/different']; },
-    () => { env = ['SECRET=hidden', 'SAVES=/factorio/saves', 'SAVE_NAME=other.zip']; },
+    () => { env = defaultEnv.map((entry) => entry === 'SAVES=/factorio/saves' ? 'SAVES=/different' : entry); },
+    () => { env = [...defaultEnv, 'SAVE_NAME=other.zip']; },
+    () => { env = [...defaultEnv, 'BASH_ENV=/factorio/injected']; },
     () => { entrypoint = ['/changed-entrypoint']; },
     () => { cmd = ['changed-command']; },
   ]) {
@@ -268,7 +321,7 @@ test('save endpoint requires adopted verified data and reinspection catches a ch
     const configRaced = await fetch(`${base}/api/servers/${id}/saves`);
     assert.equal(configRaced.status, 409);
     assert.match((await configRaced.json()).error, /configuration changed/i);
-    env = ['SECRET=hidden', 'SAVES=/factorio/saves'];
+    env = [...defaultEnv];
     entrypoint = ['/docker-entrypoint.sh'];
     cmd = null;
   }

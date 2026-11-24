@@ -9,8 +9,9 @@ container or Factorio data. For adopted containers with verified ownership, it
 can explicitly start, gracefully stop and restart the container (restart is a
 verified graceful stop followed by a rechecked start). With the opt-in
 dedicated-data deployment, it can also show a bounded, read-only listing of
-`.zip` files and metadata in `/factorio/saves`; it never reads or modifies save
-contents. This is not an authoritative inventory of saves used by Factorio.
+case-insensitive `.zip` files and metadata in `/factorio/saves`; it never reads
+or modifies save contents. The listing has strict configuration and folder-layout
+requirements and is not an authoritative inventory of saves used by Factorio.
 Configuration editing and save upload/selection/backup/restore are not
 implemented.
 

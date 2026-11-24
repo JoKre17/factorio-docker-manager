@@ -93,25 +93,31 @@ container with a currently verified ownership result. It resolves the one
 `/factorio` mount to the manager's dedicated data view (including only
 inspected, local bind-backed volumes); it does not accept a path from the
 request. The manager opens the view and server child as directory descriptors,
-then traverses `saves` and opens each `.zip` candidate relative to pinned
+then traverses `saves` and opens every entry relative to pinned
 descriptors with Linux `O_PATH | O_NOFOLLOW` (the numeric Linux `O_PATH` flag
 is used because Node does not expose it). It obtains metadata without opening
 device contents or following symlinks. It compares mount IDs, accepts only regular
-files on the verified mount, caps directory entries at 500, and permits at
+files on the verified mount, includes case-insensitive `.zip` names, rejects
+any nested directory, symlink, special file or filename containing U+FFFD
+(including undecodable names), caps directory entries at 500, and permits at
 most two inventory requests at once. Docker ownership/registration and
 filesystem metadata are reinspected before responding. No save bytes are read
 or written. Search permission on the directories is required; `O_PATH` does
 not require file read permission and therefore does not prove a save is readable.
 
 The manager separately inspects the deployed container before and after the
-scan. Its Docker environment must contain exactly one `SAVES=/factorio/saves`;
-missing, duplicate, malformed or overridden values are blocked. `SAVE_NAME`
+scan. The configured entrypoint must be exactly `/docker-entrypoint.sh`, with
+no arguments. The environment is restricted to the explicit allowlist in
+`src/docker.js` and must include the supported upstream `PATH`, `SAVES`,
+`CONFIG`, `MODS`, `SCENARIOS` and `SCRIPTOUTPUT` values. Automatic mod
+updates, duplicate or unknown environment variables (including `BASH_ENV` and
+`LD_PRELOAD`), and malformed or overridden paths are blocked. `SAVE_NAME`
 must be absent, empty, or a single non-traversing filename; absolute or
 relative paths are blocked. Docker entrypoint, command and relevant selection
 environment are checked for changes, without returning or storing their
-values. This is not a verification of image contents, runtime arguments or
-actual behavior: arbitrary entrypoints, image versions and a running process
-may use different locations. The API sets `scope` to
+values. This is not a verification of image contents, container writable-layer
+changes or actual process behavior: even the expected entrypoint path or an
+image using an upstream name can contain different code. The API sets `scope` to
 `limited-folder-listing`, and the dashboard warns accordingly.
 
 The response contains only basenames, byte sizes and filesystem modification

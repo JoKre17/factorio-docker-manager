@@ -27,9 +27,9 @@ Unless noted otherwise, features below are **planned**, not implemented. See
 
 ## Saves and recovery
 
-- **Partial (feature 5):** for explicitly adopted servers with verified
+- **Implemented (feature 5):** for explicitly adopted servers with verified
   dedicated-directory ownership and supported inspected environment, list
-  `.zip` names, sizes and filesystem modification times in `/factorio/saves`
+  case-insensitive `.zip` names, sizes and filesystem modification times in `/factorio/saves`
   without reading contents. This bounded, read-only folder listing is not an
   authoritative Factorio save inventory; image behavior and current/next-save
   selection remain unknown. See the [safe data access limits](roadmap.md#5-safe-data-access-and-save-inventory).

@@ -143,29 +143,53 @@ export async function discoverServers(socketPath) {
   return (await discoverInventory(socketPath)).servers;
 }
 
+const saveEnvironmentKeys = new Set([
+  'PATH', 'PORT', 'RCON_PORT', 'SAVES', 'PRESET', 'CONFIG', 'MODS', 'SCENARIOS', 'SCRIPTOUTPUT',
+  'PUID', 'PGID', 'DLC_SPACE_AGE', 'VERSION', 'SHA256', 'LOAD_LATEST_SAVE', 'GENERATE_NEW_SAVE',
+  'SAVE_NAME', 'BIND', 'CONSOLE_LOG_LOCATION', 'UPDATE_MODS_ON_START', 'UPDATE_IGNORE', 'USERNAME',
+  'TOKEN', 'SERVER_SETTINGS_FILE', 'SERVER_ID_FILE', 'SERVER_ADMINLIST_FILE', 'SERVER_BANLIST_FILE',
+  'SERVER_WHITELIST_FILE',
+]);
+const saveFixedEnvironment = {
+  PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+  SAVES: '/factorio/saves',
+  CONFIG: '/factorio/config',
+  MODS: '/factorio/mods',
+  SCENARIOS: '/factorio/scenarios',
+  SCRIPTOUTPUT: '/factorio/script-output',
+};
+
 // Configuration values stay in memory and never enter registration snapshots or API responses.
 export async function inspectSaveFolderConfiguration(socketPath, server) {
   const details = await dockerGet(socketPath, `/containers/${server.id}/json`);
   const config = details?.Config;
   if (details?.Id !== server.id || details.Image !== server.imageId || config?.Image !== server.image
     || !Array.isArray(config.Env) || !config.Env.every((item) => typeof item === 'string' && /^[^=\0]+=[^\0]*$/.test(item))
-    || !Array.isArray(config.Entrypoint) || !config.Entrypoint.length
-    || !config.Entrypoint.every((item) => typeof item === 'string' && item.length > 0 && !item.includes('\0'))
-    || !(config.Cmd === null || (Array.isArray(config.Cmd)
-      && config.Cmd.every((item) => typeof item === 'string' && !item.includes('\0'))))) {
+    || !Array.isArray(config.Entrypoint) || config.Entrypoint.length !== 1
+    || config.Entrypoint[0] !== '/docker-entrypoint.sh'
+    || !(config.Cmd === null || (Array.isArray(config.Cmd) && config.Cmd.length === 0))) {
     return null;
   }
-  const values = {};
-  for (const key of ['SAVES', 'SAVE_NAME', 'LOAD_LATEST_SAVE']) {
-    const matches = config.Env.filter((item) => item.startsWith(`${key}=`));
-    if (matches.length > 1) return null;
-    values[key] = matches.length ? matches[0].slice(key.length + 1) : null;
+  const values = new Map();
+  for (const item of config.Env) {
+    const split = item.indexOf('=');
+    const key = item.slice(0, split);
+    if (!saveEnvironmentKeys.has(key) || values.has(key)) return null;
+    values.set(key, item.slice(split + 1));
   }
-  if (values.SAVES !== '/factorio/saves') return null;
-  const name = values.SAVE_NAME;
-  if (name !== null && name !== '' && (name === '.' || name === '..' || name.includes('/') || name.includes('\\'))) return null;
+  for (const [key, value] of Object.entries(saveFixedEnvironment)) {
+    if (values.get(key) !== value) return null;
+  }
+  for (const key of ['LOAD_LATEST_SAVE', 'GENERATE_NEW_SAVE', 'UPDATE_MODS_ON_START']) {
+    const value = values.get(key);
+    if (value !== undefined && !['', 'true', 'false'].includes(value)) return null;
+  }
+  if (values.get('UPDATE_MODS_ON_START') === 'true') return null;
+  const name = values.get('SAVE_NAME');
+  if (name && (name === '.' || name === '..' || name.includes('/') || name.includes('\\'))) return null;
   return createHash('sha256')
-    .update(JSON.stringify({ values, entrypoint: config.Entrypoint, command: config.Cmd }))
+    .update(JSON.stringify({ values: [...values].sort(([a], [b]) => a.localeCompare(b)),
+      entrypoint: config.Entrypoint, command: config.Cmd }))
     .digest('hex');
 }
 

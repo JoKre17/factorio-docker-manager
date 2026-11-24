@@ -296,18 +296,20 @@ registrations, or HTTP 503 with a Docker/state error.
 candidate and returns `{text, truncated}`, or HTTP 503 if unavailable.
 `GET /api/servers/{full-container-id}/saves` is available only for an adopted,
 undrifted server with verified ownership. It returns names, sizes and
-modification times for `.zip` files directly in the mapped `/factorio/saves`
+modification times for case-insensitive `.zip` files directly in the mapped `/factorio/saves`
 folder; it never reads save contents. This is **only a limited folder listing**,
 not proof that Factorio uses that directory or an exhaustive inventory of its
-saves. Docker inspection must explicitly show one `SAVES=/factorio/saves`;
-missing, overridden, duplicate or malformed values, and absolute or
-path-containing `SAVE_NAME`, are blocked. Configuration and entrypoint/command
-are reinspected but image behavior, custom entrypoints, runtime arguments and
+saves. Docker inspection requires the exact `/docker-entrypoint.sh` entrypoint
+with no arguments, a strict environment allowlist with default upstream data
+paths and `PATH`, no automatic mod updates, and no absolute or path-containing
+`SAVE_NAME`. Missing, overridden, duplicate, malformed or unknown variables are
+blocked; see `src/docker.js` for the supported environment. Configuration is
+reinspected but image contents, writable-layer changes, runtime behavior and
 actual save selection are not verified; no relevant values or secrets are
 returned or stored. Linux `O_PATH | O_NOFOLLOW` descriptors obtain file metadata
 without opening device contents; file read permission is not required and is
 not verified. Missing or inaccessible directories, changed ownership/mounts,
-symlinks and detected concurrent filesystem changes produce visible errors
+nested directories, symlinks, special files, undecodable names and detected concurrent filesystem changes produce visible errors
 (HTTP 404 for unadopted/missing servers, 409 for stale or unverified state,
 503 for unavailable data). Inventory is limited to 500 directory entries and
 two concurrent requests. Current and next save are reported as unknown, not

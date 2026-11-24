@@ -27,9 +27,11 @@
   verified, undrifted mappings have a bounded, read-only `.zip` metadata
   listing of `/factorio/saves` if Docker inspection reports a supported
   configuration. It is explicitly a limited folder listing, not an
-  authoritative Factorio save inventory. It uses pinned directory descriptors
-  and Linux metadata-only `O_PATH` entry handles, rejects symlinks, special
-  files and mount changes, and reinspects filesystem metadata, relevant Docker
+  authoritative Factorio save inventory. It requires an exact entrypoint,
+  no arguments and a strict environment profile. It uses pinned directory
+  descriptors and Linux metadata-only `O_PATH` entry handles, rejects nested
+  directories, symlinks, special files, undecodable names and mount changes,
+  includes uppercase ZIP names, and reinspects filesystem metadata, relevant Docker
   configuration and ownership before responding. No save content is read or
   written. Current/next save is unknown rather than guessed. The result is not
   an atomic snapshot; external writers may still act after the final check. See
@@ -66,8 +68,8 @@ mount conflicts; it exposes no container control operation.
 
 See [development](development.md) to run and test the skeleton. Unit tests use
 in-memory fixtures, a temporary simulated Docker socket and an ephemeral
-loopback listener. Container integration
-tests use disposable manager containers, but no Factorio containers or data.
+loopback listener. Manager container integration tests use disposable manager
+containers, not Factorio containers or data.
 CI execution itself requires configured GitHub or GitLab runners.
 The Docker image, container integration script, normal Compose startup, and
 discovery through the real Docker socket have been tested locally on a Linux
@@ -140,6 +142,42 @@ disposable manager containers and simulated Docker fixtures, not a real
 Factorio server or existing Factorio data; they do not validate save
 inventory against a real Docker daemon or the feature 4 manager API workflow.
 
+Feature 5 follow-up: the stricter listing rejects unsupported environment and
+entrypoint configurations, nested directories, symlinks of any name, special
+files and undecodable names, and includes uppercase ZIP names. An isolated
+`factoriotools/factorio:2.1.24` ARM64 image in a disposable Docker-in-Docker
+daemon generated and loaded a new `isolated.zip`, then loaded that same save
+using latest mode; both reached `InGame` with networking disabled and new,
+offline-only settings. Earlier attempts exposed the default authentication
+requirement and an incomplete settings fixture; a readiness probe also missed
+the lowercase log message before correction. Only newly created test data and
+containers were used and removed. This validates those two observed modes, not
+the manager's inventory against the real daemon, other image versions, or
+runtime integrity. Image metadata and an entrypoint path cannot prove that a
+container's writable layer or running process still uses the expected paths;
+the listing must not be used as an authoritative inventory.
+After the follow-up, `npm test` and the rebuilt manager image integration both
+passed with 44 tests passing and two skips (real-Docker lifecycle test not
+configured and device-node creation unavailable). `git diff --check` passed.
+
+Feature 5 scoped-listing validation: a deterministic test deletes a save after
+directory enumeration but before its metadata open and confirms the scan fails.
+A real manager container adopted a newly created upstream
+`factoriotools/factorio:2.1.24` ARM64 container on a separate disposable
+Docker-in-Docker daemon. Actual container inspection showed
+`Entrypoint=["/docker-entrypoint.sh"]` and `Cmd=null`; the configuration
+inspector accepted the actual profile, ownership was verified, and the API
+returned the generated `isolated.zip` metadata with current/next selection
+unknown. Its size, mtime and ctime were unchanged across the request. Factorio
+was stopped before inventory, no services were published, and the test used new
+data and configuration only. This validates the supported scoped listing, not
+other profiles, runtime integrity, atomic snapshots or save selection. The
+daemon, containers and data were removed.
+Final validation: `npm test` and the rebuilt manager image integration passed
+with 45 tests passing and two skips (the opt-in real-Docker lifecycle test was
+not configured; device-node creation was unavailable). `git diff --check`
+passed.
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is
@@ -150,8 +188,8 @@ in the [feature roadmap](roadmap.md).
    operator attestation and labels are not overrides. Registration and snapshot
    review remain informational and external races remain possible.
 2. Expand discovery; optional log streaming, search and filtering remain future work.
-3. Complete feature 5: the limited folder listing does not establish
-   Factorio's actual save paths. Feature 6 requires verified save-path behavior.
+3. Preserve the feature 5 listing's scoped semantics; later operations must
+   independently establish the paths and behavior they rely on.
 4. Add offline backups and staged restore only after safe mount resolution,
    pre-change backups and recovery behavior are implemented and tested.
 

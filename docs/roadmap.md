@@ -119,13 +119,14 @@ during an operation. Do not expose a general-purpose Docker API.
 
 **Prerequisites:** 1 and 2.
 
-**Partial:** read-only `.zip` metadata listing for the mapped `/factorio/saves`
+**Implemented:** read-only `.zip` metadata listing for the mapped `/factorio/saves`
 folder of explicitly adopted servers, limited to verified dedicated-directory
 mappings. It is not an authoritative inventory of saves used by Factorio:
-image versions, custom entrypoints and runtime behavior are not verified.
-Docker inspection must explicitly show one `SAVES=/factorio/saves`, without
-an absolute or path-containing `SAVE_NAME`. Missing, malformed, duplicate or
-changed relevant configuration is rejected. The manager
+image contents, writable-layer changes and runtime behavior are not verified.
+Docker inspection requires `/docker-entrypoint.sh` with no arguments, a strict
+environment allowlist with default upstream data paths and `PATH`, no automatic
+mod updates, and no absolute or path-containing `SAVE_NAME`. Missing, malformed,
+unknown, duplicate or changed configuration is rejected. The manager
 reinspects ownership and registration before and after the scan, opens the
 verified data child through pinned directory descriptors with symlink and
 mount-ID checks, and uses Linux metadata-only `O_PATH | O_NOFOLLOW` descriptors
@@ -138,9 +139,11 @@ reported as unknown; it is not inferred from timestamps.
 The folder listing is a metadata snapshot, not an atomic Factorio save snapshot.
 Changes detected during its filesystem checks or Docker reinspection fail
 closed; an external writer can still act immediately after the final check.
-Only `.zip` files directly inside `/factorio/saves` are shown. Reliably
-identifying the deployed image's actual save paths and loading behavior remains
-unimplemented; future operations must not treat this listing as authoritative.
+Only case-insensitive `.zip` files directly inside `/factorio/saves` are shown;
+nested directories, symlinks, special files and undecodable names cause errors
+rather than an incomplete listing. This scoped directory listing does not prove
+the running process's actual save paths or loading behavior; future operations
+must not treat it as authoritative.
 
 **Done when:** listing uses verified mounts and cannot escape allowed paths;
 missing, inaccessible or changed mounts produce visible errors. Test symlinks,
