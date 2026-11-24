@@ -120,9 +120,28 @@ during an operation. Do not expose a general-purpose Docker API.
 
 **Prerequisites:** 1 and 2.
 
-Design explicit host/container data mapping and access permissions before
-reading Factorio data. Add read-only save listing for adopted servers, with
-size, timestamp and current/next-save status only when reliably known.
+**Partial:** read-only `.zip` metadata listing for the mapped `/factorio/saves`
+folder of explicitly adopted servers, limited to verified dedicated-directory
+mappings. It is not an authoritative inventory of saves used by Factorio:
+image versions, custom entrypoints and runtime behavior are not verified.
+Docker inspection must explicitly show one `SAVES=/factorio/saves`, without
+an absolute or path-containing `SAVE_NAME`. Missing, malformed, duplicate or
+changed relevant configuration is rejected. The manager
+reinspects ownership and registration before and after the scan, opens the
+verified data child through pinned directory descriptors with symlink and
+mount-ID checks, and uses Linux metadata-only `O_PATH | O_NOFOLLOW` descriptors
+for entries; devices are never opened as devices. It rechecks file/directory metadata before returning. It
+does not read save contents or modify saves. A 500-entry bound and two-request
+concurrency cap limit resource use. Size and filesystem modification time come
+from open regular-file descriptors. Current/next-save selection is always
+reported as unknown; it is not inferred from timestamps.
+
+The folder listing is a metadata snapshot, not an atomic Factorio save snapshot.
+Changes detected during its filesystem checks or Docker reinspection fail
+closed; an external writer can still act immediately after the final check.
+Only `.zip` files directly inside `/factorio/saves` are shown. Reliably
+identifying the deployed image's actual save paths and loading behavior remains
+unimplemented; future operations must not treat this listing as authoritative.
 
 **Done when:** listing uses verified mounts and cannot escape allowed paths;
 missing, inaccessible or changed mounts produce visible errors. Test symlinks,

@@ -46,6 +46,14 @@
       <p id="logs-status" role="status" aria-live="polite"></p>
       <pre id="logs-output"></pre>
     </section>
+    <section id="save-inventory" hidden>
+      <h2 id="saves-title"></h2>
+      <p>Limited listing of the mapped /factorio/saves folder, not an authoritative inventory of saves used by Factorio. Image versions and custom entrypoints may use other locations. Save contents are not read; external writes may race this snapshot. Current/next-save selection is not inferred.</p>
+      <button id="refresh-saves" type="button">Refresh folder listing</button>
+      <button id="close-saves" type="button">Close and clear inventory</button>
+      <p id="saves-status" role="status" aria-live="polite"></p>
+      <ul id="saves-list"></ul>
+    </section>
   </main>
   <script>
     const status = document.getElementById('status');
@@ -60,6 +68,12 @@
     const logsOutput = document.getElementById('logs-output');
     let selectedServer = null;
     let logRequest = null;
+    const saveInventory = document.getElementById('save-inventory');
+    const savesTitle = document.getElementById('saves-title');
+    const savesStatus = document.getElementById('saves-status');
+    const savesList = document.getElementById('saves-list');
+    let selectedSaveServer = null;
+    let savesRequest = null;
 
     async function loadLogs() {
       if (!selectedServer) return;
@@ -100,6 +114,53 @@
       diagnostics.hidden = false;
       logsTitle.textContent = `Recent logs: ${server.name} (${server.id.slice(0, 12)})`;
       loadLogs();
+    }
+
+    async function loadSaves() {
+      if (!selectedSaveServer) return;
+      savesRequest?.abort();
+      const controller = new AbortController();
+      savesRequest = controller;
+      savesStatus.className = '';
+      savesStatus.textContent = 'Inspecting save metadata...';
+      savesList.replaceChildren();
+      try {
+        const response = await fetch(`/api/servers/${selectedSaveServer.id}/saves`, {
+          cache: 'no-store', signal: controller.signal,
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (savesRequest !== controller) return;
+        savesStatus.textContent = `Limited folder listing only. Current save: ${data.currentSave ?? 'unknown'}; next save: ${data.nextSave ?? 'unknown'} (selection is not inferred). ${data.saves.length} .zip file(s).`;
+        for (const save of data.saves) {
+          const item = document.createElement('li');
+          item.textContent = `${save.name} — ${save.size.toLocaleString()} bytes — modified ${save.modifiedAt}`;
+          savesList.append(item);
+        }
+        if (!data.saves.length) savesStatus.textContent += ' No .zip saves found.';
+      } catch (error) {
+        if (savesRequest !== controller || controller.signal.aborted) return;
+        savesStatus.className = 'error';
+        savesStatus.textContent = `Folder listing unavailable: ${error.message}`;
+      }
+    }
+
+    document.getElementById('refresh-saves').addEventListener('click', loadSaves);
+    document.getElementById('close-saves').addEventListener('click', () => {
+      savesRequest?.abort();
+      savesRequest = null;
+      selectedSaveServer = null;
+      savesList.replaceChildren();
+      savesStatus.textContent = '';
+      savesTitle.textContent = '';
+      saveInventory.hidden = true;
+    });
+
+    function showSaves(server) {
+      selectedSaveServer = server;
+      saveInventory.hidden = false;
+      savesTitle.textContent = `Limited saves folder listing: ${server.name} (${server.id.slice(0, 12)})`;
+      loadSaves();
     }
 
     function cell(row, value) {
@@ -288,6 +349,13 @@
             button.textContent = 'View logs';
             button.addEventListener('click', () => showLogs(server));
             diagnosticCell.append(button);
+            if (server.adopted && server.ownership?.status === 'verified' && !server.drift?.length) {
+              const savesButton = document.createElement('button');
+              savesButton.type = 'button';
+              savesButton.textContent = 'View saves folder';
+              savesButton.addEventListener('click', () => showSaves(server));
+              diagnosticCell.append(savesButton);
+            }
           }
         }
         operationRunning = data.servers.some((server) => server.operation?.status === 'running');

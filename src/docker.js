@@ -1,4 +1,5 @@
 import { request } from 'node:http';
+import { createHash } from 'node:crypto';
 
 const factorioImage = /^(?:(?:docker\.io|index\.docker\.io)\/)?factoriotools\/factorio(?::[^/]+|@sha256:[a-f0-9]{64})?$/i;
 
@@ -140,6 +141,32 @@ export async function discoverInventory(socketPath, { selfId } = {}) {
 
 export async function discoverServers(socketPath) {
   return (await discoverInventory(socketPath)).servers;
+}
+
+// Configuration values stay in memory and never enter registration snapshots or API responses.
+export async function inspectSaveFolderConfiguration(socketPath, server) {
+  const details = await dockerGet(socketPath, `/containers/${server.id}/json`);
+  const config = details?.Config;
+  if (details?.Id !== server.id || details.Image !== server.imageId || config?.Image !== server.image
+    || !Array.isArray(config.Env) || !config.Env.every((item) => typeof item === 'string' && /^[^=\0]+=[^\0]*$/.test(item))
+    || !Array.isArray(config.Entrypoint) || !config.Entrypoint.length
+    || !config.Entrypoint.every((item) => typeof item === 'string' && item.length > 0 && !item.includes('\0'))
+    || !(config.Cmd === null || (Array.isArray(config.Cmd)
+      && config.Cmd.every((item) => typeof item === 'string' && !item.includes('\0'))))) {
+    return null;
+  }
+  const values = {};
+  for (const key of ['SAVES', 'SAVE_NAME', 'LOAD_LATEST_SAVE']) {
+    const matches = config.Env.filter((item) => item.startsWith(`${key}=`));
+    if (matches.length > 1) return null;
+    values[key] = matches.length ? matches[0].slice(key.length + 1) : null;
+  }
+  if (values.SAVES !== '/factorio/saves') return null;
+  const name = values.SAVE_NAME;
+  if (name !== null && name !== '' && (name === '.' || name === '..' || name.includes('/') || name.includes('\\'))) return null;
+  return createHash('sha256')
+    .update(JSON.stringify({ values, entrypoint: config.Entrypoint, command: config.Cmd }))
+    .digest('hex');
 }
 
 const logWireLimit = 4 * 1024 * 1024;

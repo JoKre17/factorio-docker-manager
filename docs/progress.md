@@ -23,6 +23,17 @@
   acknowledged. Restart-policy warnings are shown; nothing is restarted
   automatically and save selection is not touched. See
   [architecture](architecture.md#lifecycle-controls).
+- In the optional dedicated-data deployment, explicitly adopted servers with
+  verified, undrifted mappings have a bounded, read-only `.zip` metadata
+  listing of `/factorio/saves` if Docker inspection reports a supported
+  configuration. It is explicitly a limited folder listing, not an
+  authoritative Factorio save inventory. It uses pinned directory descriptors
+  and Linux metadata-only `O_PATH` entry handles, rejects symlinks, special
+  files and mount changes, and reinspects filesystem metadata, relevant Docker
+  configuration and ownership before responding. No save content is read or
+  written. Current/next save is unknown rather than guessed. The result is not
+  an atomic snapshot; external writers may still act after the final check. See
+  [safe data access](roadmap.md#5-safe-data-access-and-save-inventory).
 - Running and stopped discovered candidates have on-demand timestamped Docker
   log snapshots, bounded output and explicit retry/error handling. The dashboard
   distinguishes Docker state and health from unverified Factorio readiness.
@@ -32,9 +43,9 @@
 - A non-root container image, normal and development Compose files, and
   GitHub Actions and GitLab CI image-build/test workflows provide the initial
   packaging.
-- No Factorio servers are created; there is no configuration
-  editor, save handling, or authentication. Discovery and adoption are separate
-  operations.
+- No Factorio servers are created; there is no configuration editor, save
+  mutation, upload, selection, backup, restore or authentication. Discovery
+  and adoption are separate operations.
 
 Registration state defaults to `/data/registrations.json` (override with
 `STATE_FILE`) and is stored in the root Compose named volume. The JSON file
@@ -94,6 +105,35 @@ daemon because an unrelated existing Compose container has a named volume
 containers were untouched, so API-level control against real Docker is
 **not validated** there. Known limitations: see
 [development](development.md#lifecycle-controls).
+Feature 5 initial focused validation: five tests cover metadata-only reporting with
+unchanged save bytes, symlink escapes, missing and over-limit directories,
+verified named bind-backed volume inventory, external file changes and a
+changed mount during a request. Existing ownership tests cover overlapping
+paths and symlink aliases. The save API uses a simulated Docker daemon and
+isolated test data; no Factorio image or existing Factorio data was used.
+Full validation after feature 5: `npm test` passed (41 tests, one opt-in real
+Docker lifecycle test skipped because its image was not configured),
+`node --check` passed for all changed JavaScript modules, and `git diff
+--check` passed. Tests used workspace-local temporary storage. No real Docker
+or Factorio data was used for feature 5.
+After the safety review, `npm test` passed with 43 tests and two skips: the
+opt-in real-Docker lifecycle test lacked a configured image, and the isolated
+device-node inventory test could not create a device node. A separate
+metadata-only `/dev/null` descriptor test verified Linux `O_PATH` and that
+reading through the descriptor fails; FIFO, symlink, unsupported/duplicate
+save configuration and configuration-change tests also passed. Syntax checks
+and `git diff --check` passed. No real Docker or Factorio data was used.
+The first Docker image integration attempt after feature 5 failed because its
+save fixtures tried to create directories under the non-root image's
+unwritable `/app`. The fixtures now use `os.tmpdir()` like the other tests.
+With `TMPDIR=/data`, the rebuilt image's `test/docker-integration.sh` passed:
+43 tests passed and two were skipped (the opt-in real-Docker lifecycle test
+and device-node creation), followed by the isolated manager HTTP/startup
+checks. A local `npm test` also passed with 43 tests and the same
+two skips, using a workspace-local `TMPDIR`. These integration tests used
+disposable manager containers and simulated Docker fixtures, not a real
+Factorio server or existing Factorio data; they do not validate save
+inventory against a real Docker daemon or the feature 4 manager API workflow.
 
 ## Next milestone
 
@@ -106,8 +146,9 @@ in the [feature roadmap](roadmap.md).
    review remain informational and external races remain possible.
 2. Expand discovery; optional log streaming, search and filtering remain future work.
 3. Validate feature 4 end-to-end through the manager API on a compatible
-   isolated Docker daemon. Feature 5 can proceed independently on features 1
-   and 2, but feature 6 requires feature 4 to be complete.
+   isolated Docker daemon. Feature 5 remains partial: the limited folder
+   listing does not establish Factorio's actual save paths. Feature 6 still
+   requires feature 4 to be complete and verified save-path behavior.
 4. Add offline backups and staged restore only after safe mount resolution,
    pre-change backups and recovery behavior are implemented and tested.
 

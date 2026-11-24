@@ -17,6 +17,9 @@ HTTP tests use a temporary loopback port and a simulated Docker socket in a new
 temporary directory. Docker integration tests use isolated manager containers.
 No test starts Factorio or uses its data. Follow the
 isolated integration-test rules in [progress](progress.md).
+Filesystem fixtures use `os.tmpdir()`; set `TMPDIR` to a writable isolated
+directory when necessary. The image integration script sets `TMPDIR=/data`
+because the non-root image's application directory is not writable.
 
 ## Registration state
 
@@ -291,6 +294,26 @@ or Factorio health. `GET /api/servers` returns discovered candidates and
 registrations, or HTTP 503 with a Docker/state error.
 `GET /api/servers/{full-container-id}/logs` reinspects an official-image
 candidate and returns `{text, truncated}`, or HTTP 503 if unavailable.
+`GET /api/servers/{full-container-id}/saves` is available only for an adopted,
+undrifted server with verified ownership. It returns names, sizes and
+modification times for `.zip` files directly in the mapped `/factorio/saves`
+folder; it never reads save contents. This is **only a limited folder listing**,
+not proof that Factorio uses that directory or an exhaustive inventory of its
+saves. Docker inspection must explicitly show one `SAVES=/factorio/saves`;
+missing, overridden, duplicate or malformed values, and absolute or
+path-containing `SAVE_NAME`, are blocked. Configuration and entrypoint/command
+are reinspected but image behavior, custom entrypoints, runtime arguments and
+actual save selection are not verified; no relevant values or secrets are
+returned or stored. Linux `O_PATH | O_NOFOLLOW` descriptors obtain file metadata
+without opening device contents; file read permission is not required and is
+not verified. Missing or inaccessible directories, changed ownership/mounts,
+symlinks and detected concurrent filesystem changes produce visible errors
+(HTTP 404 for unadopted/missing servers, 409 for stale or unverified state,
+503 for unavailable data). Inventory is limited to 500 directory entries and
+two concurrent requests. Current and next save are reported as unknown, not
+guessed from timestamps. The scan is a metadata snapshot, not an atomic
+snapshot; a Factorio process or external actor can still change data after its
+final verification.
 `POST /api/servers/{id}/operations/{start|stop|restart}` takes
 `{"token", "confirm"}` and returns HTTP 202 with an operation record, or 400
 (missing confirmation/token, bad content type), 403 (cross-origin), 404, 409

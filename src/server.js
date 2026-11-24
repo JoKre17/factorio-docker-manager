@@ -1,10 +1,11 @@
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { discoverInventory, readContainerLogs } from './docker.js';
+import { discoverInventory, inspectSaveFolderConfiguration, readContainerLogs } from './docker.js';
 import { RegistrationError, RegistrationStore } from './registrations.js';
 import { LifecycleController, OperationError, lifecycleFor } from './operations.js';
-import { driftFor, ownershipFor, reviewToken } from './safety.js';
+import { dataDirectoryFor, driftFor, ownershipFor, reviewToken } from './safety.js';
+import { readSaveInventory, SaveInventoryError, verifySaveInventoryUnchanged } from './saves.js';
 
 const page = await readFile(new URL('../public/index.html', import.meta.url));
 
@@ -105,6 +106,7 @@ export function createApp({
 } = {}) {
   const registrations = new RegistrationStore(stateFilePath);
   let activeLogs = 0;
+  let activeSaves = 0;
   async function inventory() {
     const result = await discoverInventory(dockerSocketPath, { selfId: dataView ? selfId : null });
     result.ownershipContext = dataView
@@ -119,7 +121,7 @@ export function createApp({
     if (!registration || !found) return { registration, server: null };
     const ownership = await ownershipFor(found, containers, ownershipContext);
     const server = { ...found, mappingFingerprint: ownership.mappingFingerprint };
-    return { registration, server, ownership, drift: driftFor(server, registration) };
+    return { registration, server, ownership, ownershipContext, drift: driftFor(server, registration) };
   }
   const lifecycle = new LifecycleController({
     socketPath: dockerSocketPath, journalPath: operationsFilePath, evaluate, stopTimeoutSeconds, requestMarginMs, settleMs,
@@ -198,6 +200,59 @@ export function createApp({
         }
       } finally {
         activeLogs--;
+      }
+      return;
+    }
+
+    const saves = /^\/api\/servers\/([a-f0-9]{64})\/saves$/.exec(request.url ?? '');
+    if (saves) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeSaves >= 2) {
+        json(response, 503, { error: 'Too many save inventory requests; retry shortly.' });
+        return;
+      }
+      activeSaves++;
+      try {
+        const before = await evaluate(saves[1]);
+        if (!before.registration) throw new SaveInventoryError('Only explicitly adopted servers have save inventory.', 404);
+        if (!before.server) throw new SaveInventoryError('The adopted container is missing.', 404);
+        if (before.ownership.status !== 'verified' || before.ownership.conflicts.length || before.drift.length) {
+          throw new SaveInventoryError('Save inventory is blocked because ownership, mount mapping or registration is not verified.', 409);
+        }
+        const location = dataDirectoryFor(before.server, before.ownershipContext);
+        if (!location) throw new SaveInventoryError('The verified server data mapping is unavailable.', 409);
+        const configuration = await inspectSaveFolderConfiguration(dockerSocketPath, before.server);
+        if (!configuration) {
+          throw new SaveInventoryError('Save folder listing is blocked: the inspected save configuration is missing, ambiguous or unsupported.', 409);
+        }
+        const result = await readSaveInventory(location.view, location.child);
+        const after = await evaluate(saves[1]);
+        const afterLocation = after.server && dataDirectoryFor(after.server, after.ownershipContext);
+        if (!after.registration || !after.server || after.ownership.status !== 'verified'
+          || after.ownership.conflicts.length || after.drift.length
+          || JSON.stringify(after.registration) !== JSON.stringify(before.registration)
+          || JSON.stringify(after.server.mounts) !== JSON.stringify(before.server.mounts)
+          || !afterLocation || afterLocation.view !== location.view || afterLocation.child !== location.child) {
+          throw new SaveInventoryError('The container, registration or data mount changed during inventory; refresh and retry.', 409);
+        }
+        const afterConfiguration = await inspectSaveFolderConfiguration(dockerSocketPath, after.server);
+        if (!afterConfiguration || afterConfiguration !== configuration) {
+          throw new SaveInventoryError('The save configuration changed or became unavailable during inventory; refresh and retry.', 409);
+        }
+        await verifySaveInventoryUnchanged(location.view, location.child, result);
+        json(response, 200, result);
+      } catch (error) {
+        const known = error instanceof SaveInventoryError;
+        if (!known) console.error('Save inventory failed:', error.message);
+        json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Save inventory is unavailable; Docker or the data directory could not be verified.',
+        });
+      } finally {
+        activeSaves--;
       }
       return;
     }

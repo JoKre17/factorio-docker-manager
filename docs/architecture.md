@@ -59,7 +59,7 @@ baseline review are implemented. The manager compares configured port bindings
 rather than runtime port mappings, so stopping a server is not port drift.
 Scoped ownership verification does
 not prove absolute exclusivity. Lifecycle controls are implemented; data-management
-APIs are not.
+APIs are limited to a read-only, non-authoritative folder listing.
 
 Discovery currently polls all containers, including stopped ones, and matches
 the configured upstream image reference. Image IDs, renamed or derived images
@@ -84,6 +84,45 @@ never mounts the host root or offers arbitrary path access. See the detailed
 Registration and snapshot review cannot override an unverified result. Future
 operations must re-inspect immediately, reject drift and conflicts and account
 for TOCTOU and external changes.
+
+## Read-only saves folder listing
+
+`GET /api/servers/{id}/saves` provides only a **limited folder listing**, not
+an authoritative inventory of saves used by Factorio. It is available only for an adopted, undrifted
+container with a currently verified ownership result. It resolves the one
+`/factorio` mount to the manager's dedicated data view (including only
+inspected, local bind-backed volumes); it does not accept a path from the
+request. The manager opens the view and server child as directory descriptors,
+then traverses `saves` and opens each `.zip` candidate relative to pinned
+descriptors with Linux `O_PATH | O_NOFOLLOW` (the numeric Linux `O_PATH` flag
+is used because Node does not expose it). It obtains metadata without opening
+device contents or following symlinks. It compares mount IDs, accepts only regular
+files on the verified mount, caps directory entries at 500, and permits at
+most two inventory requests at once. Docker ownership/registration and
+filesystem metadata are reinspected before responding. No save bytes are read
+or written. Search permission on the directories is required; `O_PATH` does
+not require file read permission and therefore does not prove a save is readable.
+
+The manager separately inspects the deployed container before and after the
+scan. Its Docker environment must contain exactly one `SAVES=/factorio/saves`;
+missing, duplicate, malformed or overridden values are blocked. `SAVE_NAME`
+must be absent, empty, or a single non-traversing filename; absolute or
+relative paths are blocked. Docker entrypoint, command and relevant selection
+environment are checked for changes, without returning or storing their
+values. This is not a verification of image contents, runtime arguments or
+actual behavior: arbitrary entrypoints, image versions and a running process
+may use different locations. The API sets `scope` to
+`limited-folder-listing`, and the dashboard warns accordingly.
+
+The response contains only basenames, byte sizes and filesystem modification
+times. Current and next save are `null` with selection status `unknown`: this
+manager does not inspect Factorio configuration, logs or archive contents to
+guess save selection. Missing or inaccessible paths, symlinks, mount
+changes, oversized directories and detected filesystem changes produce visible
+errors. The scan is not an atomic snapshot: Factorio and other host actors can
+change data or configuration after the final check, or change and restore it
+between checks. No operation here provides exclusivity or
+stops a running server.
 
 ## Lifecycle controls
 
