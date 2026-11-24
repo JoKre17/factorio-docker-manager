@@ -52,9 +52,11 @@ Registrations are stored in the Compose-managed `manager-state` volume at
 `/data/registrations.json`. They survive container recreation and contain
 container identity/configuration and mount metadata, but never container
 environment variables or credentials. The dashboard reports drift and known
-mount conflicts; exclusive ownership remains unverified and management is
-blocked. See [development and operations](docs/development.md) for the state
-format, limitations and recovery guidance.
+mount conflicts. An optional dedicated-directory deployment can verify mappings
+within a strict trusted-host model; it does not guarantee absolute exclusivity.
+Management remains unimplemented and blocked. See
+[development and operations](docs/development.md) for setup, limitations and
+state recovery.
 
 The image entrypoint executes the image command, which defaults to
 `node src/index.js`; a command passed to `docker run` replaces that default.

@@ -14,12 +14,13 @@ function json(response, status, value) {
   response.end(JSON.stringify(value));
 }
 
-async function withRegistration(server, registration, containers, hostRoot) {
+async function withRegistration(server, registration, containers, ownershipContext) {
   if (!registration) {
     return { ...server, adopted: false, registrationStatus: 'discovered' };
   }
+  const ownership = await ownershipFor(server, containers, ownershipContext);
+  server = { ...server, mappingFingerprint: ownership.mappingFingerprint };
   const drift = driftFor(server, registration);
-  const ownership = await ownershipFor(server, containers, hostRoot);
   return {
     ...server,
     adopted: true,
@@ -29,16 +30,18 @@ async function withRegistration(server, registration, containers, hostRoot) {
     ownership,
     reviewToken: drift.length && !ownership.conflicts.length ? reviewToken(server, registration, ownership) : null,
     managementBlocked: true,
-    managementBlockReason: 'Management is not implemented; exclusive mount ownership cannot be verified.',
+    managementBlockReason: ownership.status === 'verified'
+      ? 'Management is not implemented; verification is limited to the supported trusted-host model.'
+      : 'Management is not implemented; ownership cannot be verified under the supported model.',
   };
 }
 
-async function mergeInventory(servers, registrations, containers, hostRoot) {
+async function mergeInventory(servers, registrations, containers, ownershipContext) {
   const byId = new Map(registrations.map((registration) => [registration.id, registration]));
   const inventory = await Promise.all(servers.map((server) => {
     const registration = byId.get(server.id);
     byId.delete(server.id);
-    return withRegistration(server, registration, containers, hostRoot);
+    return withRegistration(server, registration, containers, ownershipContext);
   }));
 
   for (const registration of byId.values()) {
@@ -79,10 +82,19 @@ function registrationError(response, error) {
 export function createApp({
   dockerSocketPath = '/var/run/docker.sock',
   stateFilePath = process.env.STATE_FILE || '/data/registrations.json',
-  hostRoot = process.env.DOCKER_HOST_ROOT,
+  dataView = process.env.DEDICATED_DATA_ENABLED === '1' ? '/managed-data' : null,
+  selfId = process.env.HOSTNAME,
+  readMountInfo,
 } = {}) {
   const registrations = new RegistrationStore(stateFilePath);
   let activeLogs = 0;
+  async function inventory() {
+    const result = await discoverInventory(dockerSocketPath, { selfId: dataView ? selfId : null });
+    result.ownershipContext = dataView
+      ? { ...result.ownershipContext, selfId, view: dataView, socketPath: dockerSocketPath, readMountInfo }
+      : null;
+    return result;
+  }
   return createServer(async (request, response) => {
     const logs = /^\/api\/servers\/([a-f0-9]{64})\/logs$/.exec(request.url ?? '');
     if (logs) {
@@ -126,16 +138,16 @@ export function createApp({
         return;
       }
       try {
-        const { servers, containers } = await discoverInventory(dockerSocketPath);
+        const { servers, containers, ownershipContext } = await inventory();
         const server = servers.find((candidate) => candidate.id === adoption[1]);
         if (!server) {
           throw new RegistrationError('The container is not a discovered Factorio candidate.', 404);
         }
-        const ownership = await ownershipFor(server, containers, hostRoot);
+        const ownership = await ownershipFor(server, containers, ownershipContext);
         if (ownership.conflicts.length) {
           throw new RegistrationError(`Mount conflict: ${ownership.conflicts.join(' ')}`, 409);
         }
-        const registration = await registrations.adopt(server);
+        const registration = await registrations.adopt({ ...server, mappingFingerprint: ownership.mappingFingerprint });
         json(response, 201, { registration });
       } catch (error) {
         registrationError(response, error);
@@ -157,18 +169,19 @@ export function createApp({
         return;
       }
       try {
-        const [{ servers, containers }, stored] = await Promise.all([
-          discoverInventory(dockerSocketPath), registrations.list(),
+        const [{ servers, containers, ownershipContext }, stored] = await Promise.all([
+          inventory(), registrations.list(),
         ]);
         const server = servers.find((item) => item.id === review[1]);
         const registration = stored.find((item) => item.id === review[1]);
         if (!server || !registration) throw new RegistrationError('Registered container is missing.', 404);
-        const ownership = await ownershipFor(server, containers, hostRoot);
-        if (ownership.conflicts.length || !driftFor(server, registration).length
-          || reviewToken(server, registration, ownership) !== review[2]) {
+        const ownership = await ownershipFor(server, containers, ownershipContext);
+        const current = { ...server, mappingFingerprint: ownership.mappingFingerprint };
+        if (ownership.conflicts.length || !driftFor(current, registration).length
+          || reviewToken(current, registration, ownership) !== review[2]) {
           throw new RegistrationError('Review is stale or a mount conflict exists; refresh and review again.', 409);
         }
-        json(response, 200, { registration: await registrations.review(server, registration) });
+        json(response, 200, { registration: await registrations.review(current, registration) });
       } catch (error) {
         registrationError(response, error);
       }
@@ -195,11 +208,11 @@ export function createApp({
 
     if (request.url === '/api/servers') {
       try {
-        const [{ servers, containers }, adopted] = await Promise.all([
-          discoverInventory(dockerSocketPath),
+        const [{ servers, containers, ownershipContext }, adopted] = await Promise.all([
+          inventory(),
           registrations.list(),
         ]);
-        json(response, 200, { servers: await mergeInventory(servers, adopted, containers, hostRoot) });
+        json(response, 200, { servers: await mergeInventory(servers, adopted, containers, ownershipContext) });
       } catch (error) {
         console.error('Server inventory failed:', error.message);
         if (error instanceof RegistrationError) {

@@ -59,12 +59,10 @@ Document migration and recovery expectations for the chosen state format.
 
 **Prerequisites:** 1.
 
-**Partial:** drift reporting, explicit review and detection of known conflicts
-are implemented. Exclusive ownership remains unverified and management stays
-blocked; resolving host filesystem and mount-alias uncertainty is still needed
-before features 4 and 5 can safely use these checks. Do not provide an
-attestation or label-based override for uncertain ownership.
-
+**Implemented:** drift reporting, explicit review, known conflict detection and
+scoped mapping verification for the documented dedicated-directory trusted-host
+model. This is not absolute exclusivity; management remains unimplemented. No
+attestation or label-based override exists for uncertain ownership.
 Reinspect adopted containers, detect replacement or changes to image, mounts,
 ports, network and restart policy, and show actionable drift warnings. Define
 safe matching and explicit review of legitimate changes. Reject conflicting

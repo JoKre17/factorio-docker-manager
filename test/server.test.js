@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
@@ -417,7 +417,90 @@ test('preserves legacy registrations and requires review of missing port configu
   assert.deepEqual(servers[0].drift.map((change) => change.field), ['restartRetries', 'portBindings']);
   assert.equal((await fetch(`${base}/api/servers/${id}/review/${servers[0].reviewToken}`, { method: 'POST' })).status, 200);
   const state = JSON.parse(await readFile(stateFilePath, 'utf8'));
-  assert.equal(state.version, 2);
+  assert.equal(state.version, 3);
   assert.deepEqual(state.registrations[0].portBindings, {});
   assert.equal(state.registrations[0].restartRetries, null);
+});
+
+test('verifies a scoped volume through Docker inspection and detects backend mapping drift', { skip: process.getuid() === 0 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'factorio-mapping-'));
+  const view = join(directory, 'view');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(view, { mode: 0o700 });
+  await mkdir(join(view, 'one'));
+  await mkdir(join(view, 'two'));
+  const socketPath = join(directory, 'docker.sock');
+  const id = 'a'.repeat(64);
+  const selfId = 'b'.repeat(12);
+  const managerId = 'b'.repeat(64);
+  const mount = { Type: 'volume', Source: '/docker/volumes/world/_data', Name: 'world', Destination: '/factorio', RW: true };
+  const managerMount = { Type: 'bind', Source: '/host-data', Destination: view, RW: true, Propagation: 'rprivate' };
+  const socketMount = { Type: 'bind', Source: '/var/run/docker.sock', Destination: socketPath, RW: false };
+  let device = '/host-data/one';
+  let driver = 'local';
+  let filesystemType = 'ext4';
+  let extra = [];
+  const docker = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/info') return response.end(JSON.stringify({ OSType: 'linux', SecurityOptions: [] }));
+    if (request.url === '/containers/json?all=1') return response.end(JSON.stringify([
+      { Id: id, Image: 'factoriotools/factorio:stable', Ports: [], Mounts: [mount] },
+      { Id: managerId, Image: 'manager', Mounts: [managerMount, socketMount] }, ...extra,
+    ]));
+    if (request.url === `/containers/${id}/json`) return response.end(JSON.stringify({
+      Id: id, Image: 'image-id', Name: '/world', State: { Status: 'exited', Running: false, ExitCode: 0 },
+      Config: { Image: 'factoriotools/factorio:stable', Env: ['SECRET=hidden'] },
+      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null }, Mounts: [mount],
+    }));
+    if (request.url === `/containers/${selfId}/json`) return response.end(JSON.stringify({
+      Id: managerId, Config: { Hostname: selfId }, Mounts: [managerMount, socketMount],
+    }));
+    if (request.url === '/volumes/world') return response.end(JSON.stringify({
+      Name: 'world', Driver: driver, Scope: 'local', Mountpoint: mount.Source,
+      Options: { type: 'none', o: 'bind', device, password: driver === 'secret' ? 'do-not-expose' : undefined },
+    }));
+    response.writeHead(404); response.end();
+  });
+  await listen(docker, socketPath);
+  const app = createApp({
+    dockerSocketPath: socketPath, stateFilePath: join(directory, 'state.json'), dataView: view, selfId,
+    readMountInfo: async () => `1 0 0:1 / ${view} rw - ${filesystemType} /dev/test rw\n`,
+  });
+  await listen(app, 0, '127.0.0.1');
+  t.after(async () => { await close(app); await close(docker); await rm(directory, { recursive: true }); });
+  const base = `http://127.0.0.1:${app.address().port}`;
+  assert.equal((await fetch(`${base}/api/servers/${id}/adopt`, { method: 'POST' })).status, 201);
+  const inventory = async () => (await (await fetch(`${base}/api/servers`)).json()).servers[0];
+  let server = await inventory();
+  assert.equal(server.ownership.status, 'verified');
+  assert.deepEqual(server.drift, []);
+  assert.equal(server.managementBlocked, true);
+  filesystemType = 'nfs';
+  server = await inventory();
+  assert.equal(server.ownership.status, 'unverified');
+  assert.ok(server.ownership.issues.some((issue) => /filesystem type/.test(issue)));
+  filesystemType = 'ext4';
+  await chmod(join(view, 'one'), 0o500);
+  server = await inventory();
+  assert.equal(server.ownership.status, 'unverified');
+  assert.ok(server.ownership.issues.some((issue) => /writable and searchable/.test(issue)));
+  await chmod(join(view, 'one'), 0o700);
+  device = '/host-data/two';
+  server = await inventory();
+  assert.equal(server.ownership.status, 'verified');
+  assert.deepEqual(server.drift.map((change) => change.field), ['mappingFingerprint']);
+  const stale = server.reviewToken;
+  driver = 'secret';
+  server = await inventory();
+  assert.equal(server.ownership.status, 'unverified');
+  assert.doesNotMatch(JSON.stringify(server), /do-not-expose|SECRET=hidden/);
+  assert.equal((await fetch(`${base}/api/servers/${id}/review/${stale}`, { method: 'POST' })).status, 409);
+  driver = 'local';
+  server = await inventory();
+  assert.equal((await fetch(`${base}/api/servers/${id}/review/${server.reviewToken}`, { method: 'POST' })).status, 200);
+  assert.deepEqual((await inventory()).drift, []);
+  extra = [{ Id: 'c'.repeat(64), Image: 'unknown', Mounts: [{ Type: 'volume', Name: 'unknown', Source: '/outside', Destination: '/data', RW: true }] }];
+  assert.equal((await inventory()).ownership.status, 'unverified');
+  extra[0].Mounts = [{ Type: 'bind', Source: '/host-data/two', Destination: '/data', RW: true }];
+  assert.equal((await inventory()).ownership.status, 'conflict');
 });

@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { open, mkdir, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
-const stateVersion = 2;
+const stateVersion = 3;
 const registrationKeys = [
   'id', 'name', 'image', 'imageId', 'version', 'restartPolicy', 'networkMode',
-  'ports', 'mounts', 'registeredAt', 'portBindings', 'restartRetries',
+  'ports', 'mounts', 'registeredAt', 'portBindings', 'restartRetries', 'mappingFingerprint',
 ];
 
 function isStringOrNull(value) {
@@ -21,7 +21,7 @@ export class RegistrationError extends Error {
 }
 
 function isRegistrationState(value) {
-  if (!value || ![1, stateVersion].includes(value.version) || !Array.isArray(value.registrations)
+  if (!value || ![1, 2, stateVersion].includes(value.version) || !Array.isArray(value.registrations)
     || Object.keys(value).some((key) => !['version', 'registrations'].includes(key))) {
     return false;
   }
@@ -30,7 +30,7 @@ function isRegistrationState(value) {
   return value.registrations.every((registration) => {
     if (!registration || typeof registration.id !== 'string'
       || !/^[a-f0-9]{64}$/.test(registration.id)
-      || registrationKeys.filter((key) => !['portBindings', 'restartRetries'].includes(key))
+      || registrationKeys.filter((key) => !['portBindings', 'restartRetries', 'mappingFingerprint'].includes(key))
         .some((key) => !Object.hasOwn(registration, key))
       || Object.keys(registration).some((key) => !registrationKeys.includes(key))
       || typeof registration.name !== 'string'
@@ -54,6 +54,8 @@ function isRegistrationState(value) {
       || (registration.portBindings !== undefined && !validPortBindings(registration.portBindings))
       || (registration.restartRetries !== undefined && registration.restartRetries !== null
         && (!Number.isInteger(registration.restartRetries) || registration.restartRetries < 0))
+      || (registration.mappingFingerprint !== undefined && registration.mappingFingerprint !== null
+        && !/^[a-f0-9]{64}$/.test(registration.mappingFingerprint))
       || !Number.isFinite(Date.parse(registration.registeredAt))
       || identities.has(registration.id)) {
       return false;
@@ -85,6 +87,7 @@ function snapshot(server, registeredAt) {
     ports: server.ports,
     mounts: server.mounts,
     portBindings: server.portBindings,
+    mappingFingerprint: server.mappingFingerprint ?? null,
     registeredAt,
   };
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, symlink } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { driftFor, ownershipFor } from '../src/safety.js';
@@ -23,35 +23,161 @@ test('detects changed configuration but ignores order and transient published po
   assert.deepEqual(driftFor(baseline, legacy).map((change) => change.field), ['portBindings']);
 });
 
-test('finds parent paths, named volumes and aliases in unmarked containers', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'factorio-ownership-'));
-  t.after(() => rm(root, { recursive: true }));
-  await mkdir(join(root, 'actual', 'nested'), { recursive: true });
-  await symlink('actual', join(root, 'alias'));
+async function fixture(t) {
+  const view = await mkdtemp(join(tmpdir(), 'factorio-ownership-'));
+  t.after(() => rm(view, { recursive: true, force: true }));
+  await mkdir(join(view, 'world', 'nested'), { recursive: true });
+  await mkdir(join(view, 'other'));
   const id = 'a'.repeat(64);
-  const other = 'b'.repeat(64);
-  const server = {
-    id,
-    mounts: [
-      { type: 'bind', source: join(root, 'actual', 'nested'), name: null },
-      { type: 'volume', source: '/volumes/a', name: 'shared' },
-    ],
-  };
-  const containers = [
-    { Id: id, Mounts: [] },
-    { Id: other, Mounts: [
-      { Type: 'bind', Source: join(root, 'alias') },
-      { Type: 'volume', Source: '/different/path', Name: 'shared' },
-    ] },
-  ];
-  assert.equal((await ownershipFor(server, containers)).status, 'conflict');
-  containers[1].Mounts.pop();
-  assert.equal((await ownershipFor(server, containers)).status, 'unverified');
-  assert.equal((await ownershipFor(server, containers, '/')).status, 'conflict');
-  containers[1].Mounts = [{ Type: 'bind', Source: join(root, 'actual') }];
-  assert.equal((await ownershipFor(server, containers)).status, 'conflict');
-  containers[1].Mounts = [];
-  assert.equal((await ownershipFor(server, containers, '/')).status, 'unverified');
-  const unavailable = await ownershipFor(server, containers, join(root, 'missing'));
-  assert.ok(unavailable.issues.some((issue) => /could not be resolved/.test(issue)));
+  const selfId = 'b'.repeat(12);
+  const managerId = `${selfId}${'b'.repeat(52)}`;
+  const mount = { Type: 'bind', Source: '/host-data/world', Destination: '/factorio', RW: true };
+  const managerMount = { Type: 'bind', Source: '/host-data', Destination: view, RW: true, Propagation: 'rprivate' };
+  const server = { id, mounts: [{ type: 'bind', source: mount.Source, destination: mount.Destination, readWrite: true, name: null }] };
+  const containers = [{ Id: id, Mounts: [mount] }, { Id: managerId, Mounts: [managerMount] }];
+  const context = { view, selfId, socketPath: '/unavailable-socket', volumes: new Map(),
+    daemon: { osType: 'linux', securityOptions: [] },
+    readMountInfo: async () => `1 0 0:1 / / rw - ext4 /dev/test rw\n2 1 0:1 / ${view} rw - ext4 /dev/test rw\n`,
+    self: { Id: managerId, Config: { Hostname: selfId }, Mounts: [managerMount] } };
+  return { view, server, containers, context, mount };
+}
+
+test('verifies a dedicated bind mapping only within the supported model', { skip: process.getuid() === 0 }, async (t) => {
+  const { server, containers, context } = await fixture(t);
+  assert.equal((await ownershipFor(server, containers, context)).status, 'verified');
+  context.daemon.securityOptions = ['name=userns'];
+  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+  context.daemon.securityOptions = [];
+  context.readMountInfo = async () => `1 0 0:1 / ${context.view} rw - ext4 /dev/test rw\n2 1 0:2 / ${context.view}/nested rw - ext4 /dev/test rw\n`;
+  assert.notEqual((await ownershipFor(server, containers, context)).status, 'verified');
+  context.readMountInfo = async () => `1 0 0:1 / ${context.view} rw - ext4 /dev/test rw\n2 1 0:2 / ${context.view} rw - ext4 /dev/test rw\n`;
+  assert.notEqual((await ownershipFor(server, containers, context)).status, 'verified');
+  context.readMountInfo = async () => `1 0 0:1 / ${context.view} rw - ext4 /dev/test rw\n`;
+  assert.notEqual((await ownershipFor(server, containers)).status, 'verified');
+  context.self.Config.Hostname = 'wrong';
+  assert.notEqual((await ownershipFor(server, containers, context)).status, 'verified');
+});
+
+test('requires a supported filesystem type in the unique data-view mount', { skip: process.getuid() === 0 }, async (t) => {
+  const { server, containers, context, view } = await fixture(t);
+  for (const type of ['ext4', 'xfs', 'btrfs']) {
+    context.readMountInfo = async () => `1 0 0:1 / ${view} rw - ${type} /dev/test rw\n`;
+    assert.equal((await ownershipFor(server, containers, context)).status, 'verified', type);
+  }
+  for (const type of ['nfs', 'nfs4', 'cifs', 'fuse.sshfs', 'overlay', 'tmpfs', 'unknown']) {
+    context.readMountInfo = async () => `1 0 0:1 / ${view} rw - ${type} /dev/test rw\n`;
+    const result = await ownershipFor(server, containers, context);
+    assert.equal(result.status, 'unverified', type);
+    assert.ok(result.issues.some((issue) => /unsupported or unknown filesystem type/.test(issue)), type);
+  }
+  for (const line of [`1 0 0:1 / ${view} rw`, `1 0 0:1 / ${view} rw - ext4`]) {
+    context.readMountInfo = async () => line;
+    const result = await ownershipFor(server, containers, context);
+    assert.equal(result.status, 'unverified');
+    assert.ok(result.issues.some((issue) => /unsupported or unknown filesystem type/.test(issue)));
+  }
+  context.readMountInfo = async () => { throw new Error('unavailable'); };
+  assert.notEqual((await ownershipFor(server, containers, context)).status, 'verified');
+});
+
+test('requires the server child to be owned, writable and searchable by the manager', { skip: process.getuid() === 0 }, async (t) => {
+  const { server, containers, context, view } = await fixture(t);
+  const world = join(view, 'world');
+  assert.equal((await ownershipFor(server, containers, context)).status, 'verified');
+  for (const mode of [0o500, 0o600]) {
+    await chmod(world, mode);
+    const result = await ownershipFor(server, containers, context);
+    assert.equal(result.status, 'unverified');
+    assert.ok(result.issues.some((issue) => /writable and searchable/.test(issue)));
+  }
+  await chmod(world, 0o700);
+  context.inspectServerDirectory = async () => ({
+    uid: process.geteuid() + 1, isDirectory: () => true, isSymbolicLink: () => false,
+  });
+  let result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'unverified');
+  assert.ok(result.issues.some((issue) => /owned by the manager UID/.test(issue)));
+  context.inspectServerDirectory = async () => { throw new Error('unavailable'); };
+  result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'unverified');
+  delete context.inspectServerDirectory;
+  assert.equal((await ownershipFor(server, containers, context)).status, 'verified');
+});
+
+test('detects overlapping paths and symlink aliases, and blocks unresolved external paths', { skip: process.getuid() === 0 }, async (t) => {
+  const { view, server, containers, context } = await fixture(t);
+  const other = { Id: 'c'.repeat(64), Mounts: [{ Type: 'bind', Source: '/host-data/world/nested', Destination: '/data', RW: true }] };
+  containers.push(other);
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+  other.Mounts[0].Source = '/';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+  other.Mounts[0].Source = '/host-data/other';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'verified');
+  await symlink('world', join(view, 'alias'));
+  other.Mounts[0].Source = '/host-data/alias';
+  let result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'conflict');
+  assert.ok(result.issues.some((issue) => /Symlinks/.test(issue)));
+  other.Mounts[0].Source = '/outside/unknown';
+  result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'unverified');
+  assert.ok(result.issues.some((issue) => /outside/.test(issue)));
+  other.Mounts[0].Source = '/host-data/world/../other';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+  other.Mounts[0].Source = '/host-data/missing';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+  await symlink('/outside', join(view, 'escape'));
+  other.Mounts[0].Source = '/host-data/escape/nested';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+});
+
+test('requires private accessible data directories and complete stable Docker metadata', { skip: process.getuid() === 0 }, async (t) => {
+  const { view, server, containers, context, mount } = await fixture(t);
+  await chmod(view, 0o755);
+  assert.notEqual((await ownershipFor(server, containers, context)).status, 'verified');
+  await chmod(view, 0o700);
+  server.mounts[0].source = '/host-data/.manager';
+  mount.Source = '/host-data/.manager';
+  await mkdir(join(view, '.manager'));
+  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+  server.mounts[0].source = '/host-data/world';
+  mount.Source = '/host-data/world';
+  containers[0].Mounts = [];
+  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+  containers[0].Mounts = [mount];
+  context.self.Mounts[0].Propagation = 'shared';
+  assert.notEqual((await ownershipFor(server, containers, context)).status, 'verified');
+});
+
+test('inspects local bind-backed volumes and detects unknown or shared mappings', { skip: process.getuid() === 0 }, async (t) => {
+  const { server, containers, context } = await fixture(t);
+  const mount = { Type: 'volume', Source: '/docker/volumes/world/_data', Name: 'world', Destination: '/factorio', RW: true };
+  server.mounts = [{ type: 'volume', source: mount.Source, name: mount.Name, destination: mount.Destination, readWrite: true }];
+  containers[0].Mounts = [mount];
+  const volume = { Name: 'world', Driver: 'local', Scope: 'local', Mountpoint: mount.Source,
+    Options: { type: 'none', o: 'bind', device: '/host-data/world' } };
+  context.volumes.set('world', volume);
+  const verified = await ownershipFor(server, containers, context);
+  assert.equal(verified.status, 'verified');
+  assert.match(verified.mappingFingerprint, /^[a-f0-9]{64}$/);
+  volume.Options.device = '/host-data/other';
+  assert.notEqual((await ownershipFor(server, containers, context)).mappingFingerprint, verified.mappingFingerprint);
+  containers.push({ Id: 'c'.repeat(64), Mounts: [{ Type: 'bind', Source: '/host-data/other', Destination: '/data', RW: true }] });
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+  containers.pop();
+  const second = { Type: 'volume', Source: '/docker/volumes/second/_data', Name: 'second', Destination: '/data', RW: true };
+  context.volumes.set('second', { Name: 'second', Driver: 'local', Scope: 'local', Mountpoint: second.Source,
+    Options: { type: 'none', o: 'bind', device: '/host-data/other' } });
+  containers.push({ Id: 'c'.repeat(64), Mounts: [second] });
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+  containers.pop();
+  volume.Driver = 'unknown';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+  volume.Driver = 'local';
+  volume.Options.o = 'bind,rw';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+  containers.push({ Id: 'c'.repeat(64), Mounts: [mount] });
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+  context.volumes.set('world', null);
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
 });

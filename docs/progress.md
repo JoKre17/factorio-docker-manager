@@ -12,8 +12,9 @@
   Drift currently excludes environment variables and other configuration not
   recorded in the registration snapshot.
   Explicit review updates the registration only; it does not modify containers
-  or Factorio data. Exclusive mount ownership remains unverified, so adopted
-  entries are registration-only and blocked from management.
+  or Factorio data. An optional dedicated-root trusted-host deployment can
+  verify supported mappings without proving absolute exclusivity. Adopted
+  entries remain registration-only and management is unimplemented.
 - Running and stopped discovered candidates have on-demand timestamped Docker
   log snapshots, bounded output and explicit retry/error handling. The dashboard
   distinguishes Docker state and health from unverified Factorio readiness.
@@ -29,13 +30,14 @@
 
 Registration state defaults to `/data/registrations.json` (override with
 `STATE_FILE`) and is stored in the root Compose named volume. The JSON file
-uses schema version 2 and atomic replacement with owner-only file permissions.
+uses schema version 3 and atomic replacement with owner-only file permissions.
 Unknown/corrupt state is reported rather than silently reset. For recovery,
 stop the manager, make a copy of the state volume/file, and restore a known
 good copy or deliberately repair the JSON while preserving unique container
 IDs. Version 1 entries remain readable and require explicit review to record
 their missing configured port bindings and restart retry count; the file
-upgrades on the next write.
+upgrades on the next write. Version 2 remains readable; verified named-volume
+backing mappings require explicit review to record their fingerprint.
 Do not delete a registration to
 adopt a same-name replacement without verifying the container identity.
 
@@ -62,16 +64,24 @@ directory. No Factorio server or existing server data was modified.
 Feature 3 validation: `npm test` (16 passing tests) with simulated Docker
 fixtures and `git diff --check`. No real Docker containers or Factorio data
 were used for this feature.
+Feature 2 completion validation: 20 Node tests, all three Compose configuration
+checks, an isolated manager image/container integration test, and a real
+manager bind/self-inspection smoke check with a simulated server mapping.
+No Factorio data or existing Factorio resources were used or changed.
+Follow-up validation: 22 Node tests and the isolated manager Docker integration
+test passed after adding filesystem-type and data-child permission checks. A
+real ext4 manager bind with a simulated server mapping also changed from
+verified to unverified when its new test directory lost write permission.
 
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is
 in the [feature roadmap](roadmap.md).
 
-1. Complete ownership verification and host-path mapping for safe lifecycle and
-   data operations. Current conflict checks cannot prove exclusive ownership.
-   Uncertain ownership must block management; operator attestation and labels
-   are not overrides. Registration and snapshot review remain informational.
+1. Use the scoped ownership checks and documented trust model when designing
+   lifecycle and data operations. Uncertain ownership must block management;
+   operator attestation and labels are not overrides. Registration and snapshot
+   review remain informational and external races remain possible.
 2. Expand discovery; optional log streaming, search and filtering remain future work.
 3. Implement explicit start, graceful stop and restart with per-server
    serialization, reinspection, drift detection and visible failures. Do not

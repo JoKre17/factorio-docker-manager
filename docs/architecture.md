@@ -40,7 +40,7 @@ Browser --> manager UI/API --> narrowly scoped controller --> Docker engine
 
 This is a target, not an implemented service boundary. The first discovery
 implementation uses direct socket access for simplicity; a more restricted
-controller and host-path mapping remain future design work. A mounted Docker
+controller remains future design work; an optional scoped data-root mapping is implemented. A mounted Docker
 socket gives effectively host-level control, even if mounted read-only; it is
 opt-in. Never expose arbitrary Docker operations or arbitrary host paths through
 the UI. Avoid adding a database, proxy, broker or other service without a
@@ -55,8 +55,8 @@ No frontend framework or package is required for these interactions. The
 dashboard, discovery, explicit registration, drift reporting and explicit
 baseline review are implemented. The manager compares configured port bindings
 rather than runtime port mappings, so stopping a server is not port drift.
-Adopted records remain informational only: exclusive ownership is not proven
-and lifecycle and data-management APIs are not implemented.
+Adopted records remain informational only; scoped ownership verification does
+not prove absolute exclusivity, and lifecycle and data-management APIs are not implemented.
 
 Discovery currently polls all containers, including stopped ones, and matches
 the configured upstream image reference. Image IDs, renamed or derived images
@@ -70,19 +70,19 @@ drift and reject overlapping directories, parent/child paths, symlink aliases
 and named-volume conflicts. Manager locks serialize its own operations, not
 external Docker or filesystem changes.
 
-The manager compares mounts against Docker's list of **all** containers,
-including unmarked and stopped containers, and reports matching volume names,
-equal or parent/child source paths, and optionally resolvable filesystem
-aliases. Labels are metadata, not exclusive ownership. Docker host paths are
-not automatically accessible inside the manager: without an explicitly
-configured host-root view, the manager cannot resolve host symlinks. Even with
-one, mount namespaces, bind aliases, volume drivers, external processes and
-race conditions prevent a guarantee of exclusive ownership. Current
-registrations therefore always remain blocked from management; future
-operations must implement their own immediate reinspection and fail-closed
-ownership checks.
+The optional dedicated-directory deployment binds one restricted host data
+root into the manager, inspects the manager's own Docker mount, and checks all
+container mounts and local bind-backed volume options. Only accessible, non-symlink
+paths beneath that root can be mapped; outside or unknown mappings fail closed.
+`verified` means the observable checks passed under the documented trusted-host
+assumptions, not that aliases or outside actors have been ruled out. The manager
+never mounts the host root or offers arbitrary path access. See the detailed
+[setup and limitations](development.md#dedicated-data-directory-and-ownership-checks).
+Registration and snapshot review cannot override an unverified result. Future
+operations must re-inspect immediately, reject drift and conflicts and account
+for TOCTOU and external changes. Management remains unimplemented.
 
-Conceptual storage, after a safe host/container path mapping is designed:
+Conceptual future storage (not implemented):
 
 ```text
 servers/<server-id>/

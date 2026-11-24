@@ -39,8 +39,10 @@
   Compose-managed volume and atomic replacement. Registration snapshots omit
   environment variables and credentials. Drift is reviewed explicitly and
   known conflicts checked against all Docker containers, not only labeled
-  ones. Exclusive ownership cannot yet be proven; adoption remains
-  informational only and management is blocked.
+  ones. Within the documented trusted-host dedicated-directory model, current
+  mapping checks can report verified without claiming absolute exclusivity.
+  Adoption remains informational and management is blocked until operations
+  implement their own checks.
 - Each server needs its own host UDP game port; optional published RCON uses
   a separate TCP port. Keep RCON private. Do not equate the running container,
   health status, and externally reachable endpoint.

@@ -27,7 +27,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-unit_container=$(docker create --network none "$image" node --test)
+unit_container=$(docker create --network none -e TMPDIR=/data "$image" node --test)
 docker cp test "$unit_container:/app/"
 docker start -a "$unit_container"
 test "$(docker inspect -f '{{.State.ExitCode}}' "$unit_container")" = 0

@@ -1,0 +1,29 @@
+# Standalone opt-in trusted-host deployment; see docs/development.md.
+services:
+  manager:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: factorio-docker-manager:local
+    user: "${MANAGER_UID:-1000}:${MANAGER_GID:-1000}"
+    group_add:
+      - "${DOCKER_GID:?Set DOCKER_GID to the Docker socket group}"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "${PORT:-3000}"
+      STATE_FILE: /managed-data/.manager/registrations.json
+      DEDICATED_DATA_ENABLED: "1"
+    ports:
+      - "127.0.0.1:${MANAGER_PORT:-3000}:${PORT:-3000}"
+    volumes:
+      - type: bind
+        source: "${DEDICATED_DATA_DIR:?Set DEDICATED_DATA_DIR to an existing absolute directory}"
+        target: /managed-data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false

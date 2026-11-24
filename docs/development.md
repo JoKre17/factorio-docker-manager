@@ -51,18 +51,134 @@ server reinspects before accepting a review and rejects stale reviews and known
 mount conflicts. Review changes only the snapshot; it does not certify mount
 ownership, accept replacements, or prevent subsequent external changes.
 
-Mount checks compare all Docker container mount metadata, including unmarked
-and stopped containers. Equal and parent/child source paths and equal named
-volumes are conflicts. By default host paths are not visible in the manager
-container, and lexical comparisons cannot detect symlink or mount aliases.
-Optionally set `DOCKER_HOST_ROOT` to an absolute path that genuinely exposes
-the Docker daemon host's filesystem root to the manager, for best-effort
-resolution of existing, accessible paths. This variable does not create a mount;
-using a root bind mount exposes sensitive host files to the manager. Absolute
-symlinks, inaccessible paths, different mount namespaces, remote daemons,
-volume drivers, and aliases can defeat resolution. A resolved path is used
-only to detect additional conflicts, never to claim ownership is verified.
-Non-Docker processes and changes between checks remain outside its control.
+## Dedicated data directory and ownership checks
+
+The default deployment is informational and reports ownership as unverified. To
+obtain `verified`, use the standalone opt-in Compose file below on a **trusted,
+rootful Linux Docker host without user namespace remapping**. This is a narrow
+supported model, not an assertion of absolute exclusive access. No button,
+label or operator attestation overrides a failed check.
+
+1. Choose a **new**, dedicated, absolute host directory outside Docker's data
+   directory. Its entire host path must have no symlinks, and its ancestors must
+   be controlled by trusted administrators. Create it as the host user whose
+   numeric UID will run the manager and Factorio; set mode `0700`. Do not reuse
+   or chown existing data automatically. ACLs, parent directory permissions,
+   SELinux/AppArmor and filesystem policy must permit the intended access.
+2. Create one immediate child directory per server (for example `world-a`),
+   named with ASCII letters, digits, dot, underscore or hyphen and starting
+   with a letter or digit, also owned, writable and searchable by that UID.
+   The manager checks the child's owner and effective write/search access;
+   its real and effective UID/GID must match. Configure the Factorio
+   container with **exactly one** writable persistent mount at `/factorio`,
+   pointing to that child. No additional server mounts are supported. Confirm
+   the actual image entrypoint's runtime UID/GID and permissions, not just the
+   configured Docker user: images may change users during startup. The manager
+   never changes ownership or modes. Provision or migrate data deliberately
+   outside the manager, with backups; never point this example at an existing
+   directory without verifying it first.
+3. Set `DEDICATED_DATA_DIR` to that host path, `MANAGER_UID` and `MANAGER_GID`
+   to the numeric manager identity (defaults 1000:1000), and `DOCKER_GID` to
+   the socket group. The manager UID must be non-root and must own the data
+   root as seen inside the container. A mode-0700 root means the Factorio
+   process generally needs the same effective UID. The GID matters for socket
+   access and for the Factorio data's own permissions; group membership alone
+   does not bypass the root's 0700 mode.
+
+```sh
+export DEDICATED_DATA_DIR=/absolute/path/to/new-dedicated-directory
+export MANAGER_UID=1000 MANAGER_GID=1000
+export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
+docker compose -f docker/docker-compose.ownership.yml up --build
+```
+
+This standalone file mounts only the dedicated root at `/managed-data` and the
+socket, and stores registration state at `/managed-data/.manager/registrations.json`.
+It does not create the host directory, start Factorio, or migrate the regular
+Compose state volume. Back up and deliberately migrate state if needed; do not
+run two managers against the same state file. Use the same `-f` option for
+`down`. The default Docker hostname must remain the container ID prefix; do not
+override `hostname`, `HOSTNAME`, or the self-inspection environment. Docker
+socket access remains effectively host-root authority. Restrict dashboard access.
+
+Docker bind mounts and local-driver named volumes backed by host directories
+are supported. For a volume, Docker's inspected driver must be `local`, scope
+`local`, mountpoint must match the container mount, and options must be exactly
+`type=none`, `o=bind`, and `device=<absolute child directory>`; other options,
+plugins, default Docker-managed volumes, unavailable inspection and remote or
+network volumes are unverified. A volume name is never proof of its backing
+path. A credential-free hash of a verified volume mapping is stored for drift
+comparison; older registrations or previously unverified mappings require an
+explicit review when the mapping becomes verifiable. Review remains informational.
+
+For example, a separate Factorio Compose project may define the following
+volume and mount it at `/factorio`, after preparing the new `world-a` directory:
+
+```yaml
+volumes:
+  world-a:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${DEDICATED_DATA_DIR}/world-a"
+```
+
+Changing the definition of an existing Docker volume does not necessarily
+change its backing options; inspect the actual volume rather than assuming
+Compose has recreated it. Never remove an existing volume as a setup shortcut.
+
+The manager inspects itself, daemon security options, all running and stopped
+containers, and relevant volume configurations. It checks private root
+permissions, the server child's owner and write/search access, a unique
+data-view mount and private bind propagation, matching list/inspect mount metadata,
+accessible in-root paths without symlinks, nested filesystem mounts in its view,
+and same, parent/child, volume-name and resolvable alias conflicts. A mount
+outside the dedicated root on **any other container** is unverified even if it
+looks lexically distinct: its alias relationship cannot be established from
+this view. The manager's own root bind and its actual Docker socket mount are
+special-cased. In practice unrelated containers with host binds or ordinary
+volumes can make verification unavailable; isolate the daemon if necessary.
+Missing, changed, unsupported or inaccessible metadata fails closed. Docker
+inventory is not an atomic snapshot. Known conflicts block adoption and review;
+unverified adoption/review remains informational, not permission to manage.
+
+The data-view filesystem type reported by Linux mountinfo must be `ext4`,
+`xfs` or `btrfs`. Unknown or unavailable types and all others, including NFS,
+CIFS, FUSE, overlay and tmpfs, are unverified. Move the dedicated directory to
+a supported local filesystem rather than overriding the check. A filesystem
+type alone cannot prove its underlying storage is local: remote block devices,
+loop devices, virtualized storage or layered configurations may still back an
+allowed type. These are unsupported unless the trusted host administrator can
+establish that the storage and its backing layers satisfy the local-host model.
+The manager cannot inspect or verify those backing layers.
+
+Verification assumes the Docker socket is the same local daemon whose host
+filesystem is bound into the manager, Docker inspection is truthful, and host
+administrators control the host namespace and the full directory path. It
+cannot see all host mount namespaces, bind aliases outside the view, hard links,
+non-Docker processes, other daemons or administrators. In particular the
+operator must ensure no other access or aliases to these data directories.
+Docker reports a configured source path, not the inode currently attached to
+the Factorio container. The checks cannot establish whether a directory was
+renamed, replaced or mounted over after the container's bind was created, or
+whether a later host mount has propagated into the manager view. Such changes
+are unsupported: the trusted host must keep the entire mapping stable while
+containers exist. `verified` describes the observed declared mapping under
+these assumptions, not proof that both containers currently see the same inode.
+Permissions do not constrain root or the same UID. Nested/alternate host mounts,
+network filesystems, rootless Docker, Docker Desktop, remote/forwarded daemons,
+userns-remap and untrusted host actors are unsupported. Docker's security
+options check cannot prove the rest. Symlinks within a mounted data tree are
+not recursively audited; the owner/access check only covers the data directory
+itself, not its contents, Factorio's effective identity or future operations.
+Access checks can be invalidated by changes or fail to predict all filesystem
+and security-policy decisions. Future file operations must safely traverse and
+revalidate their own paths. Checks are point-in-time: external actors can race
+inspection, review or later operations. No locks can stop them. Feature 4 and
+later operations must independently reinspect, check both verified status and
+absence of drift, serialize their own work and handle these residual races;
+none is implemented here.
 
 If state is malformed or its version is unsupported, the API reports an error
 instead of resetting it. Stop the manager and back up the state volume/file
@@ -70,8 +186,9 @@ before recovery. Restore a known-good copy or deliberately repair the JSON
 while preserving unique container IDs. Version 1 files are read without
 rewriting; their existing records show port configuration and restart retry
 count as requiring review. A successful write upgrades the
-file to version 2, preserving other unreviewed records. Back up state before
-upgrading; older manager versions cannot read version 2.
+file to version 3, preserving other unreviewed records. Version 2 is also read;
+verified named-volume mappings require review. Back up state before upgrading;
+older manager versions cannot read version 3.
 
 Normal container build and run:
 
@@ -152,7 +269,7 @@ the manager is not controlled.
 | `HOST` | local Node: `127.0.0.1`; image/Compose: `0.0.0.0` | HTTP bind address inside the process. Binding to container loopback prevents normal Docker port forwarding. |
 | `PORT` | `3000` | HTTP listener port, an integer from 1 through 65535. Compose also uses it as the container-side mapped port. |
 | `MANAGER_PORT` | `3000` | Compose host-side port, bound to `127.0.0.1`; not an application setting. |
-| `DOCKER_HOST_ROOT` | unset | Optional absolute host-root view for best-effort alias conflict detection; does not establish exclusive ownership. |
+| `DEDICATED_DATA_ENABLED` | unset | Set to `1` only with the supported `/managed-data` bind and Docker self-inspection; see dedicated-directory setup. |
 
 For direct Docker use with a different internal port, set `PORT` and adjust
 the container side of `-p`, for example:

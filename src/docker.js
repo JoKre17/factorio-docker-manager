@@ -38,7 +38,7 @@ function dockerGet(socketPath, path, signal) {
   });
 }
 
-export async function discoverInventory(socketPath) {
+export async function discoverInventory(socketPath, { selfId } = {}) {
   const containers = await dockerGet(socketPath, '/containers/json?all=1');
   if (!Array.isArray(containers)) {
     throw new Error('Invalid Docker container list');
@@ -100,7 +100,42 @@ export async function discoverInventory(socketPath) {
       })),
     };
   }));
-  return { servers, containers };
+  let ownershipContext = null;
+  if (selfId) {
+    ownershipContext = { selfId, self: null, daemon: null, volumes: new Map() };
+    try {
+      const info = await dockerGet(socketPath, '/info');
+      ownershipContext.daemon = { osType: info?.OSType, securityOptions: info?.SecurityOptions };
+    } catch {
+      // An unavailable daemon description makes ownership unverifiable.
+    }
+    if (/^[a-f0-9]{12,64}$/.test(selfId)) {
+      try {
+        ownershipContext.self = await dockerGet(socketPath, `/containers/${selfId}/json`);
+      } catch {
+        // An unavailable self-inspection makes ownership unverifiable.
+      }
+    }
+    const names = new Set();
+    for (const container of containers) {
+      for (const mount of Array.isArray(container.Mounts) ? container.Mounts : []) {
+        if (mount?.Type === 'volume' && typeof mount.Name === 'string' && mount.Name) names.add(mount.Name);
+      }
+    }
+    for (const server of servers) {
+      for (const mount of server.mounts) {
+        if (mount.type === 'volume' && mount.name) names.add(mount.name);
+      }
+    }
+    await Promise.all([...names].map(async (name) => {
+      try {
+        ownershipContext.volumes.set(name, await dockerGet(socketPath, `/volumes/${encodeURIComponent(name)}`));
+      } catch {
+        ownershipContext.volumes.set(name, null);
+      }
+    }));
+  }
+  return { servers, containers, ownershipContext };
 }
 
 export async function discoverServers(socketPath) {
