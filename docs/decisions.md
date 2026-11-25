@@ -102,6 +102,21 @@ replacement. Application requires a stopped server, a current preview bound to
 live `config/`, a verified protected pre-change backup, and reuses the durable
 staged replacement and explicit rollback machinery without starting the server.
 
+Multiple servers and networking decisions (implemented): each adopted server
+is isolated by container ID across registrations, dedicated data child
+directories, saves, backups, uploads, world generation, configuration overrides,
+retention policies, and per-server lifecycle locks/journals (while data
+mutations share the global in-process lock). Host UDP/TCP port conflicts are
+checked across all Docker containers (bridge configured `PortBindings`, live
+published ports, and `host`-network game UDP / RCON TCP ports) and fail closed
+on adoption, drift review, `start`, and `restart`, while keeping `stop` and
+offline data operations available. Configured, live published, and known
+advertised endpoints are exposed separately without inventing external
+reachability (`reachability: "unverified"` unless externally tested; optional
+non-secret `factorio-docker-manager.advertised-endpoint` label only declares an
+unverified endpoint). Non-loopback or host-network RCON exposure is surfaced as
+a prominent privacy warning without ever reading or displaying RCON secrets.
+
 These are intended design decisions, not claims that the features exist.
 Detailed design choices such as a future controller boundary, backup retention
 defaults and secret storage remain open.

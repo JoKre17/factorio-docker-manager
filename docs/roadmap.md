@@ -274,6 +274,13 @@ An every-tenth-autosave rule alone cannot guarantee hourly coverage.
 **Prerequisites:** 2, 4 and 5; apply backup/restore features only after their
 own prerequisites.
 
+**Status: implemented** (independent multi-server isolation, cross-container
+UDP/TCP host port conflict detection for bridge and host-network modes,
+separate configured/published/advertised endpoint reporting with explicit
+unverified reachability, and private-RCON exposure warnings; see
+[progress](progress.md#feature-12-multiple-servers-and-networking) and
+[development](development.md#multiple-servers-and-networking)).
+
 Extend workflows across independently adopted servers, validate data and
 UDP/TCP port conflicts, and display configured, published and known advertised
 endpoints separately. Keep RCON private; don't claim external reachability

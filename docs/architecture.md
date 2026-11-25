@@ -415,13 +415,43 @@ deleted and failed details.
 
 ## Networking
 
-Under bridge networking, map a unique host UDP port for each game server.
-Optionally publish distinct host TCP ports for RCON, preferably not publicly.
-For host networking, listening ports themselves must be distinct. `BIND` with
-an explicit port overrides `PORT` in the upstream image. Display configured,
-published and, when known, advertised endpoints separately; external
-reachability is unknown until tested. Public server-list discovery and NAT
-behavior depend on the deployed version and network. Factorio supports DNS
-SRV records for named servers, except on Nintendo Switch according to the
-[multiplayer guide](https://wiki.factorio.com/Multiplayer#DNS_SRV_Records);
-defer this and optional Traefik integration until core management works.
+`src/networking.js` extracts safe, credential-free networking metadata per server
+and detects host UDP/TCP port conflicts across **all** Docker containers (both
+Factorio and non-Factorio, running and stopped, excluding disposable
+`worldgen` containers).
+
+- **Configured endpoints** come from `HostConfig.NetworkMode`,
+  `HostConfig.PortBindings`, and safe non-secret Factorio port/bind settings
+  (`PORT`, `BIND`, `RCON_PORT`, and `--port`/`--bind`/`--rcon-port`/`--rcon-bind`
+  when present; `BIND` with an explicit port overrides `PORT`). Secrets such as
+  `RCON_PASSWORD`, `TOKEN`, `USERNAME`, and `PASSWORD` are never read into
+  networking metadata, registrations, or API responses.
+- **Published endpoints** come from live `NetworkSettings.Ports` (falling back
+  to `/containers/json` `Ports` when needed) for running bridge containers, are
+  always empty when a container is stopped, and are explicitly labeled
+  `host-network` when running in `host` network mode.
+- **Known advertised endpoints** are reported separately as `unknown` unless
+  explicitly declared via the non-secret container label
+  `factorio-docker-manager.advertised-endpoint` (`host:port` or `[ipv6]:port`).
+  In all cases `reachability` is explicitly reported as `unverified`; external
+  reachability is never assumed or claimed without testing.
+- **UDP/TCP port conflict detection** compares host port claims across bridge
+  `HostConfig.PortBindings`, live published ports, and `host` network mode
+  effective game UDP and RCON TCP ports. Wildcard bindings (`""`, `0.0.0.0`,
+  `::`) collide with specific host IPs on the same port and protocol (UDP and
+  TCP on the same port number do not collide); ephemeral host ports (`""` or
+  `"0"`) are flagged as warnings and checked only via live published ports when
+  running. Port conflicts block adoption, drift review, `start`, and `restart`
+  (fail closed), while keeping `stop` and offline data operations available.
+- **RCON privacy** flags any RCON TCP port (`27015/tcp` or configured
+  `RCON_PORT`) bound to a non-loopback interface (`0.0.0.0`, `::`, `""`, or a
+  non-`127.0.0.1`/`::1` IP) or exposed by `host` network mode without a
+  loopback `--rcon-bind` as an explicit privacy warning in both `/api/servers`
+  and the dashboard.
+
+Multi-server workflows remain isolated per adopted server ID across
+registrations, dedicated data subdirectories, save listings, backups, uploads,
+world generation, configuration overrides, retention policies, and per-server
+operation locks/journals (while data-mutating operations share the global
+in-process data lock). Public server-list discovery, NAT behavior, DNS SRV
+hostnames, and optional Traefik integration remain deferred (feature 13).

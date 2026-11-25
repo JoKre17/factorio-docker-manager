@@ -488,6 +488,51 @@ than background-scheduled; incomplete/invalid/unrecognized entries require
 manual inspection and removal; backups remain on the same disk (no off-host
 replication).
 
+## Feature 12: multiple servers and networking
+
+**Implemented** in `src/networking.js`, `src/docker.js`, `src/safety.js`,
+`src/operations.js`, `src/server.js`, and `public/index.html`. Multi-server
+workflows remain isolated across independently adopted servers (registrations,
+dedicated data subdirectories, saves, backups, uploads, world generation,
+configuration overrides, retention policies, and per-server lifecycle
+locks/journals, while data mutations share the global in-process lock).
+
+`src/networking.js` extracts safe, credential-free networking metadata per
+server and reports **configured**, **published (live)**, and **known
+advertised** endpoints separately in `GET /api/servers` and the dashboard.
+Configured endpoints are derived from `HostConfig.NetworkMode`,
+`HostConfig.PortBindings`, and non-secret Factorio settings (`PORT`, `BIND`,
+`RCON_PORT`, and `--port`/`--bind`/`--rcon-port`/`--rcon-bind`; `BIND` port
+overrides `PORT`). Published endpoints reflect live `NetworkSettings.Ports`
+when running (empty when stopped; explicitly labeled `host-network` in `host`
+mode). Advertised endpoints default to `unknown` unless declared via the
+non-secret label `factorio-docker-manager.advertised-endpoint`, and always
+report `reachability: "unverified"`.
+
+Cross-container UDP/TCP host port conflict detection inspects all Docker
+containers (Factorio and non-Factorio, running and stopped, bridge and
+host-network modes, wildcard `""`/`0.0.0.0`/`::` vs specific host IP matching,
+UDP/TCP protocol separation, and ephemeral port handling). Port conflicts fail
+closed on adoption (HTTP 409), drift review (HTTP 409), `start`, and `restart`,
+while keeping `stop` and offline data operations available. Non-loopback or
+host-network RCON exposure (`27015/tcp` or configured `RCON_PORT`) is flagged
+with explicit privacy warnings without reading or exposing RCON secrets.
+
+Validation: `node --check` passed on all new/modified JS modules;
+`git diff --check` passed; `npm test` passed with 111 passing tests, 0
+failures, and 2 skips (opt-in real-Docker lifecycle test not configured;
+device-node creation unavailable), including 6 new tests in
+`test/networking.test.js` covering IP/wildcard/loopback rules, bridge/host/
+non-Factorio UDP/TCP conflicts, separate endpoint reporting and unverified
+reachability, RCON privacy warnings with zero secret leakage, independent
+two-server workflows and locks, and fail-closed conflict enforcement.
+
+Known limitations: host processes outside Docker are not inspected for port
+conflicts; external reachability and NAT/firewall forwarding are not tested;
+host-network environment changes are shown live in `networking` rather than
+stored in the credential-free registration drift snapshot; DNS SRV and Traefik
+integration remain deferred to feature 13.
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is

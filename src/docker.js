@@ -1,5 +1,6 @@
 import { request } from 'node:http';
 import { createHash } from 'node:crypto';
+import { extractContainerNetworking } from './networking.js';
 
 const factorioImage = /^(?:(?:docker\.io|index\.docker\.io)\/)?factoriotools\/factorio(?::[^/]+|@sha256:[a-f0-9]{64})?$/i;
 
@@ -56,10 +57,12 @@ export async function discoverInventory(socketPath, { selfId } = {}) {
     identities.add(container.Id);
   }
 
+  const networkProfiles = new Map();
   const candidates = containers.filter((container) => (
     typeof container.Image === 'string' && factorioImage.test(container.Image)
     && container.Labels?.['factorio-docker-manager.role'] !== 'worldgen'
   ));
+  const candidateIds = new Set(candidates.map((container) => container.Id));
   const servers = await Promise.all(candidates.map(async (container) => {
     const details = await dockerGet(socketPath, `/containers/${container.Id}/json`);
     if (!details || !details.State || !details.Config || !details.HostConfig
@@ -71,6 +74,7 @@ export async function discoverInventory(socketPath, { selfId } = {}) {
     if (details.Id !== container.Id || details.Config.Image !== container.Image) {
       throw new Error(`Docker container identity changed during inspection: ${container.Id}`);
     }
+    networkProfiles.set(container.Id, extractContainerNetworking(details, container, { isFactorio: true }));
 
     return {
       id: container.Id,
@@ -136,8 +140,25 @@ export async function discoverInventory(socketPath, { selfId } = {}) {
         ownershipContext.volumes.set(name, null);
       }
     }));
+    // Best-effort inspection of non-Factorio containers so stopped containers' configured
+    // HostConfig.PortBindings are also checked for host UDP/TCP port conflicts.
+    await Promise.all(containers.map(async (container) => {
+      if (candidateIds.has(container.Id) || container.Labels?.['factorio-docker-manager.role'] === 'worldgen') return;
+      if (ownershipContext.self && container.Id === ownershipContext.self.Id) {
+        networkProfiles.set(container.Id, extractContainerNetworking(ownershipContext.self, container, { isFactorio: false }));
+        return;
+      }
+      try {
+        const details = await dockerGet(socketPath, `/containers/${container.Id}/json`);
+        if (details && details.Id === container.Id && details.HostConfig) {
+          networkProfiles.set(container.Id, extractContainerNetworking(details, container, { isFactorio: false }));
+        }
+      } catch {
+        // Fall back to /containers/json summary Ports/HostConfig when inspect is unavailable.
+      }
+    }));
   }
-  return { servers, containers, ownershipContext };
+  return { servers, containers, ownershipContext, networkProfiles };
 }
 
 export async function discoverServers(socketPath) {

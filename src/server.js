@@ -7,6 +7,7 @@ import { ConfigTemplateError, ConfigTemplateStore } from './config-templates.js'
 import { defaultRetentionPolicy, RetentionError, RetentionPolicyStore } from './retention.js';
 import { RegistrationError, RegistrationStore } from './registrations.js';
 import { LifecycleController, OperationError, lifecycleFor } from './operations.js';
+import { buildServerNetworking, missingServerNetworking } from './networking.js';
 import { dataDirectoryFor, driftFor, ownershipFor, reviewToken } from './safety.js';
 import { readSaveInventory, SaveInventoryError, verifySaveInventoryUnchanged } from './saves.js';
 import { listUploads, stageUpload, uploadMaxBytes, UploadError, validUploadName } from './uploads.js';
@@ -45,14 +46,16 @@ function json(response, status, value, headers = {}) {
   response.end(JSON.stringify(value));
 }
 
-async function withRegistration(server, registration, containers, ownershipContext, operations) {
+async function withRegistration(server, registration, containers, ownershipContext, operations, networkProfiles) {
+  const networking = buildServerNetworking(server, containers, networkProfiles);
   if (!registration) {
-    return { ...server, adopted: false, registrationStatus: 'discovered' };
+    return { ...server, networking, adopted: false, registrationStatus: 'discovered' };
   }
   const ownership = await ownershipFor(server, containers, ownershipContext);
-  server = { ...server, mappingFingerprint: ownership.mappingFingerprint };
+  server = { ...server, mappingFingerprint: ownership.mappingFingerprint, networking };
   const drift = driftFor(server, registration);
-  const lifecycle = lifecycleFor({ server, registration, ownership, drift }, operations.get(server.id), operations.error);
+  const lifecycle = lifecycleFor({ server, registration, ownership, drift, networking }, operations.get(server.id), operations.error);
+  const hasPortConflict = networking.conflicts.length > 0;
   return {
     ...server,
     adopted: true,
@@ -60,21 +63,22 @@ async function withRegistration(server, registration, containers, ownershipConte
     registeredAt: registration.registeredAt,
     drift,
     ownership,
-    reviewToken: drift.length && !ownership.conflicts.length ? reviewToken(server, registration, ownership) : null,
+    reviewToken: drift.length && !ownership.conflicts.length && !hasPortConflict ? reviewToken(server, registration, ownership) : null,
     lifecycle,
     operation: operations.get(server.id),
-    managementBlocked: lifecycle.blockedReason !== null,
+    managementBlocked: lifecycle.blockedReason !== null || hasPortConflict,
     managementBlockReason: lifecycle.blockedReason
+      ?? lifecycle.portConflictReason
       ?? 'Verified under the supported trusted-host model; external changes remain possible.',
   };
 }
 
-async function mergeInventory(servers, registrations, containers, ownershipContext, operations) {
+async function mergeInventory(servers, registrations, containers, ownershipContext, operations, networkProfiles) {
   const byId = new Map(registrations.map((registration) => [registration.id, registration]));
   const inventory = await Promise.all(servers.map((server) => {
     const registration = byId.get(server.id);
     byId.delete(server.id);
-    return withRegistration(server, registration, containers, ownershipContext, operations);
+    return withRegistration(server, registration, containers, ownershipContext, operations, networkProfiles);
   }));
 
   for (const registration of byId.values()) {
@@ -88,6 +92,7 @@ async function mergeInventory(servers, registrations, containers, ownershipConte
       networkMode: registration.networkMode,
       ports: registration.ports,
       mounts: registration.mounts,
+      networking: missingServerNetworking(registration),
       registeredAt: registration.registeredAt,
       state: 'missing',
       health: null,
@@ -166,13 +171,14 @@ export function createApp({
     return result;
   }
   async function evaluate(id) {
-    const [{ servers, containers, ownershipContext }, stored] = await Promise.all([inventory(), registrations.list()]);
+    const [{ servers, containers, ownershipContext, networkProfiles }, stored] = await Promise.all([inventory(), registrations.list()]);
     const registration = stored.find((item) => item.id === id) ?? null;
     const found = servers.find((item) => item.id === id);
     if (!registration || !found) return { registration, server: null };
     const ownership = await ownershipFor(found, containers, ownershipContext);
-    const server = { ...found, mappingFingerprint: ownership.mappingFingerprint };
-    return { registration, server, ownership, ownershipContext, drift: driftFor(server, registration) };
+    const networking = buildServerNetworking(found, containers, networkProfiles);
+    const server = { ...found, mappingFingerprint: ownership.mappingFingerprint, networking };
+    return { registration, server, ownership, ownershipContext, networking, drift: driftFor(server, registration) };
   }
   const lifecycle = new LifecycleController({
     socketPath: dockerSocketPath, journalPath: operationsFilePath, evaluate, stopTimeoutSeconds, requestMarginMs, settleMs,
@@ -905,7 +911,7 @@ export function createApp({
         return;
       }
       try {
-        const { servers, containers, ownershipContext } = await inventory();
+        const { servers, containers, ownershipContext, networkProfiles } = await inventory();
         const server = servers.find((candidate) => candidate.id === adoption[1]);
         if (!server) {
           throw new RegistrationError('The container is not a discovered Factorio candidate.', 404);
@@ -913,6 +919,10 @@ export function createApp({
         const ownership = await ownershipFor(server, containers, ownershipContext);
         if (ownership.conflicts.length) {
           throw new RegistrationError(`Mount conflict: ${ownership.conflicts.join(' ')}`, 409);
+        }
+        const networking = buildServerNetworking(server, containers, networkProfiles);
+        if (networking.conflicts.length) {
+          throw new RegistrationError(`Port conflict: ${networking.conflicts.map((conflict) => conflict.message).join(' ')}`, 409);
         }
         const registration = await registrations.adopt({ ...server, mappingFingerprint: ownership.mappingFingerprint });
         json(response, 201, { registration });
@@ -936,17 +946,18 @@ export function createApp({
         return;
       }
       try {
-        const [{ servers, containers, ownershipContext }, stored] = await Promise.all([
+        const [{ servers, containers, ownershipContext, networkProfiles }, stored] = await Promise.all([
           inventory(), registrations.list(),
         ]);
         const server = servers.find((item) => item.id === review[1]);
         const registration = stored.find((item) => item.id === review[1]);
         if (!server || !registration) throw new RegistrationError('Registered container is missing.', 404);
         const ownership = await ownershipFor(server, containers, ownershipContext);
-        const current = { ...server, mappingFingerprint: ownership.mappingFingerprint };
-        if (ownership.conflicts.length || !driftFor(current, registration).length
+        const networking = buildServerNetworking(server, containers, networkProfiles);
+        const current = { ...server, mappingFingerprint: ownership.mappingFingerprint, networking };
+        if (ownership.conflicts.length || networking.conflicts.length || !driftFor(current, registration).length
           || reviewToken(current, registration, ownership) !== review[2]) {
-          throw new RegistrationError('Review is stale or a mount conflict exists; refresh and review again.', 409);
+          throw new RegistrationError('Review is stale or a mount/port conflict exists; refresh and review again.', 409);
         }
         json(response, 200, { registration: await registrations.review(current, registration) });
       } catch (error) {
@@ -975,12 +986,12 @@ export function createApp({
 
     if (request.url === '/api/servers') {
       try {
-        const [{ servers, containers, ownershipContext }, adopted, operations] = await Promise.all([
+        const [{ servers, containers, ownershipContext, networkProfiles }, adopted, operations] = await Promise.all([
           inventory(),
           registrations.list(),
           lifecycle.records(),
         ]);
-        json(response, 200, { servers: await mergeInventory(servers, adopted, containers, ownershipContext, operations) });
+        json(response, 200, { servers: await mergeInventory(servers, adopted, containers, ownershipContext, operations, networkProfiles) });
       } catch (error) {
         console.error('Server inventory failed:', error.message);
         if (error instanceof RegistrationError) {

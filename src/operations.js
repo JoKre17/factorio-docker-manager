@@ -118,6 +118,7 @@ function previousBlock(record) {
 
 export function lifecycleFor(evaluation, record, journalError = null) {
   const { server, ownership, drift } = evaluation;
+  const portConflicts = evaluation.networking?.conflicts ?? server.networking?.conflicts ?? [];
   let blockedReason = null;
   if (journalError) blockedReason = `${journalError} Lifecycle controls fail closed.`;
   else if (previousBlock(record)) blockedReason = previousBlock(record);
@@ -126,10 +127,15 @@ export function lifecycleFor(evaluation, record, journalError = null) {
     blockedReason = `Ownership is not verified under the supported model. ${ownership.issues.join(' ')}`.trim();
   } else if (drift.length) blockedReason = 'The container changed since registration; review the changes before controlling it.';
 
+  const portConflictReason = portConflicts.length
+    ? `Port conflict: ${portConflicts.map((conflict) => conflict.message).join(' ')}`
+    : null;
+
   const states = { start: startableStates, stop: ['running'], restart: ['running'] };
   const result = {};
   for (const action of actions) {
-    const reason = blockedReason
+    const actionBlock = action === 'stop' ? blockedReason : (blockedReason ?? portConflictReason);
+    const reason = actionBlock
       ?? (states[action].includes(server.state) ? null : `${action} is unavailable while the container is ${server.state}.`);
     result[action] = {
       available: reason === null,
@@ -144,6 +150,7 @@ export function lifecycleFor(evaluation, record, journalError = null) {
     ?? (server.state === 'exited' ? null : `Isolated world generation needs a confirmed stopped container; it is ${server.state}.`);
   return {
     blockedReason,
+    portConflictReason,
     actions: result,
     backup: {
       available: backupReason === null,

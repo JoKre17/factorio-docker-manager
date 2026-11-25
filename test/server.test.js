@@ -89,6 +89,32 @@ test('discovers matching running and stopped containers without exposing configu
     portBindings: {},
     ports: [{ ip: '0.0.0.0', hostPort: 34197, containerPort: 34197, protocol: 'udp' }],
     mounts: [{ type: 'bind', source: '/test/world', destination: '/factorio', readWrite: true, name: null }],
+    networking: {
+      networkMode: 'bridge',
+      isHostNetwork: false,
+      gamePort: 34197,
+      rconPort: 27015,
+      configured: [],
+      published: [{
+        role: 'game',
+        hostIp: '0.0.0.0',
+        hostPort: 34197,
+        ephemeral: false,
+        containerPort: 34197,
+        protocol: 'udp',
+        address: '0.0.0.0:34197/udp',
+        source: 'container-ports',
+      }],
+      advertised: {
+        status: 'unknown',
+        endpoints: [],
+        reachability: 'unverified',
+        note: 'No advertised endpoint is configured. External reachability is not tested or verified.',
+      },
+      rcon: { port: 27015, exposed: false, privateOnly: true, warnings: [] },
+      conflicts: [],
+      warnings: [],
+    },
     adopted: false, registrationStatus: 'discovered',
   });
   assert.equal(servers[1].state, 'exited');

@@ -586,6 +586,80 @@
       return element;
     }
 
+    function networkingCell(row, server) {
+      const element = row.insertCell();
+      const net = server.networking;
+      if (!net) {
+        const fallback = (server.ports ?? []).map((port) => {
+          const published = port.hostPort === null ? 'not published' : `${port.ip ?? '*'}:${port.hostPort}`;
+          return `${published} → ${port.containerPort}/${port.protocol}`;
+        });
+        const list = document.createElement('ul');
+        for (const text of [`Network: ${server.networkMode ?? 'unknown'}`, ...fallback]) {
+          const item = document.createElement('li');
+          item.textContent = text;
+          list.append(item);
+        }
+        element.append(list);
+        return;
+      }
+
+      const addLine = (text, isError = false) => {
+        const p = document.createElement('p');
+        if (isError) p.className = 'error';
+        p.textContent = text;
+        element.append(p);
+      };
+      const addList = (heading, items, isError = false) => {
+        const p = document.createElement('p');
+        if (isError) p.className = 'error';
+        p.textContent = heading;
+        element.append(p);
+        const list = document.createElement('ul');
+        for (const text of items) {
+          const item = document.createElement('li');
+          if (isError) item.className = 'error';
+          item.textContent = text;
+          list.append(item);
+        }
+        element.append(list);
+      };
+
+      addLine(`Mode: ${net.networkMode ?? 'unknown'}${net.isHostNetwork ? ' (host network namespace)' : ''}`);
+
+      const formatEndpoint = (ep) => `${ep.role}: ${ep.address}${ep.source === 'host-network' ? ' [host]' : ` → ${ep.containerPort}/${ep.protocol}`}`;
+      addList(
+        'Configured:',
+        net.configured.length ? net.configured.map(formatEndpoint) : ['None'],
+      );
+      addList(
+        'Published (live):',
+        net.published.length
+          ? net.published.map(formatEndpoint)
+          : [server.state === 'running' ? 'None' : `None (container ${server.state})`],
+      );
+      addList(
+        'Advertised:',
+        net.advertised?.endpoints?.length
+          ? net.advertised.endpoints.map((ep) => `${ep.address} (reachability unverified)`)
+          : ['Unknown (external reachability not verified)'],
+      );
+
+      if (net.rcon?.exposed) {
+        addList('RCON privacy warning:', net.rcon.warnings, true);
+      } else {
+        addLine(`RCON (${net.rcon?.port ?? 27015}/tcp): private (unpublished or loopback-only)`);
+      }
+
+      if (net.conflicts?.length) {
+        addList('Port conflicts:', net.conflicts.map((conflict) => conflict.message), true);
+      }
+      const otherWarnings = (net.warnings ?? []).filter((w) => !(net.rcon?.warnings ?? []).includes(w));
+      if (otherWarnings.length) {
+        addList('Network warnings:', otherWarnings);
+      }
+    }
+
     function listCell(row, values) {
       const element = row.insertCell();
       if (values.length === 0) {
@@ -841,11 +915,7 @@
             + (server.exitCode === null ? '' : `\nExit code: ${server.exitCode}`);
           cell(row, state).style.whiteSpace = 'pre-line';
           cell(row, server.restartPolicy ?? 'unknown');
-          const ports = server.ports.map((port) => {
-            const published = port.hostPort === null ? 'not published' : `${port.ip ?? '*'}:${port.hostPort}`;
-            return `${published} → ${port.containerPort}/${port.protocol}`;
-          });
-          listCell(row, [`Network: ${server.networkMode ?? 'unknown'}`, ...ports]);
+          networkingCell(row, server);
           listCell(row, server.mounts.map((mount) => (
             `${mount.type}: ${mount.name ?? mount.source} → ${mount.destination}${mount.readWrite ? '' : ' (read-only)'}`
           )));

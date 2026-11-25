@@ -640,6 +640,47 @@ confirmation (no background auto-prune timer); incomplete staging directories
 skipped rather than auto-deleted; online backup capture and off-host replication
 remain future features.
 
+## Multiple servers and networking
+
+Multiple Factorio servers can be adopted and managed independently when each
+server has its own immediate child directory under `DEDICATED_DATA_DIR` and
+non-overlapping host UDP/TCP ports. Per-server lifecycle controls (`start`,
+`stop`, `restart`) serialize independently per container ID, while data
+mutations (`backup`, `restore`, `rollback`, `select`, `generate`,
+`apply-config`, `prune-backups`) serialize globally in-process without sharing
+state across servers.
+
+Each server entry in `GET /api/servers` includes a `networking` object
+(displayed in the dashboard's **Network / ports** column) that separates:
+
+- **Configured endpoints**: from `HostConfig.NetworkMode`,
+  `HostConfig.PortBindings`, and safe non-secret Factorio settings (`PORT`,
+  `BIND`, `RCON_PORT`, and `--port`/`--bind`/`--rcon-port`/`--rcon-bind`).
+- **Published endpoints (live)**: from `NetworkSettings.Ports` when running
+  (empty when stopped; explicitly labeled `host-network` in `host` mode).
+- **Known advertised endpoints**: `unknown` by default, or `declared` if the
+  container sets the non-secret label
+  `factorio-docker-manager.advertised-endpoint=<host>:<port>`. External
+  reachability is always reported as `unverified` because the manager does not
+  probe external networks.
+
+Port conflict detection inspects all Docker containers (including non-Factorio
+and stopped containers with configured `PortBindings`, as well as `host`-mode
+containers). Wildcard binds (`""`, `0.0.0.0`, `::`) conflict with specific host
+IPs on the same port and protocol (`udp` vs `tcp` on the same port number do
+not conflict). Detected port conflicts block adoption (HTTP 409), drift review
+(HTTP 409), `start`, and `restart`, while keeping `stop` and offline data
+operations available. RCON TCP ports published on non-loopback interfaces or
+exposed in `host` network mode trigger a privacy warning; keep RCON unpublished
+or bound strictly to `127.0.0.1` / `::1`. RCON passwords and credentials are
+never read into networking metadata or displayed.
+
+Limitations: host-side processes outside Docker are not inspected for port
+conflicts; external reachability and NAT/firewall forwarding are not tested;
+host-network environment changes (`PORT`/`BIND`/`RCON_PORT`) are reflected live
+in `networking` but are not stored in the credential-free registration drift
+snapshot; DNS SRV and Traefik integration remain future work (feature 13).
+
 ## Container integration tests
 
 ```sh
