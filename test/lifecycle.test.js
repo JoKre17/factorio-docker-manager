@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { createHash } from 'node:crypto';
 import { appendFile, chmod, mkdir, mkdtemp, copyFile, open, readdir, readFile, rename, rm, stat, statfs as readStatfs, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { chmodSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { createApp } from '../src/server.js';
+import { stageUpload } from '../src/uploads.js';
 
 const id = 'a'.repeat(64);
 const selfId = 'b'.repeat(12);
@@ -650,6 +652,440 @@ const backupFiles = async (view) => {
   const root = join(view, '.manager', 'backups', id);
   try { return (await readdir(root)).sort(); } catch { return []; }
 };
+
+test('stages bounded validated uploads without changing live saves', skip, async (t) => {
+  const { docker, view, manager } = await lab(t);
+  const world = await seedWorld(view);
+  const before = await readFile(join(world, 'saves', 'world.zip'));
+  const bytes = zipBytes(['test-world/level.dat0', 'test-world/level-init.dat']);
+  const send = (body, name = 'new-world.zip', extra = {}) => fetch(`${manager.base}/api/servers/${id}/uploads`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': name, ...extra }, body,
+  });
+  let response = await send(bytes);
+  assert.equal(response.status, 201);
+  const { upload, message } = await response.json();
+  assert.match(message, /staged only/);
+  assert.equal(upload.sha256, createHash('sha256').update(bytes).digest('hex'));
+  assert.deepEqual(await readFile(join(view, '.manager', 'uploads', id, upload.id, 'archive.zip')), bytes);
+  const listed = await (await fetch(`${manager.base}/api/servers/${id}/uploads`)).json();
+  assert.ok(listed.uploads.some((item) => item.id === upload.id && item.status === 'staged-unverified'));
+  response = await fetch(`${manager.base}/api/servers/${id}/uploads/${upload.id}/selection-preview`);
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /fixed SAVE_NAME/);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), before);
+  assert.deepEqual(docker.calls, []);
+
+  for (const [body, name] of [
+    [bytes, '../unsafe.zip'], [bytes, 'unsafe\\name.zip'], [Buffer.from('bad'), 'bad.zip'],
+    [zipBytes(['../escape']), 'unsafe.zip'], [zipBytes(['/absolute']), 'unsafe.zip'],
+    [zipBytes(['a\\b']), 'unsafe.zip'], [zipBytes(['A', 'a']), 'unsafe.zip'],
+    [zipBytes(['file', 'file/child']), 'unsafe.zip'], [zipBytes(['x:stream']), 'unsafe.zip'],
+  ]) {
+    response = await send(body, name);
+    assert.ok([400, 409].includes(response.status), `unexpected status ${response.status}`);
+  }
+  response = await send(bytes, 'good.zip', { Origin: 'http://untrusted.example' });
+  assert.equal(response.status, 403);
+  docker.status = 'running';
+  response = await send(bytes);
+  assert.equal(response.status, 409);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), before);
+
+  docker.status = 'exited';
+  const rejected = await new Promise((resolve, reject) => {
+    const req = httpRequest(`${manager.base}/api/servers/${id}/uploads`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Save-Name': 'too-big.zip',
+        'Content-Length': String(256 * 1024 * 1024 + 1),
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        connection: res.headers.connection,
+        body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+      }));
+    });
+    req.on('error', (error) => { if (error.code !== 'EPIPE' && error.code !== 'ECONNRESET') reject(error); });
+    req.flushHeaders();
+  });
+  assert.equal(rejected.status, 413);
+  assert.equal(rejected.connection, 'close');
+  assert.match(rejected.body.error, /size limit/);
+});
+
+test('upload bounds, archive entry types and final rechecks fail closed', skip, async (t) => {
+  const { view } = await lab(t);
+  const bytes = zipBytes(['world/level.dat']);
+  const upload = (data, options = {}) => stageUpload({
+    view, serverId: id, name: 'world.zip', stream: Readable.from([data]), recheck: async () => {}, ...options,
+  });
+  await assert.rejects(upload(bytes, { maxBytes: 1 }), { statusCode: 413 });
+  await assert.rejects(upload(bytes, { recheck: async () => { throw new Error('changed'); } }), { statusCode: 503 });
+  const central = bytes.readUInt32LE(bytes.length - 6);
+  const link = Buffer.from(bytes);
+  link.writeUInt16LE(0, central + 4);
+  link.writeUInt32LE(0o120777 * 65536, central + 38);
+  await assert.rejects(upload(link), /symlink or special/);
+  const truncated = bytes.subarray(0, bytes.length - 1);
+  await assert.rejects(upload(truncated), /end record/);
+  const name = Buffer.from('world/level.dat');
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(8, 6);
+  local.writeUInt16LE(name.length, 26);
+  const descriptor = Buffer.alloc(24);
+  descriptor.writeUInt32LE(0x08074b50, 0);
+  descriptor.writeUInt32LE(1234, 4);
+  descriptor.writeUInt32LE(3, 8);
+  descriptor.writeUInt32LE(3, 16);
+  const cd = Buffer.alloc(46);
+  cd.writeUInt32LE(0x02014b50, 0);
+  cd.writeUInt16LE(8, 8);
+  cd.writeUInt32LE(1234, 16);
+  cd.writeUInt32LE(3, 20);
+  cd.writeUInt32LE(3, 24);
+  cd.writeUInt16LE(name.length, 28);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(cd.length + name.length, 12);
+  end.writeUInt32LE(local.length + name.length + 3 + descriptor.length, 16);
+  const factorioStyle = Buffer.concat([local, name, Buffer.from('abc'), descriptor, cd, name, end]);
+  const valid = await upload(factorioStyle);
+  assert.equal(valid.size, factorioStyle.length);
+  const completed = await readdir(join(view, '.manager', 'uploads', id));
+  assert.ok(completed.filter((item) => item !== valid.id).every((item) => item.startsWith('incomplete-')));
+});
+
+test('activates a fixed-name upload with recovery and checks selection across manager restarts', skip, async (t) => {
+  const { docker, view, manager, launch } = await lab(t);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  const world = await seedWorld(view);
+  const old = await readFile(join(world, 'saves', 'world.zip'));
+  const autosave = await readFile(join(world, 'saves', '_autosave1.zip'));
+  const bytes = zipBytes(['uploaded/level.dat']);
+  const uploaded = await fetch(`${manager.base}/api/servers/${id}/uploads`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': 'upload.zip' }, body: bytes,
+  });
+  assert.equal(uploaded.status, 201);
+  const { upload } = await uploaded.json();
+  const previewResponse = await fetch(`${manager.base}/api/servers/${id}/uploads/${upload.id}/selection-preview`);
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json();
+  assert.equal(preview.target, 'world.zip');
+  assert.match(preview.warning, /autosave/);
+  let response = await manager.post('select', {
+    token: preview.token, previewToken: preview.fingerprint, uploadId: upload.id, confirm: true,
+  });
+  assert.equal(response.status, 202);
+  const selected = await manager.finished();
+  assert.equal(selected.status, 'succeeded', selected.message);
+  assert.equal(selected.selection.target, 'world.zip');
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), bytes);
+  assert.deepEqual(await readFile(join(world, 'saves', '_autosave1.zip')), autosave);
+  assert.deepEqual(await readFile(join(view, '.manager', 'backups', id, selected.preChangeBackupId, 'saves', 'world.zip')), old);
+  assert.ok(selected.rollbackRestoreIds.includes(selected.id));
+
+  const restartedManager = await launch();
+  assert.equal((await restartedManager.server()).operation.selection.target, 'world.zip');
+  await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['unexpected-before-start']));
+  await restartedManager.run('start');
+  assert.match((await restartedManager.finished()).message, /since activation/);
+  assert.equal(docker.status, 'exited');
+  await writeFile(join(world, 'saves', 'world.zip'), bytes);
+  const uploadedPath = join(view, '.manager', 'uploads', id, upload.id, 'archive.zip');
+  await appendFile(uploadedPath, 'tampered');
+  await restartedManager.run('start');
+  assert.equal((await restartedManager.finished()).status, 'failed');
+  assert.equal(docker.status, 'exited');
+  await writeFile(uploadedPath, bytes);
+  await restartedManager.run('start');
+  assert.equal((await restartedManager.finished()).status, 'succeeded');
+  await restartedManager.run('stop');
+  assert.equal((await restartedManager.finished()).status, 'succeeded');
+  await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['../escape']));
+  await restartedManager.run('start');
+  assert.match((await restartedManager.finished()).message, /unsafe entry path/);
+  assert.equal((await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`)).status, 409);
+  let changed = zipBytes(['saved-after-playing/level.dat']);
+  await writeFile(join(world, 'saves', 'world.zip'), changed);
+  await restartedManager.run('start');
+  let operation = await restartedManager.finished();
+  assert.equal(operation.status, 'failed');
+  assert.match(operation.message, /cannot be distinguished/);
+  assert.equal(docker.status, 'exited');
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), changed);
+
+  response = await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`);
+  assert.equal(response.status, 200);
+  let review = await response.json();
+  assert.notEqual(review.currentSha256, review.previouslyAcceptedSha256);
+  changed = zipBytes(['changed-after-review/level.dat']);
+  await writeFile(join(world, 'saves', 'world.zip'), changed);
+  response = await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: review.token, previewToken: review.fingerprint, confirm: true }),
+  });
+  assert.equal(response.status, 409);
+  review = await (await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`)).json();
+  response = await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: review.token, previewToken: review.fingerprint, confirm: true }),
+  });
+  assert.equal(response.status, 200);
+  await restartedManager.run('start');
+  operation = await restartedManager.finished();
+  assert.equal(operation.status, 'succeeded', operation.message);
+  await restartedManager.run('stop');
+  assert.equal((await restartedManager.finished()).status, 'succeeded');
+  const rollbackResponse = await fetch(`${restartedManager.base}/api/servers/${id}/operations/${selected.id}/rollback-preview`);
+  assert.equal(rollbackResponse.status, 200);
+  const rollback = await rollbackResponse.json();
+  response = await restartedManager.post('rollback', {
+    token: rollback.token, previewToken: rollback.fingerprint, restoreOperationId: selected.id, confirm: true,
+  });
+  assert.equal(response.status, 202);
+  const rolledBack = await restartedManager.finished();
+  assert.equal(rolledBack.status, 'succeeded', rolledBack.message);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), old);
+  assert.deepEqual(await readFile(join(view, '.manager', 'restores', id, selected.id, 'replaced', rolledBack.id, 'saves', 'world.zip')), changed);
+});
+
+test('a later restore invalidates selection until explicit review', skip, async (t) => {
+  const { docker, view, manager } = await lab(t);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  const world = await seedWorld(view);
+  const original = await readFile(join(world, 'saves', 'world.zip'));
+  const uploaded = await fetch(`${manager.base}/api/servers/${id}/uploads`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': 'world.zip' },
+    body: zipBytes(['new/level.dat']),
+  });
+  const { upload } = await uploaded.json();
+  const preview = await (await fetch(`${manager.base}/api/servers/${id}/uploads/${upload.id}/selection-preview`)).json();
+  await manager.post('select', { token: preview.token, previewToken: preview.fingerprint, uploadId: upload.id, confirm: true });
+  const selected = await manager.finished();
+  assert.equal(selected.status, 'succeeded', selected.message);
+  const restore = await (await fetch(`${manager.base}/api/servers/${id}/backups/${selected.preChangeBackupId}/restore-preview`)).json();
+  await manager.post('restore', { token: restore.token, previewToken: restore.fingerprint, backupId: selected.preChangeBackupId, confirm: true });
+  const restored = await manager.finished();
+  assert.equal(restored.status, 'succeeded', restored.message);
+  assert.equal(restored.selection.invalidated, true);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), original);
+  await manager.run('start');
+  assert.match((await manager.finished()).message, /explicitly review/);
+  assert.equal(docker.status, 'exited');
+  const review = await (await fetch(`${manager.base}/api/servers/${id}/selection-review`)).json();
+  const response = await fetch(`${manager.base}/api/servers/${id}/selection-review`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: review.token, previewToken: review.fingerprint, confirm: true }),
+  });
+  assert.equal(response.status, 200);
+  await manager.run('start');
+  assert.equal((await manager.finished()).status, 'succeeded');
+});
+
+test('a selected start records intent durably before contacting Docker', skip, async (t) => {
+  const { docker, view, manager, launch } = await lab(t);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  await seedWorld(view);
+  const response = await fetch(`${manager.base}/api/servers/${id}/uploads`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': 'world.zip' },
+    body: zipBytes(['new/level.dat']),
+  });
+  const { upload } = await response.json();
+  const preview = await (await fetch(`${manager.base}/api/servers/${id}/uploads/${upload.id}/selection-preview`)).json();
+  await manager.post('select', { token: preview.token, previewToken: preview.fingerprint, uploadId: upload.id, confirm: true });
+  assert.equal((await manager.finished()).status, 'succeeded');
+  let release;
+  docker.gate = new Promise((resolve) => { release = resolve; });
+  t.after(() => release?.());
+  await manager.run('start');
+  for (let attempt = 0; attempt < 400 && !docker.calls.some((call) => call.endsWith('/start')); attempt++) await sleep(25);
+  assert.ok(docker.calls.some((call) => call.endsWith('/start')));
+  const restarted = await launch();
+  const operation = (await restarted.server()).operation;
+  assert.equal(operation.status, 'interrupted');
+  assert.equal(operation.selection.startAttempted, true);
+  release();
+  docker.gate = null;
+  assert.equal((await manager.finished()).status, 'succeeded');
+});
+
+test('selection rejects stale data and recovers interrupted directory replacement', skip, async (t) => {
+  const { docker, view, manager, launch, hooks } = await lab(t);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  const world = await seedWorld(view);
+  const original = await readFile(join(world, 'saves', 'world.zip'));
+  const uploaded = await fetch(`${manager.base}/api/servers/${id}/uploads`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': 'world.zip' },
+    body: zipBytes(['new/level.dat']),
+  });
+  const { upload } = await uploaded.json();
+  const getPreview = async () => (await fetch(`${manager.base}/api/servers/${id}/uploads/${upload.id}/selection-preview`)).json();
+  let preview = await getPreview();
+  await writeFile(join(world, 'saves', '_autosave1.zip'), zipBytes(['changed']));
+  let response = await manager.post('select', {
+    token: preview.token, previewToken: preview.fingerprint, uploadId: upload.id, confirm: true,
+  });
+  assert.equal(response.status, 409);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), original);
+  preview = await getPreview();
+  hooks.afterRestoreRename = async (group, phase) => {
+    if (group === 'saves' && phase === 'original-moved') throw new Error('simulated interruption');
+  };
+  response = await manager.post('select', {
+    token: preview.token, previewToken: preview.fingerprint, uploadId: upload.id, confirm: true,
+  });
+  assert.equal(response.status, 202);
+  const interrupted = await manager.finished();
+  assert.equal(interrupted.status, 'uncertain', interrupted.message);
+  assert.ok(interrupted.recovery);
+  const restarted = await launch();
+  assert.equal((await restarted.server()).lifecycle.actions.start.available, false);
+  const rollbackResponse = await fetch(`${restarted.base}/api/servers/${id}/operations/${interrupted.id}/rollback-preview`);
+  assert.equal(rollbackResponse.status, 200);
+  const rollback = await rollbackResponse.json();
+  response = await restarted.post('rollback', {
+    token: rollback.token, previewToken: rollback.fingerprint, restoreOperationId: interrupted.id, confirm: true,
+  });
+  assert.equal(response.status, 202);
+  const rolledBack = await restarted.finished();
+  assert.equal(rolledBack.status, 'succeeded', rolledBack.message);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), original);
+  assert.deepEqual(await readFile(join(world, 'saves', '_autosave1.zip')), zipBytes(['changed']));
+});
+
+test('an external start during selection prevents success and requires stopped rollback', skip, async (t) => {
+  const { docker, view, manager, hooks } = await lab(t);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  const world = await seedWorld(view);
+  const original = await readFile(join(world, 'saves', 'world.zip'));
+  const response = await fetch(`${manager.base}/api/servers/${id}/uploads`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': 'world.zip' },
+    body: zipBytes(['new/level.dat']),
+  });
+  const { upload } = await response.json();
+  const preview = await (await fetch(`${manager.base}/api/servers/${id}/uploads/${upload.id}/selection-preview`)).json();
+  hooks.afterRestoreRename = async (group, phase) => {
+    if (group === 'saves' && phase === 'original-moved') {
+      docker.status = 'running';
+      docker.startedAt = 'external-start';
+    }
+  };
+  await manager.post('select', { token: preview.token, previewToken: preview.fingerprint, uploadId: upload.id, confirm: true });
+  const interrupted = await manager.finished();
+  assert.equal(interrupted.status, 'uncertain', interrupted.message);
+  assert.ok(interrupted.recovery);
+  const blocked = await fetch(`${manager.base}/api/servers/${id}/operations/${interrupted.id}/rollback-preview`);
+  assert.equal(blocked.status, 409);
+  docker.status = 'exited';
+  const ready = await (await fetch(`${manager.base}/api/servers/${id}/operations/${interrupted.id}/rollback-preview`)).json();
+  await manager.post('rollback', { token: ready.token, previewToken: ready.fingerprint, restoreOperationId: interrupted.id, confirm: true });
+  const rollback = await manager.finished();
+  assert.equal(rollback.status, 'succeeded', rollback.message);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), original);
+});
+
+test('selection does not report success when its final journal write fails', skip, async (t) => {
+  const { docker, directory, view, manager } = await lab(t);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  const world = await seedWorld(view);
+  const original = await readFile(join(world, 'saves', 'world.zip'));
+  const response = await fetch(`${manager.base}/api/servers/${id}/uploads`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': 'world.zip' },
+    body: zipBytes(['new/level.dat']),
+  });
+  const { upload } = await response.json();
+  const preview = await (await fetch(`${manager.base}/api/servers/${id}/uploads/${upload.id}/selection-preview`)).json();
+  let blockedWrite = false;
+  docker.onInspect = () => {
+    try {
+      const state = JSON.parse(readFileSync(join(directory, 'operations.json'), 'utf8'));
+      if (!blockedWrite && state.operations[id]?.phase === 'restore-applied') {
+        blockedWrite = true;
+        chmodSync(directory, 0o500);
+      }
+    } catch { /* The journal may not yet exist. */ }
+  };
+  let operation;
+  try {
+    await manager.post('select', { token: preview.token, previewToken: preview.fingerprint, uploadId: upload.id, confirm: true });
+    operation = await manager.finished();
+    assert.equal(blockedWrite, true);
+    assert.equal(operation.status, 'uncertain');
+    assert.equal(operation.journalUnresolved, true);
+    assert.match(operation.message, /not saved durably/);
+    assert.equal((await manager.server()).lifecycle.actions.start.available, false);
+  } finally {
+    docker.onInspect = null;
+    await chmod(directory, 0o700);
+  }
+  const rollback = await (await fetch(`${manager.base}/api/servers/${id}/operations/${operation.id}/rollback-preview`)).json();
+  await manager.post('rollback', { token: rollback.token, previewToken: rollback.fingerprint, restoreOperationId: operation.id, confirm: true });
+  const result = await manager.finished();
+  assert.equal(result.status, 'succeeded', result.message);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), original);
+});
+
+test('a retried rollback after a failed rollback restores the pre-operation selection', skip, async (t) => {
+  const { docker, directory, view, manager } = await lab(t);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  const world = await seedWorld(view);
+  const select = async (bytes) => {
+    const response = await fetch(`${manager.base}/api/servers/${id}/uploads`, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': 'world.zip' }, body: bytes,
+    });
+    assert.equal(response.status, 201);
+    const { upload } = await response.json();
+    const preview = await (await fetch(`${manager.base}/api/servers/${id}/uploads/${upload.id}/selection-preview`)).json();
+    assert.equal((await manager.post('select', {
+      token: preview.token, previewToken: preview.fingerprint, uploadId: upload.id, confirm: true,
+    })).status, 202);
+    const operation = await manager.finished();
+    assert.equal(operation.status, 'succeeded', operation.message);
+    return operation;
+  };
+  const first = await select(zipBytes(['first/level.dat']));
+  const firstBytes = await readFile(join(world, 'saves', 'world.zip'));
+  const second = await select(zipBytes(['second/level.dat']));
+  assert.deepEqual(second.previousSelection, first.selection);
+
+  let interfered = false;
+  docker.onInspect = () => {
+    try {
+      const state = JSON.parse(readFileSync(join(directory, 'operations.json'), 'utf8'));
+      if (!interfered && state.operations[id]?.phase === 'rollback-verifying') {
+        interfered = true;
+        docker.status = 'running';
+      }
+    } catch { /* The journal may be mid-write. */ }
+  };
+  let preview = await (await fetch(`${manager.base}/api/servers/${id}/operations/${second.id}/rollback-preview`)).json();
+  await manager.post('rollback', { token: preview.token, previewToken: preview.fingerprint, restoreOperationId: second.id, confirm: true });
+  const failed = await manager.finished();
+  docker.onInspect = null;
+  assert.equal(interfered, true);
+  assert.notEqual(failed.status, 'succeeded');
+  assert.equal(failed.needsAcknowledgement, true);
+  docker.status = 'exited';
+
+  preview = await (await fetch(`${manager.base}/api/servers/${id}/operations/${second.id}/rollback-preview`)).json();
+  assert.equal((await manager.post('rollback', {
+    token: preview.token, previewToken: preview.fingerprint, restoreOperationId: second.id, confirm: true,
+  })).status, 202);
+  const retried = await manager.finished();
+  assert.equal(retried.status, 'succeeded', retried.message);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), firstBytes);
+  assert.deepEqual(retried.selection, first.selection);
+  assert.deepEqual((await manager.server()).operation.selection, first.selection);
+  await manager.run('start');
+  assert.equal((await manager.finished()).status, 'succeeded');
+});
 
 test('creates a verified offline backup outside saves without starting the server or exposing secrets', skip, async (t) => {
   const { docker, view, manager } = await lab(t);

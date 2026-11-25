@@ -48,8 +48,10 @@
 - Stopped, verified, undrifted servers can be backed up manually and restored
   through the staged restore/explicit rollback workflow (features 6 and 7; see
   below). Restore and rollback never start a server automatically.
-- The manager does not create Factorio servers; there is no configuration
-  editor, save upload or deterministic next-start selection. Discovery and
+- Staged uploads and deterministic fixed-name next-start selection are
+  implemented for the scoped supported profile; latest-mode selection remains
+  blocked. The manager does not create Factorio servers and has no configuration
+  editor. Discovery and
   adoption are separate operations. Authentication is not implemented.
 - Single-instance assumption: the per-server locks, the global backup lock and
   the operation journal are in-process and assume exactly one active manager
@@ -303,6 +305,51 @@ can race checks; multi-directory replacement is non-atomic; restore directories
 and protected backups are intentionally not auto-deleted. Retention and
 off-host copies remain future features.
 
+## Feature 8: save upload and deterministic selection
+
+**Partially implemented.** Uploads are bounded and path/ZIP-structure validated
+without extraction. Confirmed activation works for a verified stopped server
+in supported fixed-name mode, using a protected backup and the existing staged
+restore/rollback journal. The selected path and integrity state persist and are
+rechecked on manager starts and restarts. Changed current bytes require explicit
+review, not an overwrite; the manager cannot distinguish legitimate Factorio
+writes from external changes. The running world is unknown, and fixed-name mode
+does not automatically resume a newer autosave. Latest-mode activation and
+world creation are not implemented. See
+[architecture](architecture.md#uploaded-saves-and-fixed-name-selection).
+
+Research against a fresh `factoriotools/factorio:2.1.24` image on an isolated
+Docker-in-Docker daemon confirms that its entrypoint passes
+`--start-server-load-latest` in latest mode and `--start-server` with the
+configured filename in fixed mode. If no ZIP is found it enables world
+generation, even when `GENERATE_NEW_SAVE` was false. A real fixed-mode test
+loaded `world.zip` although `other.zip` was newer; after replacing the bytes
+at `world.zip`, a second start again loaded that path without a Docker
+environment change. The existing latest-mode integration also passed. These
+observations do not establish which world is running or guarantee the behavior
+of other images, modified entrypoints, or concurrent external writers.
+
+Final validation: `npm test` passed with 87 passing tests and two skips (the
+opt-in real-Docker lifecycle test was not configured; device-node creation was
+unavailable), covering bounded upload staging and ZIP/path validation,
+`Connection: close` on early-rejected uploads, fixed-name activation with
+protected backup and rollback, durable start-intent journaling, digest-change
+review, restore invalidation, and retried rollback restoring the pre-operation
+selection. `sh e2e/factorio-restore.sh` built and tested the manager image
+inside a disposable Docker-in-Docker daemon (87 passing tests, two skips),
+re-verified the isolated `factoriotools/factorio:2.1.24` latest-save restore
+and rollback flow, and verified the fixed-name uploaded selection flow (upload
+staging, confirmed activation, repeated loading of `world.zip` despite a newer
+`other.zip`, post-start review, and explicit rollback preserving post-start
+bytes). All test containers, temporary directories and the DIND daemon were
+removed; no existing Factorio resources were used. Syntax checks and
+`git diff --check` passed.
+
+Remaining open items for feature 8: latest-mode activation (a safe design must
+preserve additional saves and autosaves without relying on timestamps, or use a
+separately provisioned and verified wrapper) and direct selection of an
+existing server-side save.
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is
@@ -316,8 +363,8 @@ in the [feature roadmap](roadmap.md).
 3. Preserve the feature 5 listing's scoped semantics; later operations must
    independently establish the paths and behavior they rely on.
 4. Offline backups, staged restore and explicit rollback are implemented
-   (features 6 and 7). The next roadmap item is bounded save upload and
-   deterministic next-start selection (feature 8).
+   (features 6 and 7). Feature 8 supports fixed-name uploads and selection;
+   investigate latest-mode activation separately without relying on timestamps.
 
 For integration tests, create **new isolated containers and new dedicated
 temporary directories for every save and configuration file**. Never reuse

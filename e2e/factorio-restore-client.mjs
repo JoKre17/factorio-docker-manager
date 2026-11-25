@@ -76,6 +76,13 @@ const backupOperation = await control(id, 'backup', false);
 const originalSave = await readFile(originalSavePath);
 const expectedOtherSave = await readFile(otherSavePath);
 const alternateSave = await readFile('/managed-data/alternate/saves/world.zip');
+const upload = await request(`/api/servers/${id}/uploads`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': 'isolated-upload.zip' },
+  body: originalSave,
+});
+assert.equal(upload.upload.sha256, digest(originalSave));
+assert.deepEqual(await readFile(originalSavePath), originalSave);
 assert.ok((await stat(otherSavePath, { bigint: true })).mtimeNs > (await stat(originalSavePath, { bigint: true })).mtimeNs,
   'the filesystem retains a one-millisecond save timestamp ordering');
 assert.notEqual(digest(originalSave), digest(alternateSave), 'separately generated worlds are distinct');

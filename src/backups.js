@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, opendir, rename, rmdir, statfs, unlink, utimes } from 'node:fs/promises';
 import { descriptorPath, mountId, openSaveMetadataDescriptor } from './saves.js';
+import { UploadError, validUploadName, validateUploadZip } from './uploads.js';
 
 const MiB = 1024 * 1024;
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
@@ -208,7 +209,7 @@ async function checkZip(handle, size) {
   return 'central-directory-ok';
 }
 
-async function copyFile(sourceDir, entry, destinationDir, keep, hooks) {
+async function copyFile(sourceDir, entry, destinationDir, keep, hooks, destinationName = entry.name) {
   const changed = () => fail(`${entry.name} changed while it was copied; the backup was not created.`);
   let pin;
   let reader;
@@ -221,7 +222,7 @@ async function copyFile(sourceDir, entry, destinationDir, keep, hooks) {
     reader = await open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
     const opened = await reader.stat({ bigint: true });
     if (!opened.isFile() || key(opened) !== entry.key) throw changed();
-    if (destinationDir) writer = await open(descriptorPath(destinationDir, entry.name), createFlags, 0o600);
+    if (destinationDir) writer = await open(descriptorPath(destinationDir, destinationName), createFlags, 0o600);
     const hash = createHash('sha256');
     const chunks = keep ? [] : null;
     const buffer = Buffer.allocUnsafe(MiB);
@@ -525,6 +526,142 @@ export class BackupStore {
     }
   }
 
+  async #verifiedUpload(root, mount, serverId, uploadId) {
+    if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(uploadId ?? '')) {
+      throw fail('The upload identifier is invalid.');
+    }
+    const handles = [];
+    try {
+      let directory = root;
+      for (const component of ['.manager', 'uploads', serverId, uploadId]) {
+        directory = await openDir(directory, component, { mount, privateDir: true });
+        handles.push(directory);
+      }
+      const before = await scan(directory, 'staged upload', 2, mount);
+      const entry = before.entries.find((item) => item.name === 'archive.zip');
+      if (before.entries.length !== 2 || !entry || !before.entries.some((item) => item.name === 'manifest.json')) {
+        throw fail('The staged upload contains unexpected or missing entries.');
+      }
+      const manifest = await readManifest(directory);
+      if (manifest.version !== 1 || manifest.id !== uploadId || manifest.serverId !== serverId
+        || !validUploadName(manifest.name) || !Number.isSafeInteger(manifest.size)
+        || manifest.size !== entry.size || !/^[a-f0-9]{64}$/.test(manifest.sha256)) {
+        throw fail('The staged upload manifest is invalid.');
+      }
+      const copy = await copyFile(directory, entry, null, false, this.#hooks);
+      if (copy.sha256 !== manifest.sha256) throw fail('The staged upload no longer matches its integrity hash.');
+      const pin = await openSaveMetadataDescriptor(directory, 'archive.zip');
+      let reader;
+      try {
+        const info = await pin.stat({ bigint: true });
+        if (!info.isFile() || key(info) !== entry.key || await mountId(pin) !== mount) {
+          throw fail('The staged upload changed during verification.');
+        }
+        reader = await open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
+        await validateUploadZip(reader, entry.size);
+        if (key(await reader.stat({ bigint: true })) !== entry.key) {
+          throw fail('The staged upload changed during archive verification.');
+        }
+      } finally {
+        await reader?.close().catch(() => {});
+        await pin.close().catch(() => {});
+      }
+      const after = await scan(directory, 'staged upload', 2, mount);
+      if (after.signature !== before.signature) throw fail('The staged upload changed during verification.');
+      return { handles, directory, entry, manifest };
+    } catch (error) {
+      await closeAll(handles);
+      if (error instanceof UploadError) throw fail(`The staged upload is invalid: ${error.message}`);
+      throw error;
+    }
+  }
+
+  async previewUploadSelection({ view, child, serverId, uploadId, loadingMode, imageId }) {
+    let root;
+    let data;
+    const folders = [];
+    let upload;
+    try {
+      if (!loadingMode || loadingMode.loadLatestSave || loadingMode.generateNewSave || !loadingMode.saveName) {
+        throw fail('Upload selection requires fixed SAVE_NAME mode with generation disabled; latest mode is unsupported.');
+      }
+      const target = loadingMode.saveName.endsWith('.zip') ? loadingMode.saveName : `${loadingMode.saveName}.zip`;
+      if (!validName(target)) throw fail('The configured fixed save filename is unsupported.');
+      root = await openDir(null, view);
+      const rootStat = await root.stat();
+      if (rootStat.uid !== process.geteuid() || rootStat.mode & 0o077) throw fail('The dedicated data view is not private.');
+      const mount = await mountId(root);
+      data = await openDir(root, child, { mount });
+      if ((await data.stat()).uid !== process.geteuid()) throw fail('The server data directory ownership changed.');
+      for (const name of ['saves', 'config', 'mods']) folders.push(await openDir(data, name, { mount }));
+      const snapshots = [];
+      let targetEntry;
+      let totalBytes = 0;
+      for (let index = 0; index < folders.length; index++) {
+        const label = ['saves', 'config', 'mods'][index];
+        const limit = [this.#limits.maxSaves, this.#limits.maxConfigFiles, this.#limits.maxModEntries][index];
+        const snapshot = await scan(folders[index], `selection ${label}`, limit, mount);
+        if (index === 0) targetEntry = snapshot.entries.find((entry) => entry.name === target);
+        const hashes = await this.#hashSnapshotFiles(folders[index], snapshot, `selection ${label}`, mount);
+        totalBytes += snapshot.entries.reduce((sum, entry) => sum + entry.size, 0);
+        if (!Number.isSafeInteger(totalBytes) || totalBytes > this.#limits.maxBytes) {
+          throw fail('The live data exceeds the selection snapshot limit.');
+        }
+        snapshots.push({ signature: snapshot.signature, hashes });
+      }
+      const current = snapshots[0].hashes.find((file) => file.name === target);
+      if (!current || !targetEntry) throw fail(`The configured fixed save "${target}" is missing; selection is blocked.`);
+      const pin = await openSaveMetadataDescriptor(folders[0], target);
+      let reader;
+      try {
+        const info = await pin.stat({ bigint: true });
+        if (!info.isFile() || key(info) !== targetEntry.key || await mountId(pin) !== mount) {
+          throw fail('The current fixed save changed during validation.');
+        }
+        reader = await open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
+        try { await validateUploadZip(reader, targetEntry.size); } catch (error) {
+          if (error instanceof UploadError) throw fail(`The current fixed save is unsupported or invalid: ${error.message}`);
+          throw error;
+        }
+        if (key(await reader.stat({ bigint: true })) !== targetEntry.key) {
+          throw fail('The current fixed save changed during validation.');
+        }
+      } finally {
+        await reader?.close().catch(() => {});
+        await pin.close().catch(() => {});
+      }
+      upload = await this.#verifiedUpload(root, mount, serverId, uploadId);
+      const freshData = await openDir(root, child, { mount });
+      try {
+        if (!await sameDirectory(data, freshData)) throw fail('The server data mapping changed during selection preview.');
+        for (let index = 0; index < folders.length; index++) {
+          const currentFolder = await openDir(freshData, ['saves', 'config', 'mods'][index], { mount });
+          try {
+            if (!await sameDirectory(folders[index], currentFolder)
+              || (await scan(currentFolder, 'selection recheck', this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount)).signature !== snapshots[index].signature) {
+              throw fail('Live data changed during selection preview.');
+            }
+          } finally { await currentFolder.close(); }
+        }
+      } finally { await freshData.close(); }
+      const fingerprint = createHash('sha256').update(JSON.stringify({
+        serverId, uploadId, imageId, loadingMode, target, snapshots, upload: upload.manifest,
+      })).digest('hex');
+      return {
+        uploadId, uploadName: upload.manifest.name, target, uploadSha256: upload.manifest.sha256,
+        currentSha256: current.sha256, liveCounts: snapshots.map((snapshot) => snapshot.hashes.length),
+        totalBytes, fingerprint,
+      };
+    } catch (error) {
+      throw describe(error);
+    } finally {
+      await closeAll(upload?.handles ?? []);
+      await closeAll(folders);
+      await data?.close().catch(() => {});
+      await root?.close().catch(() => {});
+    }
+  }
+
   async #verifyDirectoryFiles(directory, files, group, mount) {
     const scanned = await scan(directory, `${group} recovery`, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount);
     if (scanned.entries.length !== files.length
@@ -540,7 +677,7 @@ export class BackupStore {
     return scanned.signature;
   }
 
-  async #restoreInputs({ view, child, serverId, backupId, loadingMode, imageId }) {
+  async #restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId = null }) {
     const context = await this.#open(view, serverId, false);
     if (!context.directory) {
       await closeAll(context.handles);
@@ -549,6 +686,7 @@ export class BackupStore {
     let data;
     const liveFolders = [];
     let saved;
+    let upload;
     try {
       data = await openDir(context.root, child, { mount: context.mount });
       for (const name of ['saves', 'config', 'mods']) {
@@ -561,7 +699,7 @@ export class BackupStore {
         mods: await scan(mods, 'live mods', this.#limits.maxModEntries, context.mount),
       };
       saved = await this.#verifiedBackup(context, backupId, serverId);
-      const manifest = saved.manifest;
+      let manifest = saved.manifest;
       if (typeof imageId !== 'string' || imageId.length === 0 || manifest.source.imageId !== imageId) {
         throw fail('The backup was created from a different or unidentified Factorio image; restore requires an exact image ID match.');
       }
@@ -616,6 +754,17 @@ export class BackupStore {
         willLoad = filename;
       }
 
+      if (uploadId) {
+        if (loadingMode.loadLatestSave) throw fail('Uploaded save activation requires fixed-name mode.');
+        upload = await this.#verifiedUpload(context.root, context.mount, serverId, uploadId);
+        manifest = {
+          ...manifest,
+          saves: manifest.saves.map((file) => file.name === willLoad
+            ? { name: file.name, size: upload.manifest.size, sha256: upload.manifest.sha256, archive: 'central-directory-ok' }
+            : file),
+        };
+      }
+
       const stageBytes = manifest.saves.concat(manifest.config.files, manifest.mods.copied)
         .reduce((sum, file) => sum + file.size, 0)
         + live.mods.entries.filter((file) => !copiedNames.has(file.name))
@@ -629,14 +778,14 @@ export class BackupStore {
         throw fail(`Insufficient free space to stage this restore (${stageBytes} bytes plus the configured reserve are required).`);
       }
       const fingerprint = createHash('sha256').update(JSON.stringify({
-        serverId, backupId, backupCompletedAt: manifest.completedAt, imageId,
+        serverId, backupId, backupCompletedAt: manifest.completedAt, imageId, uploadId,
         mode: loadingMode,
         liveSignatures: [live.saves.signature, live.config.signature, live.mods.signature],
         files: [manifest.saves, manifest.config.files, manifest.mods.files],
       })).digest('hex');
       return {
         context, data, liveFolders, live, saved, manifest, stageBytes, willLoad,
-        presentHashes, latestSaveOrder, fingerprint,
+        presentHashes, latestSaveOrder, fingerprint, upload,
       };
     } catch (error) {
       await closeAll(liveFolders);
@@ -644,6 +793,7 @@ export class BackupStore {
       await closeAll(context.handles);
       await closeAll(saved?.folders ?? []);
       await saved?.directory?.close().catch(() => {});
+      await closeAll(upload?.handles ?? []);
       throw error;
     }
   }
@@ -673,6 +823,7 @@ export class BackupStore {
     await closeAll(input.context.handles);
     await closeAll(input.saved?.folders ?? []);
     await input.saved?.directory?.close().catch(() => {});
+    await closeAll(input.upload?.handles ?? []);
   }
 
   async #setTimestampAndSync(directory, name, nanoseconds) {
@@ -928,7 +1079,7 @@ export class BackupStore {
     }
   }
 
-  async restore({ view, child, serverId, backupId, operationId, loadingMode, imageId, expectedFingerprint, preChangeBackupId,
+  async restore({ view, child, serverId, backupId, operationId, loadingMode, imageId, uploadId = null, expectedFingerprint, preChangeBackupId,
     recheck = async () => {}, onState = async () => {} }) {
     let input;
     let tx;
@@ -939,7 +1090,7 @@ export class BackupStore {
     const names = ['saves', 'config', 'mods'];
     const identity = [];
     try {
-      input = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId });
+      input = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId });
       if (input.fingerprint !== expectedFingerprint) {
         throw fail('The backup, live data or upstream loading mode changed after preview; no live data was changed.');
       }
@@ -983,9 +1134,13 @@ export class BackupStore {
         const source = input.saved.snapshots[group].folder;
         const files = filesByGroup[group];
         for (const file of files) {
-          const entry = input.saved.snapshots[group].scanned.entries.find((candidate) => candidate.name === file.name);
+          const replacement = group === 'saves' && input.upload && file.name === input.willLoad;
+          const entry = replacement ? input.upload.entry
+            : input.saved.snapshots[group].scanned.entries.find((candidate) => candidate.name === file.name);
           if (!entry) throw fail(`The backup ${group} file "${file.name}" is missing; no live data was changed.`);
-          const result = await copyFile(source, entry, stagedFolders[group], false, this.#hooks);
+          const result = await copyFile(replacement ? input.upload.directory : source, entry,
+            stagedFolders[group], false, this.#hooks, file.name);
+          result.name = file.name;
           if (result.sha256 !== file.sha256) throw fail(`The backup ${group} file "${file.name}" failed its hash check.`);
           if (group === 'saves' && file.mtimeNs !== undefined) {
             stagedMtimes.set(file.name,
@@ -1014,7 +1169,7 @@ export class BackupStore {
       }
       input.stagedMtimes = stagedMtimes;
 
-      const fresh = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId });
+      const fresh = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId });
       try {
         if (fresh.fingerprint !== expectedFingerprint) {
           throw fail('Live data or the selected backup changed during staging; the server remains untouched.');
@@ -1077,7 +1232,7 @@ export class BackupStore {
       await recheck();
       await this.#verifyInstalledData(view, child, input);
       await recheck();
-      const verified = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId });
+      const verified = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId });
       try {
         await this.#closeRestoreInputs(verified);
       } catch (error) {

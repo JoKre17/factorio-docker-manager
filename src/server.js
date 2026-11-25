@@ -7,6 +7,7 @@ import { RegistrationError, RegistrationStore } from './registrations.js';
 import { LifecycleController, OperationError, lifecycleFor } from './operations.js';
 import { dataDirectoryFor, driftFor, ownershipFor, reviewToken } from './safety.js';
 import { readSaveInventory, SaveInventoryError, verifySaveInventoryUnchanged } from './saves.js';
+import { listUploads, stageUpload, uploadMaxBytes, UploadError, validUploadName } from './uploads.js';
 
 const page = await readFile(new URL('../public/index.html', import.meta.url));
 
@@ -27,10 +28,11 @@ function configuredBytes(name, fallback, minimum) {
   return Number(text);
 }
 
-function json(response, status, value) {
+function json(response, status, value, headers = {}) {
   response.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...headers,
   });
   response.end(JSON.stringify(value));
 }
@@ -126,6 +128,8 @@ export function createApp({
   let activeSaves = 0;
   let activeBackupLists = 0;
   let activeRecoveryPreviews = 0;
+  let activeUploads = 0;
+  let activeUploadLists = 0;
   const backups = new BackupStore({
     limits: backupLimitOverrides,
     hooks: backupHooks,
@@ -154,6 +158,148 @@ export function createApp({
     restoreProfile: (server) => inspectUpstreamRestoreProfile(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
   });
   return createServer(async (request, response) => {
+    const selectionPreview = /^\/api\/servers\/([a-f0-9]{64})\/uploads\/([a-f0-9-]{36})\/selection-preview$/.exec(request.url ?? '');
+    const selectionReview = /^\/api\/servers\/([a-f0-9]{64})\/selection-review$/.exec(request.url ?? '');
+    if (selectionPreview || selectionReview) {
+      if (selectionPreview ? request.method !== 'GET' : !['GET', 'POST'].includes(request.method)) {
+        response.writeHead(405, { Allow: selectionPreview ? 'GET' : 'GET, POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeRecoveryPreviews >= 1) {
+        json(response, 503, { error: 'Another recovery or selection preview is running; retry shortly.' });
+        return;
+      }
+      activeRecoveryPreviews++;
+      try {
+        if (selectionPreview) {
+          json(response, 200, await lifecycle.previewSelection(selectionPreview[1], selectionPreview[2]));
+        } else if (request.method === 'GET') {
+          json(response, 200, await lifecycle.previewSelectionReview(selectionReview[1]));
+        } else {
+          const origin = request.headers.origin;
+          if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+            throw new OperationError('Cross-origin selection reviews are not accepted.', 403);
+          }
+          if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+            throw new OperationError('Selection reviews must be JSON.', 400);
+          }
+          const chunks = [];
+          let size = 0;
+          for await (const chunk of request) {
+            size += chunk.length;
+            if (size > 2048) throw new OperationError('Selection review body is too large.', 413);
+            chunks.push(chunk);
+          }
+          let body;
+          try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+          if (!body || typeof body !== 'object' || Array.isArray(body)) throw new OperationError('Selection review needs a JSON object.', 400);
+          json(response, 200, { operation: await lifecycle.confirmSelectionReview(selectionReview[1], body) });
+        }
+      } catch (error) {
+        const headers = request.method === 'POST' && !request.complete ? { Connection: 'close' } : {};
+        if (request.method === 'POST') request.resume();
+        const known = error instanceof OperationError || error instanceof BackupError;
+        if (!known) console.error('Selection preview or review failed:', error.message);
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, { error: known ? error.message : 'Selection review is unavailable; no data was changed.' }, headers);
+      } finally { activeRecoveryPreviews--; }
+      return;
+    }
+
+    const upload = /^\/api\/servers\/([a-f0-9]{64})\/uploads$/.exec(request.url ?? '');
+    if (upload) {
+      if (request.method === 'GET') {
+        if (activeUploadLists >= 2) {
+          json(response, 503, { error: 'Too many upload list requests; retry shortly.' });
+          return;
+        }
+        activeUploadLists++;
+        try {
+          const before = await evaluate(upload[1]);
+          if (!before.registration || !before.server) throw new UploadError('The adopted container is missing.', 404);
+          if (before.ownership.status !== 'verified' || before.ownership.conflicts.length || before.drift.length) {
+            throw new UploadError('The data mapping or ownership is not verified.');
+          }
+          const location = dataDirectoryFor(before.server, before.ownershipContext);
+          if (!location) throw new UploadError('The verified data mapping is unavailable.');
+          const result = await listUploads(location.view, upload[1]);
+          const after = await evaluate(upload[1]);
+          const afterLocation = after.server && dataDirectoryFor(after.server, after.ownershipContext);
+          if (!after.registration || !after.server || after.ownership.status !== 'verified'
+            || after.ownership.conflicts.length || after.drift.length || !afterLocation
+            || afterLocation.view !== location.view || afterLocation.child !== location.child
+            || JSON.stringify(after.registration) !== JSON.stringify(before.registration)) {
+            throw new UploadError('The data mapping or ownership changed during upload listing.');
+          }
+          json(response, 200, result);
+        } catch (error) {
+          const known = error instanceof UploadError;
+          if (!known) console.error('Upload listing failed:', error.message);
+          json(response, known ? error.statusCode : 503, { error: known ? error.message : 'Uploads could not be listed.' });
+        } finally { activeUploadLists--; }
+        return;
+      }
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'GET, POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeUploads) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        json(response, 503, { error: 'Another upload is in progress; retry shortly.' }, headers);
+        return;
+      }
+      activeUploads++;
+      try {
+        const origin = request.headers.origin;
+        if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+          throw new UploadError('Cross-origin upload requests are not accepted.', 403);
+        }
+        if (request.headers['content-type'] !== 'application/octet-stream') {
+          throw new UploadError('Uploads must use application/octet-stream.', 400);
+        }
+        const name = request.headers['x-save-name'];
+        if (!validUploadName(name)) throw new UploadError('Upload name must be a simple ZIP filename.', 400);
+        const length = request.headers['content-length'];
+        if (length !== undefined && (!/^\d+$/.test(length) || !Number.isSafeInteger(Number(length))
+          || Number(length) > uploadMaxBytes)) throw new UploadError('Upload exceeds the size limit.', 413);
+        const before = await evaluate(upload[1]);
+        if (!before.registration || !before.server) throw new UploadError('The adopted container is missing.', 404);
+        const records = await lifecycle.records();
+        const available = lifecycleFor(before, records.get(upload[1]), records.error).backup;
+        if (!available.available) throw new UploadError(available.reason);
+        const location = dataDirectoryFor(before.server, before.ownershipContext);
+        const configuration = await inspectSaveFolderConfiguration(dockerSocketPath, before.server, { requireDefaultConfigFiles: true });
+        if (!location || !configuration) throw new UploadError('The data mapping or upstream configuration is unsupported.');
+        const recheck = async () => {
+          const after = await evaluate(upload[1]);
+          const latest = await lifecycle.records();
+          const afterLocation = after.server && dataDirectoryFor(after.server, after.ownershipContext);
+          if (!after.registration || !after.server || !lifecycleFor(after, latest.get(upload[1]), latest.error).backup.available
+            || JSON.stringify(after.server) !== JSON.stringify(before.server)
+            || JSON.stringify(after.registration) !== JSON.stringify(before.registration)
+            || !afterLocation || afterLocation.view !== location.view || afterLocation.child !== location.child
+            || await inspectSaveFolderConfiguration(dockerSocketPath, after.server, { requireDefaultConfigFiles: true }) !== configuration) {
+            throw new UploadError('The stopped server, ownership or configuration changed during upload.');
+          }
+        };
+        const result = await stageUpload({ view: location.view, serverId: upload[1], name, stream: request, recheck });
+        json(response, 201, { upload: result, message: 'Archive staged only; no live save or next-start selection was changed.' });
+      } catch (error) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        const known = error instanceof UploadError;
+        if (!known) console.error('Upload failed:', error.message);
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Upload failed; no live save was changed.',
+        }, headers);
+      } finally {
+        activeUploads--;
+      }
+      return;
+    }
+
     const restorePreview = /^\/api\/servers\/([a-f0-9]{64})\/backups\/([0-9]{8}T[0-9]{6}Z-[a-f0-9]{16})\/restore-preview$/.exec(request.url ?? '');
     if (restorePreview) {
       if (request.method !== 'GET') {
@@ -206,7 +352,7 @@ export function createApp({
       return;
     }
 
-    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|acknowledge)$/.exec(request.url ?? '');
+    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|acknowledge)$/.exec(request.url ?? '');
     if (operation) {
       if (request.method !== 'POST') {
         response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
@@ -239,7 +385,7 @@ export function createApp({
           json(response, 202, { operation: await lifecycle.request(operation[1], operation[2], body) });
         }
       } catch (error) {
-        const known = error instanceof OperationError || error instanceof RegistrationError;
+        const known = error instanceof OperationError || error instanceof RegistrationError || error instanceof BackupError;
         if (!known) console.error('Lifecycle request failed:', error.message);
         json(response, known ? error.statusCode : 503, {
           error: known ? error.message : 'Docker inspection failed; no operation was started.',

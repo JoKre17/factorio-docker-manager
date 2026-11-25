@@ -59,7 +59,8 @@ baseline review are implemented. The manager compares configured port bindings
 rather than runtime port mappings, so stopping a server is not port drift.
 Scoped ownership verification does
 not prove absolute exclusivity. Lifecycle controls are implemented; data-management
-APIs are limited to a read-only, non-authoritative folder listing.
+APIs include a read-only, non-authoritative folder listing, offline backups,
+staged restore/rollback and fixed-name upload selection.
 
 Discovery currently polls all containers, including stopped ones, and matches
 the configured upstream image reference. Image IDs, renamed or derived images
@@ -179,8 +180,8 @@ unwritable) (`POST /api/servers/{id}/operations/acknowledge`). Docker keeps runn
 or completes an operation that the manager no longer awaits. A journal that
 cannot be read, is invalid or cannot be written disables controls (fail closed).
 Requests must be `application/json` and, when an `Origin` header is present,
-same-origin; the body is limited to 2 KiB. The manager does not set a restart
-policy, change environment or save selection, or remove containers; Docker
+same-origin; the body is limited to 2 KiB. Lifecycle controls do not set a restart
+policy, change environment or select a save, or remove containers; Docker
 restart policies other than `no` are displayed as warnings.
 
 Backup storage is `<data>/.manager/backups/<server-id>/<id>/`
@@ -228,9 +229,8 @@ snapshot; changes after confirmation or during rollback stop further
 replacement. The preserved current directories are checked after each rename
 and at completion, allowing rollback after Factorio has legitimately written
 to a restored world without discarding those writes. Recovery history survives
-later start/stop operations. Retention,
-off-host backups, upload staging and changing next-start selection remain
-future work; do not infer atomicity or Factorio loadability from these checks.
+later start/stop operations. Retention and off-host backups remain future work; do not infer atomicity or
+Factorio loadability from these checks.
 
 ## Staged restore and rollback
 
@@ -253,6 +253,50 @@ confirming its current preview. Stale tokens, changed mappings, unsupported
 loading semantics and external directory changes fail closed. Same-disk
 recovery and per-process locks do not prevent external writers or eliminate
 the residual race after a final check.
+
+## Uploaded saves and fixed-name selection
+
+Uploads are stored outside live saves under `.manager/uploads/<server-id>/<uuid>/`,
+with a SHA-256 manifest and an archive named by the manager rather than a client
+path. Streaming is capped at 256 MiB; at most 100 staged/incomplete entries per
+server and one simultaneous upload are allowed. The ZIP parser checks paths,
+local and central headers, entry ranges, supported methods and flags, and a
+2 GiB expanded-size limit without extracting. Unsupported ZIP64 central
+directories and extra fields fail closed. These structural checks do not
+decompress data, verify CRCs or prove Factorio can load the save.
+
+Activation is limited to a stopped, verified, undrifted container with
+`LOAD_LATEST_SAVE=false`, a configured existing `SAVE_NAME` and generation
+disabled, with Docker restart policy `no`. A preview fingerprints and hashes all live saves, configuration and
+mods and the upload. Confirmation creates a protected offline backup, rechecks
+the preview, and reuses staged restore to replace the exact configured fixed
+filename. Other live files are copied unchanged; original directories and
+individual journaled renames provide the existing explicit rollback path.
+Replacement of the three directories is not atomic.
+
+The durable operation journal retains the selected fixed path, upload digest,
+accepted current digest, image and environment fingerprint across subsequent
+operations and manager restarts. Every manager-mediated start, including the
+start half of restart, freshly checks these values and ownership. Start intent
+is journaled before Docker is contacted, then the checks are repeated; after an
+interrupted attempt the manager does not assume the world never ran. A changed
+fixed-save digest blocks starting until an explicit, fresh review accepts the
+current file without overwriting it. The current fixed save must itself pass
+the same bounded structural/path checks. The manager cannot tell a legitimate
+Factorio save from an external write. A subsequent restore invalidates the
+selection until review; rollback restores its pre-operation selection state.
+The running world remains unknown. Fixed-name mode does not automatically
+resume a newer autosave. External Docker starts, restart policies, supervisors
+and filesystem writers bypass these checks.
+
+Latest-mode activation is blocked. Keeping only one ZIP in an isolated managed
+live directory could make the first start unambiguous, but autosaves introduce
+additional candidates and would require preserving and explicitly resolving
+them before each subsequent start. An opt-in wrapper that starts a named file
+would require separately provisioned, verifiable image/entrypoint support; the
+current adoption profile neither installs nor verifies such a wrapper. Neither
+approach is implemented, and changing a Docker environment file cannot change
+an existing container's configuration.
 
 ## Networking
 

@@ -11,12 +11,13 @@ manager_id=
 target_id=
 seed_id=
 alternate_id=
+fixed_id=
 dind_id=
 
 cleanup() {
   if [ "$dind_started" = true ]; then
     outer_container=${dind_id:-$dind_name}
-    for container_id in "$manager_id" "$target_id" "$seed_id" "$alternate_id"; do
+    for container_id in "$manager_id" "$target_id" "$seed_id" "$alternate_id" "$fixed_id"; do
       if [ -n "$container_id" ]; then
         docker exec "$outer_container" docker rm -f "$container_id" >/dev/null 2>&1 || true
       fi
@@ -46,7 +47,7 @@ if ! docker image inspect docker:dind >/dev/null 2>&1; then
 fi
 mkdir -m 700 "$directory"
 directory_created=true
-mkdir -m 700 "$directory/data" "$directory/data/seed" "$directory/data/alternate" "$directory/data/world"
+mkdir -m 700 "$directory/data" "$directory/data/seed" "$directory/data/alternate" "$directory/data/world" "$directory/data/fixed"
 mkdir -m 700 "$directory/context"
 mkdir -p "$directory/context/src" "$directory/context/public" "$directory/context/docker/files" "$directory/context/e2e" "$directory/context/test"
 cp package.json "$directory/context/"
@@ -55,10 +56,11 @@ cp -a public/. "$directory/context/public/"
 cp docker/Dockerfile "$directory/context/docker/"
 cp docker/files/docker-entrypoint.sh "$directory/context/docker/files/"
 cp e2e/factorio-restore-client.mjs "$directory/context/e2e/"
+cp e2e/factorio-selection-client.mjs "$directory/context/e2e/"
 cp -a test/. "$directory/context/test/"
 chown -R 1000:1000 "$directory/context"
 chmod -R a+rX "$directory/context"
-for world in seed alternate world; do
+for world in seed alternate world fixed; do
   mkdir -m 700 "$directory/data/$world/saves" "$directory/data/$world/config" "$directory/data/$world/mods"
   printf '%s\n' '{"name":"Isolated restore validation","description":"","visibility":{"public":false,"lan":false},"username":"","token":"","game_password":"","require_user_verification":false}' \
     > "$directory/data/$world/config/server-settings.json"
@@ -180,3 +182,18 @@ fi
 docker exec -i "$dind_id" docker exec -i restore-manager node --input-type=module \
   < "$directory/context/e2e/factorio-restore-client.mjs"
 echo "actual upstream latest-save restore and rollback checks passed"
+
+# Exercise fixed-name loading separately from latest-save selection. The
+# other archive remains newer, but the configured filename must win.
+cp -a "$directory/data/seed/." "$directory/data/fixed/"
+touch -d '2020-01-01T00:00:00Z' "$directory/data/fixed/saves/world.zip"
+touch -d '2022-01-01T00:00:00Z' "$directory/data/fixed/saves/other.zip"
+fixed_id=$(create_seed restore-fixed /test-area/data/fixed false -e LOAD_LATEST_SAVE=false)
+docker exec "$dind_id" docker start "$fixed_id" >/dev/null
+wait_for_server "$fixed_id" fixed
+fixed_logs=$(docker exec "$dind_id" docker logs "$fixed_id" 2>&1)
+printf '%s\n' "$fixed_logs" | grep -i 'Loading map.*/factorio/saves/world\.zip' >/dev/null
+docker exec "$dind_id" docker stop --time 60 "$fixed_id" >/dev/null
+
+docker exec -i "$dind_id" docker exec -i restore-manager node --input-type=module \
+  < "$directory/context/e2e/factorio-selection-client.mjs"

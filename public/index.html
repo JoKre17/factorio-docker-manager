@@ -21,7 +21,7 @@
     <p>Discovery and explicit registration are available. Registration records a container identity;
       it does not change the container or Factorio data. Management remains blocked unless an
       adopted container has verified ownership, no unreviewed changes, no mount conflict and no
-      unresolved operation. Start, stop, restart and offline backup of a stopped server are the only controls; stop and restart
+      unresolved operation. Start, stop, restart, offline backup and fixed-name save selection are available; stop and restart
       interrupt players and need confirmation. Verified ownership is limited to the documented
       trusted-host model; absolute exclusivity cannot be guaranteed, and nothing prevents
       external changes.</p>
@@ -53,6 +53,12 @@
       <button id="close-saves" type="button">Close and clear inventory</button>
       <p id="saves-status" role="status" aria-live="polite"></p>
       <ul id="saves-list"></ul>
+      <p>Upload is staged privately and does not change the live world. Activation requires a stopped server in fixed-name mode. Structural checks do not prove Factorio can load the archive.</p>
+      <input id="upload-file" type="file" accept=".zip,application/zip">
+      <button id="upload-save" type="button">Stage upload</button>
+      <button id="refresh-uploads" type="button">Refresh staged uploads</button>
+      <p id="upload-status" role="status" aria-live="polite"></p>
+      <ul id="upload-list"></ul>
     </section>
     <section id="backup-list" hidden>
       <h2 id="backups-title"></h2>
@@ -82,6 +88,65 @@
     const savesList = document.getElementById('saves-list');
     let selectedSaveServer = null;
     let savesRequest = null;
+    const uploadStatus = document.getElementById('upload-status');
+    const uploadList = document.getElementById('upload-list');
+
+    async function loadUploads() {
+      if (!selectedSaveServer) return;
+      const server = selectedSaveServer;
+      uploadList.replaceChildren();
+      try {
+        const response = await fetch(`/api/servers/${server.id}/uploads`, { cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (selectedSaveServer !== server) return;
+        uploadStatus.textContent = `${data.uploads.length} staged upload(s); ${data.incomplete} incomplete or unrecognized item(s). Contents are verified again before activation.`;
+        for (const upload of data.uploads) {
+          const item = document.createElement('li');
+          item.textContent = `${upload.name ?? upload.id} — ${upload.status}`;
+          if (upload.status === 'staged-unverified') {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = 'Preview fixed-name activation';
+            button.addEventListener('click', () => activateUpload(server, upload));
+            item.append(' ', button);
+          }
+          uploadList.append(item);
+        }
+      } catch (error) {
+        uploadStatus.textContent = `Unable to list uploads: ${error.message}`;
+      }
+    }
+
+    async function activateUpload(server, upload) {
+      try {
+        const response = await fetch(`/api/servers/${server.id}/uploads/${upload.id}/selection-preview`, { cache: 'no-store' });
+        const preview = await response.json();
+        if (!response.ok) throw new Error(preview.error || `HTTP ${response.status}`);
+        if (!confirm(`Activate ${preview.uploadName} as ${preview.target} on ${server.name}?\n\nUpload SHA-256: ${preview.uploadSha256}\nCurrent fixed-save SHA-256: ${preview.currentSha256}\n\n${preview.warning}\n\nA protected backup and explicit rollback are created. The server stays stopped. Replacing the three data directories is not atomic; external changes make this operation fail closed.`)) return;
+        await lifecycleRequest(server, 'select', {
+          token: preview.token, previewToken: preview.fingerprint, uploadId: upload.id, confirm: true,
+        });
+      } catch (error) {
+        uploadStatus.textContent = `Activation preview failed; no data was changed: ${error.message}`;
+      }
+    }
+
+    document.getElementById('upload-save').addEventListener('click', async () => {
+      const server = selectedSaveServer;
+      const file = document.getElementById('upload-file').files[0];
+      if (!server || !file) { uploadStatus.textContent = 'Choose a ZIP file first.'; return; }
+      uploadStatus.textContent = 'Uploading and validating; live saves are not changed...';
+      try {
+        const response = await fetch(`/api/servers/${server.id}/uploads`, {
+          method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': file.name }, body: file,
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        await loadUploads();
+      } catch (error) { uploadStatus.textContent = `Upload failed: ${error.message}`; }
+    });
+    document.getElementById('refresh-uploads').addEventListener('click', loadUploads);
 
     async function loadLogs() {
       if (!selectedServer) return;
@@ -139,7 +204,7 @@
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         if (savesRequest !== controller) return;
-        savesStatus.textContent = `Limited folder listing only. Current save: ${data.currentSave ?? 'unknown'}; next save: ${data.nextSave ?? 'unknown'} (selection is not inferred). ${data.saves.length} .zip file(s).`;
+        savesStatus.textContent = `Limited folder listing only. Running world: unknown; actual next load: unknown. Any explicit manager selection is shown separately with the operation. ${data.saves.length} .zip file(s).`;
         for (const save of data.saves) {
           const item = document.createElement('li');
           item.textContent = `${save.name} — ${save.size.toLocaleString()} bytes — modified ${save.modifiedAt}`;
@@ -158,6 +223,8 @@
       savesRequest?.abort();
       savesRequest = null;
       selectedSaveServer = null;
+      uploadList.replaceChildren();
+      uploadStatus.textContent = '';
       savesList.replaceChildren();
       savesStatus.textContent = '';
       savesTitle.textContent = '';
@@ -220,6 +287,7 @@
       saveInventory.hidden = false;
       savesTitle.textContent = `Limited saves folder listing: ${server.name} (${server.id.slice(0, 12)})`;
       loadSaves();
+      loadUploads();
     }
 
     function cell(row, value) {
@@ -291,7 +359,7 @@
 
     const actionText = {
       start: 'Start', stop: 'Stop gracefully', restart: 'Restart', backup: 'Create offline backup',
-      restore: 'Restore backup', rollback: 'Roll back restore',
+      restore: 'Restore backup', rollback: 'Roll back restore', select: 'Activate uploaded save',
     };
 
     async function lifecycleRequest(server, action, body) {
@@ -348,6 +416,23 @@
       }
     }
 
+    async function reviewSelection(server) {
+      try {
+        const response = await fetch(`/api/servers/${server.id}/selection-review`, { cache: 'no-store' });
+        const preview = await response.json();
+        if (!response.ok) throw new Error(preview.error || `HTTP ${response.status}`);
+        if (!confirm(`Accept the current ${preview.target} for future starts?\n\nPrevious SHA-256: ${preview.previouslyAcceptedSha256}\nCurrent SHA-256: ${preview.currentSha256}\n\n${preview.warning}`)) return;
+        const accepted = await fetch(`/api/servers/${server.id}/selection-review`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: preview.token, previewToken: preview.fingerprint, confirm: true }),
+        });
+        const result = await accepted.json();
+        if (!accepted.ok) throw new Error(result.error || `HTTP ${accepted.status}`);
+        status.textContent = 'Current fixed-name save accepted; it was not changed.';
+        await loadServers();
+      } catch (error) { status.textContent = `Selection review failed: ${error.message}`; }
+    }
+
     function lifecycleControls(element, server) {
       const operation = server.operation;
       if (operation) {
@@ -357,6 +442,18 @@
           + `${operation.status === 'running' ? ` (${operation.phase})` : ''}. ${operation.message ?? ''}`
           + (operation.warnings?.length ? ` Warnings: ${operation.warnings.join(' ')}` : '');
         element.append(line);
+        if (operation.selection) {
+          const selected = document.createElement('p');
+          selected.textContent = `Selected fixed path: ${operation.selection.target} (rechecked before manager starts). Running world: unknown. A newer autosave is not loaded automatically. Changed fixed-save contents require explicit review before starting.`;
+          element.append(selected);
+          if (server.state === 'exited') {
+            const review = document.createElement('button');
+            review.type = 'button';
+            review.textContent = 'Review current selected save';
+            review.addEventListener('click', () => reviewSelection(server));
+            element.append(review);
+          }
+        }
         if (operation.needsAcknowledgement) {
           const button = document.createElement('button');
           button.type = 'button';

@@ -50,6 +50,12 @@
   provide recovery. Start with offline operations; do not assume a valid
   archive is loadable or that changing a container's environment on disk
   changes an existing container.
+- Fixed-name save activation uses the inspected existing `SAVE_NAME`, protected
+  backup and restore recovery, not a Docker environment change. Manager starts
+  recheck the selected file; explicit review is required when its digest
+  changes, because legitimate server writes cannot be distinguished from
+  external writes. Latest-mode activation is blocked pending a safe way to
+  preserve and resolve autosaves; no wrapper has been adopted.
 - Configuration templates need per-server overrides and separate secret
   handling. Server identity and player lists remain server-specific.
 - Hostname/DNS and optional Traefik integration are deferred. Traefik UDP

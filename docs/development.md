@@ -436,13 +436,16 @@ shared daemon's containers, volumes or server data. The test verifies actual
 upstream latest-save selection from close restored timestamps, performs an
 actual start/stop, then explicitly rolls back while preserving and verifying
 the post-start live directories before confirming the original save loads
-again. It disables Space Age for this fixture because
+again. A separate fixed-name container verifies that the configured path wins
+over a newer archive and remains the loaded path on another startup after its
+contents are replaced. This is an upstream behavior test, not a manager save
+selection feature. It disables Space Age for this fixture because
 bundled DLC mods are not archived as files under `/factorio/mods`. Do not run
 it on a host where privileged containers are not trusted.
 
 Limitations: structural ZIP validation does not establish that Factorio can
 load an archive; the opt-in integration checks one pinned upstream image and
-one close-timestamp latest-save scenario, not arbitrary versions/configurations.
+specific latest-save and fixed-name scenarios, not arbitrary versions/configurations.
 Mod archives remain hash-only and must already exist with matching hashes;
 unexpected live mod files and bundled DLC mods are refused. Directory
 replacement is not atomic, external writers can race final checks, data is
@@ -452,6 +455,61 @@ cleanup only after verifying they are no longer needed.
 Run exactly one manager per state/data root: operation locks and the journal
 are in-process, not cross-process, so a second manager is an unsupported
 external actor.
+
+## Save upload and fixed-name selection
+
+For an adopted, verified, undrifted stopped server, open the saves panel,
+stage a ZIP, preview its activation and confirm. Upload alone never changes
+live data. The API accepts `POST /api/servers/{id}/uploads` with
+`Content-Type: application/octet-stream`, a simple ASCII `X-Save-Name` ending
+in `.zip`, and a raw ZIP body. `GET .../uploads` lists staged uploads without
+revalidating their contents. An upload is capped at 256 MiB, expanded sizes at
+2 GiB and archive entries at 10,000; staging requires 256 MiB reserve in
+addition to the maximum upload. At most 100 staged/incomplete entries per
+server and one simultaneous upload are allowed. Failed or interrupted staging
+is retained under `.manager/uploads` and is not usable. Carefully inspect and
+remove unneeded staging manually; automatic retention is not implemented.
+
+ZIP paths, local and central records, entry overlap, supported types, flags,
+methods and extra fields are checked; archives are never extracted by the
+manager. ZIP64 central directories, encryption, symlinks, special files and
+unknown extra fields are refused. Structural validation does **not** decompress
+entries or check CRCs and cannot establish Factorio loadability or mod
+compatibility. Files are stored under random manager-chosen IDs, never a path
+supplied by the client.
+
+`GET .../uploads/{upload-id}/selection-preview` checks fixed-name mode and
+returns a fingerprint and token. `POST .../operations/select` takes
+`{"uploadId","token","previewToken","confirm":true}`. It verifies a protected
+pre-change backup, rechecks the confirmed live and upload snapshots, then uses
+the restore workflow to replace the configured fixed ZIP while preserving
+other files. The original directories and backup remain available through
+the same rollback-preview and rollback API as a restore. The server remains
+stopped; the directory replacements are not atomic as a group.
+
+The selected path, original upload hash and accepted live-file hash are stored
+in the operation journal and rechecked for each manager start and restart.
+If the live file changed after activation or play, start fails closed: use
+`GET .../selection-review`, inspect the old and current hashes, and confirm
+with `POST .../selection-review` containing
+`{"token","previewToken","confirm":true}`. Review does not modify the save.
+The live fixed save must also pass the upload ZIP restrictions, including the
+256 MiB size limit, at preview, review and every manager start.
+The manager cannot distinguish legitimate server writes from outside writes;
+it never silently reinstalls the uploaded bytes. A restore invalidates the
+selection until review; rollback returns the selection to its pre-operation
+state. The dashboard warns that fixed-name mode does not automatically resume
+a newer autosave, and the running world remains unknown.
+
+Selection requires the supported upstream fixed-name profile, an existing
+configured fixed save, generation disabled, Docker restart policy `no`, a verified backup-compatible data
+layout and matching required mod hashes. Latest-mode activation is rejected.
+Ordinary starts without an explicit manager selection retain their previous
+behavior. External starts, restart policies, supervisors and filesystem
+writers bypass manager checks; there is still a race after the final check.
+Exactly one manager is supported. Image names and entrypoint inspection do
+not prove writable-layer or runtime integrity. See
+[architecture](architecture.md#uploaded-saves-and-fixed-name-selection).
 
 ## Container integration tests
 

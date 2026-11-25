@@ -6,8 +6,8 @@ import { BackupError, newBackupId, rollbackSnapshotSymbol } from './backups.js';
 import { controlToken, dataDirectoryFor } from './safety.js';
 
 const actions = ['start', 'stop', 'restart'];
-const journalActions = [...actions, 'backup', 'restore', 'rollback'];
-const disruptive = new Set(['stop', 'restart', 'restore', 'rollback']);
+const journalActions = [...actions, 'backup', 'restore', 'rollback', 'select'];
+const disruptive = new Set(['stop', 'restart', 'restore', 'rollback', 'select']);
 const statuses = ['running', 'succeeded', 'failed', 'uncertain', 'interrupted'];
 const configFields = ['id', 'name', 'image', 'imageId', 'version', 'restartPolicy', 'restartRetries', 'networkMode',
   'mounts', 'portBindings', 'mappingFingerprint'];
@@ -19,12 +19,12 @@ const restoreToken = (server, registration, ownership, action, target, fingerpri
   })).digest('hex');
 const rollbackRecord = (id, operations, restoreOperationId) => {
   const record = operations[id];
-  if (record?.id === restoreOperationId && record.action === 'restore') return record;
+  if (record?.id === restoreOperationId && ['restore', 'select'].includes(record.action)) return { ...record, action: 'restore' };
   if (record?.action === 'rollback' && record.rollbackOf === restoreOperationId && record.recovery) {
     return { ...record, id: restoreOperationId, action: 'restore' };
   }
   const historical = record?.recoveryHistory?.[restoreOperationId];
-  if (historical?.action === 'restore' && historical.recovery) return historical;
+  if (['restore', 'select'].includes(historical?.action) && historical.recovery) return { ...historical, action: 'restore' };
   return null;
 };
 
@@ -97,7 +97,7 @@ class Journal {
 
 // Results that may hide data-loss risk or an unrecorded outcome must be acknowledged before any further action.
 function blocking(record) {
-  if (record && ['restore', 'rollback'].includes(record.action) && record.recovery && record.status !== 'succeeded') {
+  if (record && ['restore', 'rollback', 'select'].includes(record.action) && record.recovery && record.status !== 'succeeded') {
     return true;
   }
   return Boolean(record && !record.acknowledged
@@ -183,7 +183,7 @@ export class LifecycleController {
       return { ...record, status: 'interrupted', phase: 'interrupted',
         message: record.action === 'backup'
           ? `The manager stopped or restarted during this backup. No recovery point was replaced, but an incomplete staging directory (incomplete-${record.backupId}) may remain and is not a usable backup. The server was not started.`
-          : record.action === 'restore' || record.action === 'rollback'
+          : ['restore', 'rollback', 'select'].includes(record.action)
             ? 'The manager stopped during staged restore or rollback. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original directories are available.'
             : 'The manager stopped or restarted during this operation, so its Docker outcome is unknown.' };
     }
@@ -196,11 +196,11 @@ export class LifecycleController {
     const { recoveryHistory, ...visible } = record;
     const rollbackRestoreIds = new Set(
       Object.values(recoveryHistory ?? {})
-        .filter((historical) => historical?.action === 'restore' && historical.recovery
+        .filter((historical) => ['restore', 'select'].includes(historical?.action) && historical.recovery
           && typeof historical.id === 'string' && /^[a-f0-9-]{36}$/.test(historical.id))
         .map((historical) => historical.id),
     );
-    if (record.status !== 'running' && record.action === 'restore' && record.recovery
+    if (record.status !== 'running' && ['restore', 'select'].includes(record.action) && record.recovery
       && typeof record.id === 'string' && /^[a-f0-9-]{36}$/.test(record.id)) rollbackRestoreIds.add(record.id);
     if (record.status !== 'running' && record.action === 'rollback' && record.recovery
       && typeof record.rollbackOf === 'string' && /^[a-f0-9-]{36}$/.test(record.rollbackOf)) rollbackRestoreIds.add(record.rollbackOf);
@@ -253,7 +253,7 @@ export class LifecycleController {
       throw new OperationError(`Confirm the ${action} explicitly; it interrupts connected players.`, 400);
     }
     if (this.#active.has(id)) throw new OperationError('Another operation is already running for this server.', 409);
-    const mutatesData = ['backup', 'restore', 'rollback'].includes(action);
+    const mutatesData = ['backup', 'restore', 'rollback', 'select'].includes(action);
     if (mutatesData && this.#dataMutationId) {
       throw new OperationError('Another backup is already running; restore and rollback are serialized with backups.', 409);
     }
@@ -271,7 +271,7 @@ export class LifecycleController {
       const effectiveOperations = { ...operations, ...(currentOperation ? { [id]: currentOperation } : {}) };
       const rollbackTarget = action === 'rollback' ? rollbackRecord(id, effectiveOperations, requestBody.restoreOperationId) : null;
       const mayRollbackBlockedRestore = action === 'rollback' && rollbackTarget?.recovery
-        && ['restore', 'rollback'].includes(operations[id]?.action);
+        && ['restore', 'rollback', 'select'].includes(operations[id]?.action);
       if (blocked && !mayRollbackBlockedRestore) throw new OperationError(blocked, 409);
       if (action === 'rollback' && (!rollbackTarget || rollbackTarget.serverId !== id
         || rollbackTarget.status === 'running' || !rollbackTarget.recovery)) {
@@ -283,14 +283,25 @@ export class LifecycleController {
         message: 'Reinspecting the container before changing it.', warnings: [],
         startedAt: new Date().toISOString(), finishedAt: null, acknowledged: false,
       };
+      if (currentOperation?.selection) record.selection = { ...currentOperation.selection };
+      if (['restore', 'select'].includes(action)) {
+        record.previousSelection = currentOperation?.selection ? { ...currentOperation.selection } : null;
+      }
       const recoveryHistory = { ...(currentOperation?.recoveryHistory ?? {}) };
-      if (currentOperation?.action === 'restore' && currentOperation.recovery) {
+      if (['restore', 'select'].includes(currentOperation?.action) && currentOperation.recovery) {
         const restored = { ...currentOperation };
         delete restored.recoveryHistory;
         recoveryHistory[currentOperation.id] = restored;
       }
       if (Object.keys(recoveryHistory).length) record.recoveryHistory = recoveryHistory;
       if (action === 'backup') record.backupId = newBackupId();
+      if (action === 'select') {
+        if (typeof requestBody.uploadId !== 'string' || typeof requestBody.previewToken !== 'string') {
+          throw new OperationError('A current selection preview and upload ID are required.', 400);
+        }
+        record.backupId = newBackupId();
+        record.uploadId = requestBody.uploadId;
+      }
       if (action === 'restore') {
         if (typeof requestBody.backupId !== 'string' || typeof requestBody.previewToken !== 'string') {
           throw new OperationError('A current restore preview and backup ID are required.', 400);
@@ -301,6 +312,10 @@ export class LifecycleController {
       if (action === 'rollback') {
         record.rollbackOf = requestBody.restoreOperationId;
         record.recovery = rollbackTarget.recovery;
+        // A retried rollback targets the failed rollback record, so it must carry the selection to restore.
+        if (Object.hasOwn(rollbackTarget, 'previousSelection')) {
+          record.previousSelection = rollbackTarget.previousSelection ? { ...rollbackTarget.previousSelection } : null;
+        }
       }
       try {
         await this.#journal.update((current) => ({ ...current, [id]: record }));
@@ -322,6 +337,14 @@ export class LifecycleController {
           if (entry.token !== token) throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
           context = await this.#backupContext(evaluation);
           record.message = 'Reinspected the stopped container; preparing the backup.';
+        } else if (action === 'select') {
+          context = await this.#selectionContext(evaluation, requestBody.uploadId);
+          const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+            action, requestBody.uploadId, context.preview.fingerprint);
+          if (requestBody.previewToken !== context.preview.fingerprint || token !== expected) {
+            throw new OperationError('The selection preview, upload or server state changed; preview again.', 409);
+          }
+          record.message = 'The uploaded archive and stopped server were revalidated; creating a protected pre-change backup.';
         } else if (action === 'restore') {
           context = await this.#restoreContext(evaluation, requestBody.backupId);
           const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
@@ -390,6 +413,72 @@ export class LifecycleController {
     };
   }
 
+  async previewSelection(id, uploadId) {
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) throw new OperationError('The adopted container is missing.', 404);
+    const blocked = previousBlock(await this.current(id));
+    if (blocked) throw new OperationError(blocked, 409);
+    const context = await this.#selectionContext(evaluation, uploadId);
+    return {
+      ...context.preview,
+      loadingMode: context.profile.loadingMode,
+      warning: 'The current fixed-name save will be replaced; all other live data is preserved. Fixed-name mode does not automatically resume a newer autosave. The running world remains unknown.',
+      token: restoreToken(evaluation.server, evaluation.registration, evaluation.ownership, 'select', uploadId, context.preview.fingerprint),
+    };
+  }
+
+  async previewSelectionReview(id) {
+    const { operations } = await this.#journal.read();
+    const record = this.#effective(id, operations);
+    if (!record?.selection) throw new OperationError('No persistent fixed-name selection is available to review.', 409);
+    const blocked = previousBlock(record);
+    if (blocked) throw new OperationError(blocked, 409);
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) throw new OperationError('The adopted container is missing.', 404);
+    const context = await this.#selectionContext(evaluation, record.selection.uploadId);
+    if (context.profile.fingerprint !== record.selection.profileFingerprint
+      || evaluation.server.imageId !== record.selection.imageId
+      || context.preview.target !== record.selection.target
+      || context.preview.uploadSha256 !== record.selection.uploadSha256) {
+      throw new OperationError('The selected upload or fixed-name configuration changed; review is unavailable.', 409);
+    }
+    await this.#recheckRestore(id, evaluation, context);
+    return {
+      ...context.preview,
+      previouslyAcceptedSha256: record.selection.acceptedSha256,
+      hasStarted: record.selection.hasStarted,
+      warning: 'The current fixed-name file is accepted without replacing it. The manager cannot distinguish legitimate Factorio saves from external writes. Newer autosaves are not loaded automatically.',
+      token: restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+        'review-selection', record.selection.uploadId, context.preview.fingerprint),
+    };
+  }
+
+  async confirmSelectionReview(id, body) {
+    if (body?.confirm !== true || typeof body.previewToken !== 'string' || typeof body.token !== 'string') {
+      throw new OperationError('A current confirmed selection review is required.', 400);
+    }
+    if (this.#active.has(id)) throw new OperationError('Another operation is already running for this server.', 409);
+    this.#active.add(id);
+    try {
+      const { operations } = await this.#journal.read();
+      const record = this.#effective(id, operations);
+      if (!record?.selection) throw new OperationError('No persistent selection is available.', 409);
+      const preview = await this.previewSelectionReview(id);
+      if (preview.fingerprint !== body.previewToken || preview.token !== body.token) {
+        throw new OperationError('The selection review changed; preview again.', 409);
+      }
+      const updated = { ...record, selection: { ...record.selection, acceptedSha256: preview.currentSha256, invalidated: false } };
+      await this.#journal.update((current) => {
+        if (!current[id] || current[id].id !== record.id || !same(current[id].selection, record.selection)) {
+          throw new OperationError('The selection changed; preview again.', 409);
+        }
+        return { ...current, [id]: updated };
+      });
+      this.#latest.set(id, updated);
+      return this.#view(updated);
+    } finally { this.#active.delete(id); }
+  }
+
   async previewRollback(id, restoreOperationId) {
     const evaluation = await this.#evaluate(id);
     if (!evaluation.registration || !evaluation.server) throw new OperationError('The adopted container is missing.', 404);
@@ -412,6 +501,7 @@ export class LifecycleController {
     let outcome;
     try {
       if (action === 'backup') outcome = await this.#backup(id, record, before, context);
+      else if (action === 'select') outcome = await this.#select(id, record, before, context);
       else if (action === 'restore') outcome = await this.#restore(id, record, before, context);
       else if (action === 'rollback') outcome = await this.#rollback(id, record, before, context);
       else if (action === 'restart') outcome = await this.#restart(id, record, before);
@@ -420,15 +510,34 @@ export class LifecycleController {
       console.error('Lifecycle operation failed unexpectedly:', error.message);
       outcome = { status: 'uncertain', message: 'The operation could not be verified.' };
     }
+    if (outcome.status === 'succeeded' && ['start', 'restart'].includes(action) && record.selection) {
+      record.selection.hasStarted = true;
+    }
     const final = { ...record, status: outcome.status, phase: 'finished', message: outcome.message,
       finishedAt: new Date().toISOString() };
-    if (outcome.forced || (['backup', 'restore', 'rollback'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
+    if (outcome.status === 'succeeded' && action === 'restore' && final.selection) {
+      final.selection = { ...final.selection, invalidated: true };
+      final.message += ' The previous selection needs explicit review before another start.';
+    }
+    if (outcome.status === 'succeeded' && action === 'rollback') {
+      if (context.restoreOperation.previousSelection) final.selection = { ...context.restoreOperation.previousSelection };
+      else delete final.selection;
+      final.message += ' The selection state was returned to its pre-operation state.';
+    }
+    if (outcome.forced || (['backup', 'restore', 'rollback', 'select'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
     try {
       await this.#journal.update((current) => ({ ...current, [id]: final }));
     } catch (error) {
       // The durable record still says "running"; stay blocked until acknowledgement saves a result.
       final.journalUnresolved = true;
-      final.warnings = [...final.warnings, 'The final result could not be saved durably. Controls stay blocked until it is acknowledged and saved.'];
+      if (action === 'select' && final.status === 'succeeded') {
+        final.status = 'uncertain';
+        final.requiresAcknowledgement = true;
+        final.message = 'The uploaded save was installed, but selection state was not saved durably. The server remains blocked; use the retained rollback path.';
+      }
+      final.warnings = [...final.warnings, action === 'select' && final.recovery
+        ? 'The final result could not be saved durably. Controls stay blocked until explicit rollback.'
+        : 'The final result could not be saved durably. Controls stay blocked until it is acknowledged and saved.'];
       console.error('Operation journal update failed:', error.message);
     }
     this.#latest.set(id, final);
@@ -462,6 +571,29 @@ export class LifecycleController {
       view: location.view, child: location.child, serverId: evaluation.server.id, backupId,
       loadingMode: profile.loadingMode,
       imageId: evaluation.server.imageId,
+    });
+    return { location, profile, configuration: profile.fingerprint, preview };
+  }
+
+  async #selectionContext(evaluation, uploadId) {
+    const lifecycle = lifecycleFor(evaluation, null);
+    if (lifecycle.blockedReason) throw new OperationError(lifecycle.blockedReason, 409);
+    if (evaluation.server.state !== 'exited') throw new OperationError('Selection requires a confirmed stopped server.', 409);
+    if (evaluation.server.restartPolicy !== 'no') {
+      throw new OperationError('Selection requires Docker restart policy "no"; automatic Docker starts bypass selection checks.', 409);
+    }
+    if (typeof evaluation.server.imageId !== 'string' || !evaluation.server.imageId) {
+      throw new OperationError('The Factorio image identity is unavailable; selection is blocked.', 409);
+    }
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !location) throw new OperationError('The verified server data mapping is unavailable.', 409);
+    const profile = await this.#restoreProfile(evaluation.server);
+    if (!profile || !profile.loadingMode || profile.fingerprint !== await this.#configuration(evaluation.server)) {
+      throw new OperationError('The upstream loading configuration is unavailable or changed.', 409);
+    }
+    const preview = await this.#backups.previewUploadSelection({
+      view: location.view, child: location.child, serverId: evaluation.server.id, uploadId,
+      loadingMode: profile.loadingMode, imageId: evaluation.server.imageId,
     });
     return { location, profile, configuration: profile.fingerprint, preview };
   }
@@ -596,6 +728,56 @@ export class LifecycleController {
     }
   }
 
+  async #select(id, record, before, context) {
+    const protectedBackup = await this.#backup(id, record, before, context, true);
+    if (protectedBackup.status !== 'succeeded') {
+      return { status: protectedBackup.status, message: `Selection was not applied because the protected backup failed. ${protectedBackup.message}` };
+    }
+    record.preChangeBackupId = record.backupId;
+    record.phase = 'pre-change-backed-up';
+    await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+    try {
+      await this.#recheckRestore(id, before, context);
+      const current = await this.#evaluate(id);
+      const fresh = await this.#selectionContext(current, record.uploadId);
+      if (fresh.preview.fingerprint !== context.preview.fingerprint) {
+        throw new BackupError('Live data or the staged upload changed after confirmation; no live data was changed.');
+      }
+      const options = {
+        view: context.location.view, child: context.location.child, serverId: id,
+        backupId: record.preChangeBackupId, loadingMode: context.profile.loadingMode,
+        imageId: before.server.imageId, uploadId: record.uploadId,
+      };
+      const restorePreview = await this.#backups.previewRestore(options);
+      await this.#recheckRestore(id, before, context);
+      const verified = await this.#selectionContext(await this.#evaluate(id), record.uploadId);
+      if (verified.preview.fingerprint !== context.preview.fingerprint) {
+        throw new BackupError('Live data or the staged upload changed during selection preparation; no live data was changed.');
+      }
+      const result = await this.#backups.restore({
+        ...options,
+        operationId: record.id,
+        expectedFingerprint: restorePreview.fingerprint,
+        preChangeBackupId: record.preChangeBackupId,
+        recheck: () => this.#recheckRestore(id, before, context),
+        onState: (state) => this.#persistRestoreState(id, record, state),
+      });
+      record.selection = {
+        uploadId: record.uploadId, uploadName: context.preview.uploadName,
+        target: result.target, uploadSha256: context.preview.uploadSha256,
+        acceptedSha256: context.preview.uploadSha256, profileFingerprint: context.profile.fingerprint,
+        imageId: before.server.imageId, hasStarted: false,
+      };
+      return { status: 'succeeded', message: `Uploaded save installed as ${result.target}; protected backup and explicit rollback are retained. The server remains stopped. Fixed-name mode does not automatically resume a newer autosave; the running world is unknown.` };
+    } catch (error) {
+      if (!(error instanceof BackupError)) {
+        console.error('Save selection failed:', error.message);
+        return { status: 'uncertain', message: 'Save selection could not be verified; the server remains stopped and recovery data was preserved.' };
+      }
+      return { status: error.outcome, message: `${error.message} The server remains stopped; protected recovery data was preserved.` };
+    }
+  }
+
   async #rollback(id, record, before, context) {
     const recheck = async () => {
       const evaluation = await this.#evaluate(id);
@@ -675,6 +857,36 @@ export class LifecycleController {
   }
 
   async #step(id, action, record, before) {
+    if (action === 'start' && record.selection) {
+      try {
+        if (record.selection.invalidated) {
+          throw new OperationError('The selected save was changed by a restore; explicitly review it before starting.', 409);
+        }
+        const checkSelection = async () => {
+          const evaluation = await this.#evaluate(id);
+          if (!evaluation.server || !same(evaluation.server, before)) {
+            throw new OperationError('The container changed before selection verification.', 409);
+          }
+          const context = await this.#selectionContext(evaluation, record.selection.uploadId);
+          if (context.profile.fingerprint !== record.selection.profileFingerprint
+            || evaluation.server.imageId !== record.selection.imageId
+            || context.preview.target !== record.selection.target
+            || context.preview.uploadSha256 !== record.selection.uploadSha256) {
+            throw new OperationError('The selected upload or fixed-name configuration changed; review selection before starting.', 409);
+          }
+          if (context.preview.currentSha256 !== record.selection.acceptedSha256) {
+            throw new OperationError(`The selected fixed-name save changed${record.selection.hasStarted || record.selection.startAttempted ? ' after a previous start attempt; legitimate Factorio saves and external writes cannot be distinguished' : ' since activation'}. Review and confirm the current save before starting.`, 409);
+          }
+          await this.#recheckRestore(id, evaluation, context);
+        };
+        await checkSelection();
+        record.selection.startAttempted = true;
+        await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+        await checkSelection();
+      } catch (error) {
+        return { status: 'failed', message: `The container was not started: ${error.message}` };
+      }
+    }
     record.phase = action === 'stop' ? 'stopping' : 'starting';
     record.message = action === 'stop'
       ? `Waiting up to ${this.#grace} s for a graceful stop before Docker force-kills the container.`

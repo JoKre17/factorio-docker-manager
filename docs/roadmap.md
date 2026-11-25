@@ -193,6 +193,13 @@ against the actual upstream loading mode.
 
 **Prerequisites:** 5, 6 and 7.
 
+**Status: partial.** Bounded upload and confirmed, recoverable fixed-name
+selection are implemented. Latest-mode activation is blocked; a managed
+single-ZIP directory needs a safe autosave-preservation and explicit
+reselection workflow, while an opt-in wrapper would require separately
+provisioned and verified image/entrypoint support. See
+[progress](progress.md#feature-8-save-upload-and-deterministic-selection).
+
 Add upload/staging and explicit next-start save selection. Distinguish the
 running world, selected next save and backups. Determine how the deployed
 upstream image's latest-save and fixed-name modes can be handled safely;
