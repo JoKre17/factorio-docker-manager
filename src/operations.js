@@ -4,12 +4,13 @@ import { dirname } from 'node:path';
 import { controlContainer } from './docker.js';
 import { BackupError, newBackupId, rollbackSnapshotSymbol } from './backups.js';
 import { assertVersionCompatible, ConfigTemplateError, validateOverrides } from './config-templates.js';
+import { evaluateRetention, RetentionError, validateRetentionPolicy } from './retention.js';
 import { controlToken, dataDirectoryFor, hostDataRootFor } from './safety.js';
 import { generateIsolatedWorld, validateWorldGenRequest, WorldGenError, worldGenLimits } from './worldgen.js';
 
 const actions = ['start', 'stop', 'restart'];
-const journalActions = [...actions, 'backup', 'restore', 'rollback', 'select', 'generate', 'apply-config'];
-const disruptive = new Set(['stop', 'restart', 'restore', 'rollback', 'select', 'apply-config']);
+const journalActions = [...actions, 'backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'prune-backups'];
+const disruptive = new Set(['stop', 'restart', 'restore', 'rollback', 'select', 'apply-config', 'prune-backups']);
 const rollbackableActions = new Set(['restore', 'select', 'apply-config']);
 const statuses = ['running', 'succeeded', 'failed', 'uncertain', 'interrupted'];
 const configFields = ['id', 'name', 'image', 'imageId', 'version', 'restartPolicy', 'restartRetries', 'networkMode',
@@ -172,6 +173,8 @@ export class LifecycleController {
   #latest = new Map();
   #backups;
   #configTemplates;
+  #retentionPolicies;
+  #now;
   #configuration;
   #restoreProfile;
   #worldGenLimits;
@@ -180,10 +183,13 @@ export class LifecycleController {
   #dataMutationId = null;
 
   constructor({ socketPath, journalPath, evaluate, stopTimeoutSeconds = 60, requestMarginMs = 30000, settleMs = 2000,
-    backups = null, configTemplates = null, configuration = async () => null, restoreProfile = async () => null,
+    backups = null, configTemplates = null, retentionPolicies = null, nowFn = () => new Date(),
+    configuration = async () => null, restoreProfile = async () => null,
     worldGenLimits: wgLimits = worldGenLimits, worldGenHooks = null, statfsFn } = {}) {
     this.#backups = backups;
     this.#configTemplates = configTemplates;
+    this.#retentionPolicies = retentionPolicies;
+    this.#now = nowFn;
     this.#configuration = configuration;
     this.#restoreProfile = restoreProfile;
     this.#worldGenLimits = { ...worldGenLimits, ...wgLimits };
@@ -207,7 +213,9 @@ export class LifecycleController {
             ? 'The manager stopped or restarted during isolated world generation. No live server data was modified, but a disposable generation container or staging directory under .manager/worldgen may remain; inspect Docker and staging, then acknowledge.'
             : record.action === 'apply-config'
               ? 'The manager stopped or restarted while applying configuration. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original config directory is available.'
-              : ['restore', 'rollback', 'select'].includes(record.action)
+              : record.action === 'prune-backups'
+                ? 'The manager stopped or restarted during backup retention pruning. Some deletion candidates may have been removed while others remain; inspect the backup list, then acknowledge.'
+                : ['restore', 'rollback', 'select'].includes(record.action)
                 ? 'The manager stopped during staged restore or rollback. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original directories are available.'
                 : 'The manager stopped or restarted during this operation, so its Docker outcome is unknown.' };
     }
@@ -277,9 +285,9 @@ export class LifecycleController {
       throw new OperationError(`Confirm the ${action} explicitly; it interrupts connected players.`, 400);
     }
     if (this.#active.has(id)) throw new OperationError('Another operation is already running for this server.', 409);
-    const mutatesData = ['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config'].includes(action);
+    const mutatesData = ['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'prune-backups'].includes(action);
     if (mutatesData && this.#dataMutationId) {
-      throw new OperationError('Another backup is already running; restore, rollback, selection, world generation and configuration apply are serialized with backups.', 409);
+      throw new OperationError('Another backup is already running; restore, rollback, selection, world generation, configuration apply and backup retention are serialized with backups.', 409);
     }
     const lockOwner = mutatesData ? randomUUID() : null;
     if (lockOwner) this.#dataMutationId = lockOwner;
@@ -305,7 +313,7 @@ export class LifecycleController {
       const record = {
         id: randomUUID(), serverId: id, action, status: 'running', phase: 'checking',
         message: 'Reinspecting the container before changing it.', warnings: [],
-        startedAt: new Date().toISOString(), finishedAt: null, acknowledged: false,
+        startedAt: this.#now().toISOString(), finishedAt: null, acknowledged: false,
       };
       if (currentOperation?.selection) record.selection = { ...currentOperation.selection };
       if (['restore', 'select'].includes(action)) {
@@ -318,12 +326,23 @@ export class LifecycleController {
         recoveryHistory[currentOperation.id] = restored;
       }
       if (Object.keys(recoveryHistory).length) record.recoveryHistory = recoveryHistory;
-      if (action === 'backup') record.backupId = newBackupId();
+      if (action === 'backup') {
+        if (requestBody.protected !== undefined && typeof requestBody.protected !== 'boolean') {
+          throw new OperationError('Backup protected flag must be a boolean.', 400);
+        }
+        record.backupId = newBackupId(this.#now());
+        if (requestBody.protected === true) record.protected = true;
+      }
+      if (action === 'prune-backups') {
+        if (typeof requestBody.previewToken !== 'string') {
+          throw new OperationError('A current retention preview fingerprint is required.', 400);
+        }
+      }
       if (action === 'apply-config') {
         if (typeof requestBody.templateId !== 'string' || typeof requestBody.previewToken !== 'string') {
           throw new OperationError('A current configuration preview and template ID are required.', 400);
         }
-        record.backupId = newBackupId();
+        record.backupId = newBackupId(this.#now());
         record.templateId = requestBody.templateId;
       }
       let worldGenParams = null;
@@ -335,14 +354,14 @@ export class LifecycleController {
         if (typeof requestBody.uploadId !== 'string' || typeof requestBody.previewToken !== 'string') {
           throw new OperationError('A current selection preview and upload ID are required.', 400);
         }
-        record.backupId = newBackupId();
+        record.backupId = newBackupId(this.#now());
         record.uploadId = requestBody.uploadId;
       }
       if (action === 'restore') {
         if (typeof requestBody.backupId !== 'string' || typeof requestBody.previewToken !== 'string') {
           throw new OperationError('A current restore preview and backup ID are required.', 400);
         }
-        record.backupId = newBackupId();
+        record.backupId = newBackupId(this.#now());
         record.targetBackupId = requestBody.backupId;
       }
       if (action === 'rollback') {
@@ -379,6 +398,15 @@ export class LifecycleController {
           if (entry.token !== token) throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
           context = await this.#generateContext(evaluation, worldGenParams);
           record.message = 'Reinspected the stopped container; preparing isolated world generation.';
+        } else if (action === 'prune-backups') {
+          context = await this.#pruneContext(evaluation, requestBody, currentOperation);
+          const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+            action, id, context.preview.fingerprint);
+          if (requestBody.previewToken !== context.preview.fingerprint || token !== expected) {
+            throw new OperationError('The backup retention preview, backup inventory, policy or server state changed; preview again.', 409);
+          }
+          record.deleteCount = context.preview.delete.length;
+          record.message = `Retention preview revalidated; preparing to prune ${context.preview.delete.length} expired backup(s).`;
         } else if (action === 'apply-config') {
           context = await this.#configApplyContext(evaluation, requestBody);
           const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
@@ -549,6 +577,24 @@ export class LifecycleController {
     };
   }
 
+  async previewRetention(id, body = {}) {
+    if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+      throw new RetentionError('Retention preview body must be a JSON object.', 400);
+    }
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) throw new OperationError('The adopted container is missing.', 404);
+    const { operations } = await this.#journal.read();
+    const record = this.#effective(id, operations);
+    const blocked = previousBlock(record);
+    if (blocked) throw new OperationError(blocked, 409);
+    const context = await this.#pruneContext(evaluation, body ?? {}, record);
+    return {
+      ...context.preview,
+      token: restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+        'prune-backups', id, context.preview.fingerprint),
+    };
+  }
+
   async previewConfigApply(id, body = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.templateId !== 'string') {
       throw new ConfigTemplateError('A valid templateId is required for configuration preview.', 400);
@@ -568,7 +614,8 @@ export class LifecycleController {
   async #execute(id, action, record, before, context, lockOwner) {
     let outcome;
     try {
-      if (action === 'backup') outcome = await this.#backup(id, record, before, context);
+      if (action === 'backup') outcome = await this.#backup(id, record, before, context, record.protected === true);
+      else if (action === 'prune-backups') outcome = await this.#pruneBackups(id, record, before, context);
       else if (action === 'generate') outcome = await this.#generate(id, record, before, context);
       else if (action === 'apply-config') outcome = await this.#applyConfig(id, record, before, context);
       else if (action === 'select') outcome = await this.#select(id, record, before, context);
@@ -584,8 +631,9 @@ export class LifecycleController {
       record.selection.hasStarted = true;
     }
     const final = { ...record, status: outcome.status, phase: 'finished', message: outcome.message,
-      finishedAt: new Date().toISOString() };
+      finishedAt: this.#now().toISOString() };
     if (outcome.upload) final.generatedUpload = outcome.upload;
+    if (outcome.pruneResult) final.pruneResult = outcome.pruneResult;
     if (outcome.status === 'succeeded' && action === 'restore' && final.selection) {
       final.selection = { ...final.selection, invalidated: true };
       final.message += ' The previous selection needs explicit review before another start.';
@@ -597,7 +645,7 @@ export class LifecycleController {
         final.message += ' The selection state was returned to its pre-operation state.';
       }
     }
-    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
+    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'prune-backups'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
     try {
       await this.#journal.update((current) => ({ ...current, [id]: final }));
     } catch (error) {
@@ -616,6 +664,144 @@ export class LifecycleController {
     this.#latest.set(id, final);
     this.#active.delete(id);
     if (lockOwner && this.#dataMutationId === lockOwner) this.#dataMutationId = null;
+  }
+
+  #referencedBackupIds(record) {
+    const ids = new Set();
+    const add = (value) => { if (typeof value === 'string' && value.length > 0) ids.add(value); };
+    const collect = (entry) => {
+      if (!entry || typeof entry !== 'object') return;
+      if (entry.status !== 'succeeded' || blocking(entry)) add(entry.backupId);
+      add(entry.targetBackupId);
+      add(entry.preChangeBackupId);
+      if (entry.recovery && typeof entry.recovery === 'object') {
+        add(entry.recovery.backupId);
+        add(entry.recovery.targetBackupId);
+      }
+    };
+    collect(record);
+    if (record?.recoveryHistory && typeof record.recoveryHistory === 'object') {
+      for (const historical of Object.values(record.recoveryHistory)) {
+        collect(historical);
+      }
+    }
+    return [...ids].sort();
+  }
+
+  async #pruneContext(evaluation, body = {}, record = null) {
+    const lifecycle = lifecycleFor(evaluation, null);
+    if (lifecycle.blockedReason) throw new OperationError(lifecycle.blockedReason, 409);
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !this.#retentionPolicies || !location) {
+      throw new OperationError('The verified server data mapping or retention policy store is unavailable.', 409);
+    }
+    const config = await this.#retentionPolicies.getServerConfig(evaluation.server.id);
+    const policy = body.policy !== undefined ? validateRetentionPolicy(body.policy) : config.policy;
+    const [listing, disk] = await Promise.all([
+      this.#backups.list(location.view, evaluation.server.id),
+      this.#backups.diskStatus(location.view, policy.lowDiskBytes),
+    ]);
+    const referencedBackupIds = this.#referencedBackupIds(record);
+    const plan = evaluateRetention({
+      backups: listing.backups,
+      incomplete: listing.incomplete,
+      unrecognized: listing.unrecognized,
+      policy,
+      now: this.#now(),
+      protectedBackupIds: config.protectedBackupIds,
+      referencedBackupIds,
+    });
+    const warnings = [];
+    if (disk.lowDiskWarning && disk.warningMessage) warnings.push(disk.warningMessage);
+    if (plan.skipped.length > 0) {
+      warnings.push(`${plan.skipped.length} incomplete or invalid backup entr${plan.skipped.length === 1 ? 'y was' : 'ies were'} skipped and will not be deleted automatically.`);
+    }
+    if (plan.unrecognizedCount > 0) {
+      warnings.push(`${plan.unrecognizedCount} unrecognized entr${plan.unrecognizedCount === 1 ? 'y' : 'ies'} in the backup directory will not be deleted.`);
+    }
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      serverId: evaluation.server.id,
+      policy: plan.policy,
+      protectedBackupIds: config.protectedBackupIds,
+      referencedBackupIds,
+      inventory: listing.backups.map((b) => ({
+        id: b.id,
+        status: b.status,
+        createdAt: b.createdAt ?? null,
+        totalBytes: b.totalBytes ?? null,
+        protected: b.protected === true,
+      })),
+      incompleteIds: listing.incomplete.map((i) => i.id),
+      unrecognized: listing.unrecognized,
+      deleteIds: plan.delete.map((d) => d.id),
+    })).digest('hex');
+    return {
+      location,
+      policy: plan.policy,
+      config,
+      referencedBackupIds,
+      preview: { ...plan, disk, warnings, fingerprint },
+    };
+  }
+
+  async #pruneBackups(id, record, before, context) {
+    const recheck = async () => {
+      let evaluation;
+      try {
+        evaluation = await this.#evaluate(id);
+      } catch {
+        throw new BackupError('The container could not be reinspected during backup retention; pruning stopped.', 'uncertain');
+      }
+      const location = evaluation.server && dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+      if (!evaluation.registration || !evaluation.server || !location
+        || location.view !== context.location.view || location.child !== context.location.child
+        || evaluation.ownership.status !== 'verified' || evaluation.ownership.conflicts.length
+        || evaluation.ownership.mappingFingerprint !== before.ownership.mappingFingerprint
+        || evaluation.drift.length || !same(evaluation.registration, before.registration)) {
+        throw new BackupError('The server registration, ownership or data mapping changed during backup retention; pruning stopped.');
+      }
+    };
+    const deleteIds = context.preview.delete.map((item) => item.id);
+    if (deleteIds.length === 0) {
+      const disk = await this.#backups.diskStatus(context.location.view, context.policy.lowDiskBytes).catch(() => context.preview.disk);
+      if (disk?.lowDiskWarning && disk.warningMessage) record.warnings.push(disk.warningMessage);
+      return {
+        status: 'succeeded',
+        pruneResult: { deleted: [], failed: [], reclaimedBytes: 0, disk },
+        message: `No backups matched the retention policy for deletion; all ${context.preview.keep.length} complete backup(s) were preserved.`,
+      };
+    }
+    record.phase = 'pruning';
+    record.message = `Deleting ${deleteIds.length} expired backup(s) under verified retention policy.`;
+    try {
+      const result = await this.#backups.deleteBackups({
+        view: context.location.view,
+        serverId: id,
+        backupIds: deleteIds,
+        recheck,
+      });
+      const disk = await this.#backups.diskStatus(context.location.view, context.policy.lowDiskBytes).catch(() => context.preview.disk);
+      if (disk?.lowDiskWarning && disk.warningMessage) record.warnings.push(disk.warningMessage);
+      if (result.failed.length > 0) {
+        const failedSummary = result.failed.map((item) => `${item.id}: ${item.error}`).join('; ');
+        return {
+          status: 'failed',
+          pruneResult: { ...result, disk },
+          message: `Backup retention prune completed with errors: deleted ${result.deleted.length} backup(s) (${result.reclaimedBytes} bytes reclaimed), failed to delete ${result.failed.length} backup(s) (${failedSummary}).`,
+        };
+      }
+      return {
+        status: 'succeeded',
+        pruneResult: { ...result, disk },
+        message: `Deleted ${result.deleted.length} expired backup(s) (${result.reclaimedBytes} bytes reclaimed). ${context.preview.keep.length} backup(s) preserved.`,
+      };
+    } catch (error) {
+      if (!(error instanceof BackupError)) {
+        console.error('Backup retention prune failed unexpectedly:', error.message);
+        return { status: 'uncertain', message: 'Backup retention prune could not be verified; inspect the backup list.' };
+      }
+      return { status: error.outcome, message: error.message };
+    }
   }
 
   async #backupContext(evaluation) {

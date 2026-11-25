@@ -252,6 +252,13 @@ null, as well as rollback and interrupted writes.
 
 **Prerequisites:** 6 and 7.
 
+**Status: implemented** (configurable per-server time-based retention for
+offline snapshots, deletion previews, manual/pre-change backup protection,
+recovery-reference and last-usable-recovery-point protection, explicit
+confirmed pruning, failed-deletion and low-disk-space reporting; online capture
+remains future work; see [progress](progress.md#feature-11-backup-retention)
+and [development](development.md#backup-retention)).
+
 Add configurable time-based retention with a deletion preview, protected
 manual/pre-change backups and last-usable-recovery-point protection. Start
 with offline snapshots; online capture requires a separately verified

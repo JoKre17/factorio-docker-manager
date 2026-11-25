@@ -604,6 +604,42 @@ is designed; changes to `map-gen-settings.json` and `map-settings.json` affect
 only newly generated worlds, not existing saves; external filesystem writers
 can still race final checks.
 
+## Backup retention
+
+Per-server time-based retention policies and manual backup protection flags are
+stored atomically in `retention-policies.json` beside `STATE_FILE` (mode
+`0600`). Committed backup manifests under `.manager/backups/` remain immutable.
+Retention applies to offline snapshots only; online capture requires a
+separately verified consistency mechanism.
+
+- `GET /api/servers/{id}/retention` and `PUT /api/servers/{id}/retention` read
+  and save the server's policy (`keepAllMinutes`, `hourly`, `daily`, `weekly`,
+  `monthly`, `lowDiskBytes`). Defaults: `keepAllMinutes: 60`, `hourly: 24`,
+  `daily: 7`, `weekly: 4`, `monthly: 3`, `lowDiskBytes: 1073741824` (1 GiB).
+- `PUT /api/servers/{id}/backups/{backup-id}/protection` sets
+  `{"protected": true|false}` for a complete backup. Immutable manifest-protected
+  backups (pre-change backups or manual backups created with
+  `{"token", "protected": true}`) cannot be unprotected (HTTP 409).
+- `GET`/`POST /api/servers/{id}/backups/retention-preview` evaluates the saved
+  (or candidate) policy against the current backups using age-relative time
+  buckets (`keepAllMinutes`, `hourly`, `daily`, `weekly`, `monthly`), returning
+  kept backups with reasons, deletion candidates, skipped incomplete/invalid
+  entries, reclaimable bytes, `statfs` free-space status and low-disk warnings,
+  and a confirmation `fingerprint` + `token`.
+- `POST /api/servers/{id}/operations/prune-backups` requires
+  `{"token", "previewToken", "confirm": true}` (plus optional `policy` matching
+  the preview). It is serialized with backups, restores, rollbacks, selections,
+  world generation and config applies, fails closed (HTTP 409) if the inventory,
+  policy, protection state, or bucket window changed after preview, and reports
+  any failed or partial deletion as `failed` (blocking further operations until
+  acknowledged) with exact `deleted` and `failed` backup IDs.
+
+Limitations: retention only prunes offline backups explicitly on operator
+confirmation (no background auto-prune timer); incomplete staging directories
+(`incomplete-*`), invalid backups, and unrecognized entries are reported and
+skipped rather than auto-deleted; online backup capture and off-host replication
+remain future features.
+
 ## Container integration tests
 
 ```sh

@@ -79,8 +79,24 @@
       <p>Offline backups are stored under the manager's private data directory, outside the live saves. Archive checks are structural only and do not prove that Factorio can load a save; mod archives are not copied. Restore requires matching mod hashes, creates a protected pre-change backup, and leaves the server stopped. Multi-directory replacement is not atomic; use the explicit rollback path if a restore is interrupted or needs reversing. Backups are on the same disk as the live data and are not off-host copies. Configuration contents are never displayed.</p>
       <button id="refresh-backups" type="button">Refresh backups</button>
       <button id="close-backups" type="button">Close</button>
+      <p id="backups-disk" role="status" aria-live="polite"></p>
       <p id="backups-status" role="status" aria-live="polite"></p>
       <ul id="backups-items"></ul>
+      <h3>Backup retention policy</h3>
+      <p>Time-based retention applies to offline snapshots only; online capture requires a separately verified consistency mechanism. Protected backups (pre-change or manually protected), backups referenced by active/retained recovery records, and the last usable recovery point are never deleted. Incomplete or invalid entries are skipped and reported rather than deleted automatically.</p>
+      <div>
+        <label>Keep all (minutes): <input id="ret-keep-all" type="number" min="0" max="10080" value="60"></label>
+        <label>Hourly buckets: <input id="ret-hourly" type="number" min="0" max="720" value="24"></label>
+        <label>Daily buckets: <input id="ret-daily" type="number" min="0" max="365" value="7"></label>
+        <label>Weekly buckets: <input id="ret-weekly" type="number" min="0" max="104" value="4"></label>
+        <label>Monthly buckets: <input id="ret-monthly" type="number" min="0" max="60" value="3"></label>
+        <label>Low-disk warning (MiB): <input id="ret-low-disk-mib" type="number" min="0" max="1048576" value="1024"></label>
+      </div>
+      <button id="ret-save" type="button">Save retention policy</button>
+      <button id="ret-preview" type="button">Preview retention deletions</button>
+      <button id="ret-prune" type="button" disabled>Prune expired backups</button>
+      <p id="ret-status" role="status" aria-live="polite"></p>
+      <pre id="ret-preview-output"></pre>
     </section>
     <section id="templates-panel" hidden>
       <h2>Configuration templates</h2>
@@ -324,9 +340,90 @@
     });
 
     const backupSection = document.getElementById('backup-list');
+    const backupsDisk = document.getElementById('backups-disk');
     const backupsStatus = document.getElementById('backups-status');
     const backupsItems = document.getElementById('backups-items');
+    const retKeepAll = document.getElementById('ret-keep-all');
+    const retHourly = document.getElementById('ret-hourly');
+    const retDaily = document.getElementById('ret-daily');
+    const retWeekly = document.getElementById('ret-weekly');
+    const retMonthly = document.getElementById('ret-monthly');
+    const retLowDiskMiB = document.getElementById('ret-low-disk-mib');
+    const retStatus = document.getElementById('ret-status');
+    const retPreviewOutput = document.getElementById('ret-preview-output');
+    const retPruneButton = document.getElementById('ret-prune');
     let selectedBackupServer = null;
+    let currentRetentionPreview = null;
+
+    function readRetentionPolicyInputs() {
+      const parseIntField = (el, label) => {
+        const raw = el.value.trim();
+        if (!/^\d+$/.test(raw)) throw new Error(`${label} must be a non-negative integer.`);
+        return Number(raw);
+      };
+      return {
+        keepAllMinutes: parseIntField(retKeepAll, 'Keep all minutes'),
+        hourly: parseIntField(retHourly, 'Hourly buckets'),
+        daily: parseIntField(retDaily, 'Daily buckets'),
+        weekly: parseIntField(retWeekly, 'Weekly buckets'),
+        monthly: parseIntField(retMonthly, 'Monthly buckets'),
+        lowDiskBytes: parseIntField(retLowDiskMiB, 'Low-disk warning (MiB)') * 1024 * 1024,
+      };
+    }
+
+    function invalidateRetentionPreview() {
+      currentRetentionPreview = null;
+      retPruneButton.disabled = true;
+    }
+
+    for (const input of [retKeepAll, retHourly, retDaily, retWeekly, retMonthly, retLowDiskMiB]) {
+      input.addEventListener('input', invalidateRetentionPreview);
+    }
+
+    async function loadRetentionPolicy() {
+      if (!selectedBackupServer) return;
+      try {
+        const res = await fetch(`/api/servers/${selectedBackupServer.id}/retention`, { cache: 'no-store' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        retKeepAll.value = String(data.policy.keepAllMinutes);
+        retHourly.value = String(data.policy.hourly);
+        retDaily.value = String(data.policy.daily);
+        retWeekly.value = String(data.policy.weekly);
+        retMonthly.value = String(data.policy.monthly);
+        retLowDiskMiB.value = String(Math.round(data.policy.lowDiskBytes / (1024 * 1024)));
+        if (data.disk) {
+          backupsDisk.className = data.disk.lowDiskWarning ? 'error' : '';
+          backupsDisk.textContent = data.disk.lowDiskWarning
+            ? `WARNING: ${data.disk.warningMessage}`
+            : `Backup volume free space: ${(data.disk.availableBytes ?? 0).toLocaleString()} bytes available (low-disk warning threshold: ${data.disk.lowDiskThresholdBytes.toLocaleString()} bytes).`;
+        }
+        retStatus.className = '';
+        retStatus.textContent = data.isDefault
+          ? 'Using default retention policy (not yet customized for this server).'
+          : `Saved retention policy loaded (updated ${data.updatedAt}).`;
+      } catch (error) {
+        retStatus.className = 'error';
+        retStatus.textContent = `Unable to load retention policy: ${error.message}`;
+      }
+    }
+
+    async function toggleBackupProtection(server, backup, nextProtected) {
+      try {
+        const res = await fetch(`/api/servers/${server.id}/backups/${backup.id}/protection`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ protected: nextProtected }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        invalidateRetentionPreview();
+        await loadBackups();
+      } catch (error) {
+        backupsStatus.className = 'error';
+        backupsStatus.textContent = `Unable to update backup protection: ${error.message}`;
+      }
+    }
 
     async function loadBackups() {
       if (!selectedBackupServer) return;
@@ -340,8 +437,13 @@
         backupsStatus.textContent = `${data.backups.length} backup(s); ${data.incomplete.length} incomplete staging director${data.incomplete.length === 1 ? 'y' : 'ies'} (not usable); ${data.unrecognized} unrecognized entr${data.unrecognized === 1 ? 'y' : 'ies'}.`;
         for (const backup of data.backups) {
           const item = document.createElement('li');
+          const badge = backup.manifestProtected
+            ? ' [protected: pre-change/manifest]'
+            : backup.manualProtected
+              ? ' [protected: manual]'
+              : '';
           item.textContent = backup.status === 'complete'
-            ? `${backup.id}${backup.protected ? ' — protected pre-change recovery' : ''} — ${backup.completedAt} — ${backup.totalBytes.toLocaleString()} bytes — ${backup.saves.length} save file(s), Factorio ${backup.source.factorioVersion ?? 'version unknown'}, ${backup.mods.files.length} mod file(s) hashed (archives not copied; not self-contained)`
+            ? `${backup.id}${badge} — ${backup.completedAt} — ${backup.totalBytes.toLocaleString()} bytes — ${backup.saves.length} save file(s), Factorio ${backup.source.factorioVersion ?? 'version unknown'}, ${backup.mods.files.length} mod file(s) hashed (archives not copied; not self-contained)`
             : `${backup.id} — INVALID: ${backup.reason}`;
           if (backup.status === 'complete') {
             const restore = document.createElement('button');
@@ -350,6 +452,13 @@
             restore.disabled = selectedBackupServer.state !== 'exited';
             restore.addEventListener('click', () => restoreBackup(selectedBackupServer, backup));
             item.append(' ', restore);
+            if (!backup.manifestProtected) {
+              const protectBtn = document.createElement('button');
+              protectBtn.type = 'button';
+              protectBtn.textContent = backup.manualProtected ? 'Unprotect' : 'Protect';
+              protectBtn.addEventListener('click', () => toggleBackupProtection(selectedBackupServer, backup, !backup.manualProtected));
+              item.append(' ', protectBtn);
+            }
           }
           backupsItems.append(item);
         }
@@ -359,19 +468,108 @@
       }
     }
 
-    document.getElementById('refresh-backups').addEventListener('click', loadBackups);
+    document.getElementById('ret-save').addEventListener('click', async () => {
+      if (!selectedBackupServer) return;
+      try {
+        const policy = readRetentionPolicyInputs();
+        const res = await fetch(`/api/servers/${selectedBackupServer.id}/retention`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(policy),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        invalidateRetentionPreview();
+        retStatus.className = '';
+        retStatus.textContent = 'Retention policy saved (no backups were deleted).';
+        await loadBackups();
+      } catch (error) {
+        retStatus.className = 'error';
+        retStatus.textContent = `Save retention policy failed: ${error.message}`;
+      }
+    });
+
+    document.getElementById('ret-preview').addEventListener('click', async () => {
+      if (!selectedBackupServer) return;
+      invalidateRetentionPreview();
+      retStatus.className = '';
+      retStatus.textContent = 'Evaluating retention policy...';
+      retPreviewOutput.textContent = '';
+      try {
+        const policy = readRetentionPolicyInputs();
+        const res = await fetch(`/api/servers/${selectedBackupServer.id}/backups/retention-preview`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ policy }),
+        });
+        const preview = await res.json();
+        if (!res.ok) throw new Error(preview.error || `HTTP ${res.status}`);
+        currentRetentionPreview = { preview, policy };
+        retPruneButton.disabled = false;
+        retStatus.className = preview.disk?.lowDiskWarning ? 'error' : '';
+        retStatus.textContent = `Preview ready: ${preview.keep.length} kept (${preview.keptBytes.toLocaleString()} bytes), ${preview.delete.length} candidate(s) for deletion (${preview.reclaimableBytes.toLocaleString()} bytes reclaimable).`;
+        const lines = [
+          `Evaluated at: ${preview.evaluatedAt}`,
+          `Disk free space: ${(preview.disk?.availableBytes ?? 0).toLocaleString()} bytes (low-disk warning: ${preview.disk?.lowDiskWarning ? 'YES' : 'no'})`,
+          ...(preview.warnings?.length ? ['', 'Warnings:', ...preview.warnings.map((w) => `  ! ${w}`)] : []),
+          '',
+          `Keep (${preview.keep.length}):`,
+          ...(preview.keep.length
+            ? preview.keep.map((b) => `  [KEEP] ${b.id} (${b.createdAt}, ${b.totalBytes.toLocaleString()} bytes)${b.protected ? ' [PROTECTED]' : ''} — ${b.reasons.join(', ')}`)
+            : ['  (none)']),
+          '',
+          `Deletion candidates (${preview.delete.length}, ${preview.reclaimableBytes.toLocaleString()} bytes reclaimable):`,
+          ...(preview.delete.length
+            ? preview.delete.map((b) => `  [DELETE] ${b.id} (${b.createdAt}, ${b.totalBytes.toLocaleString()} bytes)`)
+            : ['  (none)']),
+          ...(preview.skipped?.length
+            ? ['', `Skipped / never auto-deleted (${preview.skipped.length}):`, ...preview.skipped.map((s) => `  [SKIP] ${s.id} (${s.status}) — ${s.reason}`)]
+            : []),
+        ];
+        retPreviewOutput.textContent = lines.join('\n');
+      } catch (error) {
+        retStatus.className = 'error';
+        retStatus.textContent = `Retention preview failed: ${error.message}`;
+      }
+    });
+
+    retPruneButton.addEventListener('click', async () => {
+      if (!selectedBackupServer || !currentRetentionPreview) return;
+      const { preview, policy } = currentRetentionPreview;
+      if (!confirm(`Delete ${preview.delete.length} expired backup(s) (${preview.reclaimableBytes.toLocaleString()} bytes) for ${selectedBackupServer.name}?\n\n`
+        + `${preview.keep.length} backup(s) will be preserved (including protected backups and the last usable recovery point). This action cannot be undone.`)) return;
+      retPruneButton.disabled = true;
+      await lifecycleRequest(selectedBackupServer, 'prune-backups', {
+        token: preview.token,
+        previewToken: preview.fingerprint,
+        policy,
+        confirm: true,
+      });
+      currentRetentionPreview = null;
+      retPreviewOutput.textContent = '';
+      await loadBackups();
+    });
+
+    document.getElementById('refresh-backups').addEventListener('click', () => { loadBackups(); loadRetentionPolicy(); });
     document.getElementById('close-backups').addEventListener('click', () => {
       selectedBackupServer = null;
+      invalidateRetentionPreview();
       backupsItems.replaceChildren();
+      backupsDisk.textContent = '';
       backupsStatus.textContent = '';
+      retStatus.textContent = '';
+      retPreviewOutput.textContent = '';
       backupSection.hidden = true;
     });
 
     function showBackups(server) {
       selectedBackupServer = server;
+      invalidateRetentionPreview();
+      retPreviewOutput.textContent = '';
       document.getElementById('backups-title').textContent = `Backups: ${server.name}`;
       backupSection.hidden = false;
       loadBackups();
+      loadRetentionPolicy();
     }
 
     function showSaves(server) {
@@ -452,7 +650,7 @@
     const actionText = {
       start: 'Start', stop: 'Stop gracefully', restart: 'Restart', backup: 'Create offline backup',
       restore: 'Restore backup', rollback: 'Roll back restore', select: 'Activate uploaded save',
-      generate: 'Generate world', 'apply-config': 'Apply configuration',
+      generate: 'Generate world', 'apply-config': 'Apply configuration', 'prune-backups': 'Prune expired backups',
     };
 
     async function lifecycleRequest(server, action, body) {
@@ -634,6 +832,7 @@
         table.replaceChildren();
         for (const server of data.servers) {
           if (selectedSaveServer && server.id === selectedSaveServer.id) selectedSaveServer = server;
+          if (selectedBackupServer && server.id === selectedBackupServer.id) selectedBackupServer = server;
           const row = table.insertRow();
           cell(row, `${server.name} (${server.id.slice(0, 12)})`);
           registrationCell(row, server);

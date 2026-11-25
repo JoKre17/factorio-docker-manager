@@ -294,7 +294,7 @@ async function verifyCopy(directory, file, checkArchive) {
   }
 }
 
-async function removeTree(parent, name, depth = 0) {
+async function removeTree(parent, name, depth = 0, expectedMount = null) {
   let directory;
   try {
     directory = await open(descriptorPath(parent, name), directoryFlags);
@@ -303,11 +303,14 @@ async function removeTree(parent, name, depth = 0) {
     throw error;
   }
   try {
+    if (expectedMount !== null && await mountId(directory) !== expectedMount) {
+      throw fail('A backup directory is on a different mount; deletion was blocked.');
+    }
     const names = [];
     const listing = await opendir(descriptorPath(directory));
     for await (const entry of listing) names.push([entry.name, entry.isDirectory()]);
     for (const [child, isDirectory] of names) {
-      if (isDirectory && depth < 2) await removeTree(directory, child, depth + 1);
+      if (isDirectory && depth < 2) await removeTree(directory, child, depth + 1, expectedMount);
       else await unlink(descriptorPath(directory, child));
     }
   } finally {
@@ -424,6 +427,116 @@ export class BackupStore {
     } catch (error) {
       await closeAll(opened);
       throw error;
+    }
+  }
+
+  async diskStatus(view, lowDiskBytes = 0) {
+    let root;
+    try {
+      root = await openDir(null, view);
+      const info = await root.stat();
+      if (info.uid !== process.geteuid() || (info.mode & 0o077)) {
+        throw fail('The dedicated data view permissions changed; disk status is unavailable.');
+      }
+      const stat = await this.#statfs(descriptorPath(root));
+      const availableBytes = Number(stat.bavail) * Number(stat.bsize);
+      const totalBytes = Number(stat.blocks) * Number(stat.bsize);
+      const reserveBytes = this.#limits.reserveBytes;
+      const threshold = Math.max(Number.isSafeInteger(lowDiskBytes) && lowDiskBytes >= 0 ? lowDiskBytes : 0, reserveBytes);
+      const lowDiskWarning = !Number.isFinite(availableBytes) || availableBytes < threshold;
+      return {
+        availableBytes: Number.isFinite(availableBytes) ? availableBytes : null,
+        totalBytes: Number.isFinite(totalBytes) ? totalBytes : null,
+        reserveBytes,
+        lowDiskThresholdBytes: threshold,
+        lowDiskWarning,
+        warningMessage: lowDiskWarning
+          ? `Low free disk space on the backup volume: ${Number.isFinite(availableBytes) ? availableBytes : 'unknown'} bytes available (threshold ${threshold} bytes, reserve ${reserveBytes} bytes).`
+          : null,
+      };
+    } catch (error) {
+      throw describe(error);
+    } finally {
+      await root?.close().catch(() => {});
+    }
+  }
+
+  async inspectBackupProtection(view, serverId, backupId) {
+    if (!backupIdPattern.test(backupId)) throw fail('Invalid backup identifier.');
+    let context;
+    let directory;
+    try {
+      context = await this.#open(view, serverId, false);
+      if (!context.directory) return { exists: false, manifestProtected: false, status: 'missing' };
+      directory = await openDir(context.directory, backupId, { mount: context.mount, optional: true, privateDir: true });
+      if (!directory) return { exists: false, manifestProtected: false, status: 'missing' };
+      const manifest = await readManifest(directory);
+      if (!validManifest(manifest, backupId, serverId)) {
+        return { exists: true, manifestProtected: false, status: 'invalid' };
+      }
+      return { exists: true, manifestProtected: manifest.protected === true, status: 'complete' };
+    } catch (error) {
+      throw describe(error);
+    } finally {
+      await directory?.close().catch(() => {});
+      await closeAll(context?.handles ?? []);
+    }
+  }
+
+  async deleteBackups({ view, serverId, backupIds, recheck = async () => {} }) {
+    let context;
+    try {
+      context = await this.#open(view, serverId, false);
+    } catch (error) {
+      throw describe(error);
+    }
+    const deleted = [];
+    const failed = [];
+    try {
+      if (!context.directory) {
+        for (const id of backupIds) {
+          failed.push({ id, error: 'Backup directory is missing.' });
+        }
+        return { deleted, failed, reclaimedBytes: 0 };
+      }
+      for (let index = 0; index < backupIds.length; index++) {
+        const backupId = backupIds[index];
+        try {
+          await recheck();
+        } catch (error) {
+          const reason = error?.message ?? 'Server or ownership state changed during retention prune.';
+          for (let rest = index; rest < backupIds.length; rest++) {
+            failed.push({ id: backupIds[rest], error: reason });
+          }
+          break;
+        }
+        let directory;
+        try {
+          if (!backupIdPattern.test(backupId)) throw fail('Invalid backup identifier.');
+          directory = await openDir(context.directory, backupId, { mount: context.mount, privateDir: true });
+          const manifest = await readManifest(directory);
+          if (!validManifest(manifest, backupId, serverId)) {
+            throw fail('Backup manifest is invalid or unreadable; refusing to delete.');
+          }
+          if (manifest.protected === true) {
+            throw fail('Backup is protected in its manifest and cannot be deleted by retention.');
+          }
+          const bytes = Number.isSafeInteger(manifest.totalBytes) ? manifest.totalBytes : 0;
+          await directory.close();
+          directory = undefined;
+          await this.#hooks?.beforeDeleteBackup?.(backupId);
+          await removeTree(context.directory, backupId, 0, context.mount);
+          await context.directory.sync();
+          deleted.push({ id: backupId, bytes });
+        } catch (error) {
+          await directory?.close().catch(() => {});
+          failed.push({ id: backupId, error: error?.message ?? `Deletion failed (${error?.code ?? 'unknown error'}).` });
+        }
+      }
+      const reclaimedBytes = deleted.reduce((sum, item) => sum + item.bytes, 0);
+      return { deleted, failed, reclaimedBytes };
+    } finally {
+      await closeAll(context.handles);
     }
   }
 
@@ -1535,7 +1648,7 @@ export class BackupStore {
         await listing.close().catch(() => {});
       }
       if (existing >= limits.maxBackups) {
-        throw fail(`This server already has ${limits.maxBackups} backup entries; remove old ones manually (retention is not implemented).`);
+        throw fail(`This server already has ${limits.maxBackups} backup entries; run backup retention or remove old ones manually.`);
       }
       const space = await this.#statfs(descriptorPath(backupDir));
       const free = Number(space.bavail) * Number(space.bsize);

@@ -641,6 +641,8 @@ async function seedWorld(view) {
   await mkdir(join(world, 'mods'), { recursive: true });
   await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['level.dat0', 'level-init.dat']));
   await writeFile(join(world, 'saves', '_autosave1.zip'), zipBytes());
+  await utimes(join(world, 'saves', '_autosave1.zip'), 1_700_000_000, 1_700_000_000);
+  await utimes(join(world, 'saves', 'world.zip'), 1_700_000_010, 1_700_000_010);
   await writeFile(join(world, 'saves', 'notes.txt'), 'note');
   await writeFile(join(world, 'config', 'server-settings.json'), '{"game_password":"s3cret-password","token":"s3cret-token"}');
   await writeFile(join(world, 'mods', 'mod-list.json'), JSON.stringify({ mods: [{ name: 'base', enabled: true }, { name: 'off', enabled: false }] }));

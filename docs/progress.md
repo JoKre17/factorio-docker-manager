@@ -448,6 +448,46 @@ secret-field editing requires future protected secret storage; `map-gen-settings
 and `map-settings.json` changes do not retroactively modify existing saves;
 external filesystem writers can still race final checks.
 
+## Feature 11: backup retention
+
+**Implemented** in `src/retention.js`, `src/backups.js`, `src/operations.js`,
+`src/server.js`, and `public/index.html`. Supports per-server durable
+time-based retention policies (`keepAllMinutes`, `hourly`, `daily`, `weekly`,
+`monthly`, `lowDiskBytes`) stored atomically in `retention-policies.json` beside
+`STATE_FILE` (mode `0600`), manual backup protection toggles without mutating
+committed manifests, optional `protected: true` at manual backup creation,
+deletion previews with keep reasons, reclaimable bytes, and `statfs` low-disk
+warnings, and explicitly confirmed `prune-backups` execution serialized under
+the per-server and global data-mutation locks.
+
+Protection is fail-closed: manifest-protected backups (pre-change backups and
+created-protected manual backups), manually protected backup IDs, backups
+referenced by active or retained recovery records in `operations.json`, the
+last usable recovery point (newest complete backup even when all buckets are
+zero or expired), future-dated backups, and incomplete/invalid/unrecognized
+entries are never deleted. Stale previews fail closed with HTTP 409 on
+concurrent inventory, policy, protection, or bucket-boundary changes. Partial
+or failed deletions are reported explicitly as `failed` (requiring
+acknowledgement) with exact deleted and failed backup IDs rather than reporting
+success.
+
+Validation: `node --check` passed on all new/modified JS modules; `git diff
+--check` passed; `npm test` passed with 105 passing tests, 0 failures, and 2
+skips (opt-in real-Docker lifecycle test not configured; device-node creation
+unavailable), including 6 new tests in `test/retention.test.js` using an
+injectable controlled clock (`nowFn`) covering policy validation, exact 1 ms
+bucket boundaries, sparse backups, last-usable-recovery-point and protected
+backup preservation, recovery-reference protection, stale preview rejection,
+simulated `EACCES` deletion failure reporting, and low-disk-space warnings.
+Also fixed deterministic ZIP `utimes` in `test/lifecycle.test.js` `seedWorld`
+to prevent timestamp-tie flakes on fast CI filesystems.
+
+Known limitations: offline snapshots only (online capture requires a separately
+verified consistency mechanism); retention pruning is explicit/confirmed rather
+than background-scheduled; incomplete/invalid/unrecognized entries require
+manual inspection and removal; backups remain on the same disk (no off-host
+replication).
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is

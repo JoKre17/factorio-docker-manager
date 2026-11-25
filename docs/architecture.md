@@ -371,6 +371,48 @@ journaled renames, and leaves the server stopped. Existing rollback endpoints
 operations (including interrupted renames) by restoring `original/config` while
 preserving current live `config/` under `replaced/<rollback-id>/config`.
 
+## Backup retention
+
+`src/retention.js` persists per-server time-based retention policies and manual
+backup protection flags atomically in `retention-policies.json` beside
+`STATE_FILE` (mode `0600`), without mutating committed immutable backup
+manifests under `.manager/backups/<server-id>/`. Retention applies to offline
+snapshots only; online capture requires a separately verified consistency
+mechanism.
+
+Each policy configures six bounded non-negative integers: `keepAllMinutes`
+(keep all complete backups with `0 <= age <= keepAllMinutes * 60_000` ms),
+`hourly`, `daily`, `weekly`, and `monthly` (keep the newest complete backup per
+age-relative bucket `k = floor(age / unit)` for `0 <= k < count`, using 1 h,
+24 h, 7 d, and 30 d units against an injectable evaluation clock), and
+`lowDiskBytes` (low-disk-space warning threshold, floored by
+`BACKUP_RESERVE_BYTES`). Protection is fail-closed:
+
+- Manifest-protected backups (`protected: true`, including pre-change backups
+  from restore/select/apply-config and manual backups created with
+  `protected: true`) and manually protected backup IDs are never deleted.
+- The newest complete usable backup (`last-usable-recovery-point`) is always
+  kept, even when all retention counts are zero or all backups are older than
+  the configured windows.
+- Backups referenced by active or retained recovery records in
+  `operations.json` (`backupId`, `targetBackupId`, `preChangeBackupId`,
+  `recovery.*`, and `recoveryHistory`) are never deleted.
+- Future-dated backups (clock skew), incomplete staging directories, invalid
+  backups, unreadable timestamps, and unrecognized entries are never deleted
+  automatically and are surfaced explicitly in previews.
+
+`GET`/`POST /api/servers/{id}/backups/retention-preview` computes the exact
+keep/delete plan, keep reasons, reclaimable bytes, `statfs` disk status and
+low-disk warnings, and a confirmation `fingerprint` + `token` bound to the
+current backup inventory, policy, protection set, recovery references, and
+candidate list. `POST /api/servers/{id}/operations/prune-backups` requires
+`confirm: true`, runs serialized under the per-server and global data-mutation
+locks in `LifecycleController`, revalidates the preview and ownership before
+each deletion, rechecks each manifest's `protected` flag before unlinking via
+pinned descriptors on the verified mount, and reports partial or failed
+deletions explicitly as `failed` (`requiresAcknowledgement: true`) with per-ID
+deleted and failed details.
+
 ## Networking
 
 Under bridge networking, map a unique host UDP port for each game server.

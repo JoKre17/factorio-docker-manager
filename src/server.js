@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { discoverInventory, inspectSaveFolderConfiguration, inspectUpstreamRestoreProfile, readContainerLogs } from './docker.js';
 import { BackupError, BackupStore, backupLimits } from './backups.js';
 import { ConfigTemplateError, ConfigTemplateStore } from './config-templates.js';
+import { defaultRetentionPolicy, RetentionError, RetentionPolicyStore } from './retention.js';
 import { RegistrationError, RegistrationStore } from './registrations.js';
 import { LifecycleController, OperationError, lifecycleFor } from './operations.js';
 import { dataDirectoryFor, driftFor, ownershipFor, reviewToken } from './safety.js';
@@ -120,6 +121,8 @@ export function createApp({
   readMountInfo,
   operationsFilePath = join(dirname(stateFilePath), 'operations.json'),
   configTemplatesFilePath = join(dirname(stateFilePath), 'config-templates.json'),
+  retentionFilePath = join(dirname(stateFilePath), 'retention-policies.json'),
+  nowFn = () => new Date(),
   stopTimeoutSeconds = configuredStopTimeout(),
   requestMarginMs = 30000,
   settleMs = 2000,
@@ -142,6 +145,7 @@ export function createApp({
 } = {}) {
   const registrations = new RegistrationStore(stateFilePath);
   const configTemplates = new ConfigTemplateStore(configTemplatesFilePath);
+  const retentionPolicies = new RetentionPolicyStore(retentionFilePath);
   let activeLogs = 0;
   let activeSaves = 0;
   let activeBackupLists = 0;
@@ -172,7 +176,7 @@ export function createApp({
   }
   const lifecycle = new LifecycleController({
     socketPath: dockerSocketPath, journalPath: operationsFilePath, evaluate, stopTimeoutSeconds, requestMarginMs, settleMs,
-    backups, configTemplates,
+    backups, configTemplates, retentionPolicies, nowFn,
     configuration: (server) => inspectSaveFolderConfiguration(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
     restoreProfile: (server) => inspectUpstreamRestoreProfile(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
     worldGenLimits: worldGenLimitOverrides, worldGenHooks, statfsFn,
@@ -540,7 +544,172 @@ export function createApp({
       return;
     }
 
-    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|apply-config|acknowledge)$/.exec(request.url ?? '');
+    const retentionPolicyRoute = /^\/api\/servers\/([a-f0-9]{64})\/retention$/.exec(request.url ?? '');
+    if (retentionPolicyRoute) {
+      if (!['GET', 'PUT'].includes(request.method)) {
+        response.writeHead(405, { Allow: 'GET, PUT', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        const stored = await registrations.list();
+        if (!stored.some((item) => item.id === retentionPolicyRoute[1])) {
+          throw new RetentionError('Only explicitly adopted servers have backup retention policies.', 404);
+        }
+        if (request.method === 'GET') {
+          const config = await retentionPolicies.getServerConfig(retentionPolicyRoute[1]);
+          const disk = dataView ? await backups.diskStatus(dataView, config.policy.lowDiskBytes).catch(() => null) : null;
+          json(response, 200, { ...config, defaults: defaultRetentionPolicy, disk });
+          return;
+        }
+        const origin = request.headers.origin;
+        if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+          throw new RetentionError('Cross-origin retention policy requests are not accepted.', 403);
+        }
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new RetentionError('Retention policy requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 8192) throw new RetentionError('Retention policy request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new RetentionError('Retention policy request requires a JSON object body.', 400);
+        }
+        const config = await retentionPolicies.setServerPolicy(retentionPolicyRoute[1], body);
+        json(response, 200, { ...config, defaults: defaultRetentionPolicy });
+      } catch (error) {
+        const headers = request.method === 'PUT' && !request.complete ? { Connection: 'close' } : {};
+        if (request.method === 'PUT') request.resume();
+        const known = error instanceof RetentionError || error instanceof RegistrationError;
+        if (!known) console.error('Retention policy request failed:', error.message);
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Retention policy could not be accessed.',
+        }, headers);
+      }
+      return;
+    }
+
+    const backupProtectionRoute = /^\/api\/servers\/([a-f0-9]{64})\/backups\/([0-9]{8}T[0-9]{6}Z-[a-f0-9]{16})\/protection$/.exec(request.url ?? '');
+    if (backupProtectionRoute) {
+      if (request.method !== 'PUT') {
+        response.writeHead(405, { Allow: 'PUT', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        const origin = request.headers.origin;
+        if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+          throw new RetentionError('Cross-origin backup protection requests are not accepted.', 403);
+        }
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new RetentionError('Backup protection requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 2048) throw new RetentionError('Backup protection request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.protected !== 'boolean') {
+          throw new RetentionError('Backup protection requires a JSON object with a boolean "protected" field.', 400);
+        }
+        const stored = await registrations.list();
+        if (!stored.some((item) => item.id === backupProtectionRoute[1])) {
+          throw new RetentionError('Only explicitly adopted servers have backups.', 404);
+        }
+        let manifestProtected = false;
+        if (dataView) {
+          const info = await backups.inspectBackupProtection(dataView, backupProtectionRoute[1], backupProtectionRoute[2]);
+          if (!info.exists) throw new RetentionError('Backup not found.', 404);
+          if (info.status !== 'complete') {
+            throw new RetentionError('Only complete backups can have their protection flag updated.', 409);
+          }
+          manifestProtected = info.manifestProtected;
+          if (!body.protected && manifestProtected) {
+            throw new RetentionError('This backup is protected in its immutable manifest (pre-change or created-protected) and cannot be unprotected.', 409);
+          }
+        }
+        const updated = await retentionPolicies.setBackupProtection(
+          backupProtectionRoute[1],
+          backupProtectionRoute[2],
+          body.protected,
+        );
+        json(response, 200, { ...updated, manifestProtected });
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof RetentionError || error instanceof BackupError || error instanceof RegistrationError;
+        if (!known) console.error('Backup protection update failed:', error.message);
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Backup protection could not be updated.',
+        }, headers);
+      }
+      return;
+    }
+
+    const retentionPreviewRoute = /^\/api\/servers\/([a-f0-9]{64})\/backups\/retention-preview$/.exec(request.url ?? '');
+    if (retentionPreviewRoute) {
+      if (!['GET', 'POST'].includes(request.method)) {
+        response.writeHead(405, { Allow: 'GET, POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeRecoveryPreviews >= 1) {
+        if (request.method === 'POST') request.resume();
+        json(response, 503, { error: 'Another preview is already running; retry shortly.' });
+        return;
+      }
+      activeRecoveryPreviews++;
+      try {
+        let body = {};
+        if (request.method === 'POST') {
+          const origin = request.headers.origin;
+          if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+            throw new RetentionError('Cross-origin retention preview requests are not accepted.', 403);
+          }
+          if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+            throw new RetentionError('Retention preview requests must be JSON.', 400);
+          }
+          const chunks = [];
+          let size = 0;
+          for await (const chunk of request) {
+            size += chunk.length;
+            if (size > 8192) throw new RetentionError('Retention preview request body is too large.', 413);
+            chunks.push(chunk);
+          }
+          const raw = Buffer.concat(chunks).toString('utf8').trim();
+          if (raw.length > 0) {
+            try { body = JSON.parse(raw); } catch { body = null; }
+            if (!body || typeof body !== 'object' || Array.isArray(body)) {
+              throw new RetentionError('Retention preview requires a JSON object body.', 400);
+            }
+          }
+        }
+        json(response, 200, await lifecycle.previewRetention(retentionPreviewRoute[1], body));
+      } catch (error) {
+        const headers = request.method === 'POST' && !request.complete ? { Connection: 'close' } : {};
+        if (request.method === 'POST') request.resume();
+        const known = error instanceof OperationError || error instanceof BackupError || error instanceof RetentionError;
+        if (!known) console.error('Retention preview failed:', error.message);
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Retention preview is unavailable; no backups were changed.',
+        }, headers);
+      } finally {
+        activeRecoveryPreviews--;
+      }
+      return;
+    }
+
+    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|apply-config|prune-backups|acknowledge)$/.exec(request.url ?? '');
     if (operation) {
       if (request.method !== 'POST') {
         response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
@@ -555,7 +724,7 @@ export function createApp({
         if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
           throw new OperationError('Lifecycle requests must be JSON.', 400);
         }
-        const bodyLimit = operation[2] === 'generate' ? 544 * 1024 : operation[2] === 'apply-config' ? 80 * 1024 : 2048;
+        const bodyLimit = operation[2] === 'generate' ? 544 * 1024 : operation[2] === 'apply-config' ? 80 * 1024 : operation[2] === 'prune-backups' ? 8192 : 2048;
         const chunks = [];
         let size = 0;
         for await (const chunk of request) {
@@ -577,7 +746,8 @@ export function createApp({
         const headers = !request.complete ? { Connection: 'close' } : {};
         request.resume();
         const known = error instanceof OperationError || error instanceof RegistrationError
-          || error instanceof BackupError || error instanceof WorldGenError || error instanceof ConfigTemplateError;
+          || error instanceof BackupError || error instanceof WorldGenError
+          || error instanceof ConfigTemplateError || error instanceof RetentionError;
         if (!known) console.error('Lifecycle request failed:', error.message);
         if (!response.destroyed) json(response, known ? error.statusCode : 503, {
           error: known ? error.message : 'Docker inspection failed; no operation was started.',
@@ -611,7 +781,25 @@ export function createApp({
         if (!stored.some((item) => item.id === backupList[1])) {
           throw new BackupError('Only explicitly adopted servers have backups.', 'failed', 404);
         }
-        json(response, 200, await backups.list(dataView, backupList[1]));
+        const [listing, retentionConfig] = await Promise.all([
+          backups.list(dataView, backupList[1]),
+          retentionPolicies.getServerConfig(backupList[1]).catch(() => ({
+            policy: defaultRetentionPolicy,
+            protectedBackupIds: [],
+          })),
+        ]);
+        const manualProtectedSet = new Set(retentionConfig.protectedBackupIds);
+        json(response, 200, {
+          ...listing,
+          backups: listing.backups.map((item) => item.status === 'complete'
+            ? {
+              ...item,
+              manifestProtected: item.protected === true,
+              manualProtected: manualProtectedSet.has(item.id),
+              protected: item.protected === true || manualProtectedSet.has(item.id),
+            }
+            : item),
+        });
       } catch (error) {
         const known = error instanceof BackupError;
         if (!known) console.error('Backup listing failed:', error.message);

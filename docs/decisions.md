@@ -64,10 +64,17 @@
 
 Backup decisions (implemented): backups live under `.manager/backups`, are
 immutable once committed, are staged and committed by atomic rename, never
-auto-deleted, and a failed backup blocks starting until acknowledged. Staged
-restore and explicit rollback are implemented; restore keeps the server stopped
-and never claims multi-directory atomicity. Retention, off-host copies and mod
-archive copying remain open.
+auto-deleted without explicit confirmed retention, and a failed backup blocks
+starting until acknowledged. Staged restore and explicit rollback are
+implemented; restore keeps the server stopped and never claims multi-directory
+atomicity. Configurable time-based backup retention (feature 11) is implemented
+for offline snapshots only: per-server policies and manual protection flags live
+atomically in `retention-policies.json` beside `STATE_FILE` (preserving
+committed backup manifest immutability), deletions require a fresh preview
+fingerprint and explicit `confirm: true`, and protected backups, recovery-referenced
+backups, the last usable recovery point, and incomplete/invalid entries are
+never deleted. Online backup capture, off-host copies and mod archive copying
+remain open.
 
 Isolated world creation decisions (implemented): world generation runs in a
 disposable, network-isolated, non-root, resource-bounded container pinned to
