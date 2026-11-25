@@ -11,6 +11,9 @@
     th { background: #eee; }
     .table-container { overflow-x: auto; }
     .error { color: #a00000; }
+    .notice { background: #fff8e1; border: 1px solid #d4a017; padding: .6rem .9rem; margin: .75rem 0; }
+    .auth-bar { background: #eef6ff; border: 1px solid #7aa7d9; padding: .5rem .9rem; margin: .75rem 0; display: flex; align-items: center; gap: 1rem; }
+    .login-box { border: 1px solid #bbb; padding: 1rem; max-width: 32rem; margin: 1rem 0; background: #fafafa; }
     ul { margin: 0; padding-left: 1.2rem; }
     pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30rem; overflow: auto; background: #eee; padding: 1rem; }
   </style>
@@ -18,6 +21,23 @@
 <body>
   <main>
     <h1>Factorio Server Manager</h1>
+    <div id="auth-warning" class="notice" hidden>
+      <strong>Unauthenticated local mode:</strong> operator authentication is disabled. Restrict access to loopback or a trusted private network.
+    </div>
+    <div id="auth-bar" class="auth-bar" hidden>
+      <span>Signed in (operator session active; CSRF protection enabled).</span>
+      <button id="logout-btn" type="button">Sign out</button>
+    </div>
+    <section id="login-panel" class="login-box" hidden>
+      <h2>Operator sign in</h2>
+      <p>Operator authentication is enabled. Sign in to view servers, logs, and management controls.</p>
+      <form id="login-form">
+        <label>Password: <input id="login-password" type="password" autocomplete="current-password" required></label>
+        <button id="login-submit" type="submit">Sign in</button>
+      </form>
+      <p id="login-status" role="status" aria-live="polite"></p>
+    </section>
+    <div id="dashboard-content">
     <p>Discovery and explicit registration are available. Registration records a container identity;
       it does not change the container or Factorio data. Management remains blocked unless an
       adopted container has verified ownership, no unreviewed changes, no mount conflict and no
@@ -29,7 +49,8 @@
       An image name alone does not establish compatibility or ownership.</p>
     <button id="refresh" type="button">Refresh</button>
     <button id="toggle-templates" type="button">Configuration templates</button>
-    <p id="status" role="status" aria-live="polite">Loading servers...</p>
+    <button id="toggle-audit" type="button">Audit log</button>
+    <p id="status" role="status" aria-live="polite">Checking session...</p>
     <div class="table-container">
       <table>
         <thead>
@@ -138,8 +159,149 @@
       <p id="cfg-status" role="status" aria-live="polite"></p>
       <pre id="cfg-diff"></pre>
     </section>
+    <section id="audit-panel" hidden>
+      <h2>Audit log</h2>
+      <p>Append-only credential-free record of authentication events and mutating management requests (most recent first).</p>
+      <button id="audit-refresh" type="button">Refresh audit log</button>
+      <button id="audit-close" type="button">Close</button>
+      <p id="audit-status" role="status" aria-live="polite"></p>
+      <pre id="audit-output"></pre>
+    </section>
+    </div>
   </main>
   <script>
+    const authWarning = document.getElementById('auth-warning');
+    const authBar = document.getElementById('auth-bar');
+    const loginPanel = document.getElementById('login-panel');
+    const loginForm = document.getElementById('login-form');
+    const loginPassword = document.getElementById('login-password');
+    const loginStatus = document.getElementById('login-status');
+    const dashboardContent = document.getElementById('dashboard-content');
+    const auditPanel = document.getElementById('audit-panel');
+    const auditStatus = document.getElementById('audit-status');
+    const auditOutput = document.getElementById('audit-output');
+    let authEnabled = false;
+    let authAuthenticated = false;
+    let csrfToken = null;
+
+    function updateAuthView() {
+      authWarning.hidden = authEnabled;
+      authBar.hidden = !(authEnabled && authAuthenticated);
+      loginPanel.hidden = !(authEnabled && !authAuthenticated);
+      dashboardContent.hidden = authEnabled && !authAuthenticated;
+    }
+
+    async function apiFetch(url, options = {}) {
+      const method = (options.method || 'GET').toUpperCase();
+      const headers = { ...(options.headers || {}) };
+      if (csrfToken && ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
+        headers['X-CSRF-Token'] = csrfToken;
+      }
+      const response = await fetch(url, {
+        ...options,
+        headers,
+        credentials: 'same-origin',
+      });
+      if (response.status === 401 && authEnabled && url !== '/api/auth/login') {
+        authAuthenticated = false;
+        csrfToken = null;
+        loginStatus.className = 'error';
+        loginStatus.textContent = 'Session expired or unauthorized; please sign in again.';
+        updateAuthView();
+      }
+      return response;
+    }
+
+    async function checkAuthStatus() {
+      try {
+        const res = await fetch('/api/auth/status', { cache: 'no-store', credentials: 'same-origin' });
+        const data = await res.json();
+        authEnabled = Boolean(data.enabled);
+        authAuthenticated = Boolean(data.authenticated);
+        csrfToken = data.csrfToken || null;
+        updateAuthView();
+        if (!authEnabled || authAuthenticated) {
+          await loadServers();
+        }
+      } catch (error) {
+        status.className = 'error';
+        status.textContent = `Unable to check authentication status: ${error.message}`;
+      }
+    }
+
+    loginForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      loginStatus.className = '';
+      loginStatus.textContent = 'Signing in...';
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ password: loginPassword.value }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        loginPassword.value = '';
+        authAuthenticated = true;
+        csrfToken = data.csrfToken || null;
+        loginStatus.textContent = '';
+        updateAuthView();
+        await loadServers();
+      } catch (error) {
+        loginStatus.className = 'error';
+        loginStatus.textContent = `Sign in failed: ${error.message}`;
+      }
+    });
+
+    document.getElementById('logout-btn').addEventListener('click', async () => {
+      try {
+        await apiFetch('/api/auth/logout', { method: 'POST' });
+      } catch {
+        // Clear local state regardless.
+      }
+      authAuthenticated = false;
+      csrfToken = null;
+      table.replaceChildren();
+      auditPanel.hidden = true;
+      loginStatus.className = '';
+      loginStatus.textContent = 'Signed out.';
+      updateAuthView();
+    });
+
+    async function loadAuditLog() {
+      auditStatus.className = '';
+      auditStatus.textContent = 'Loading audit log...';
+      auditOutput.textContent = '';
+      try {
+        const res = await apiFetch('/api/audit?limit=50', { cache: 'no-store' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        auditStatus.textContent = `${data.count} recent audit entr${data.count === 1 ? 'y' : 'ies'}${data.truncated ? ' (older entries truncated)' : ''}.`;
+        auditOutput.textContent = data.entries.length
+          ? data.entries.map((entry) => (
+            `${entry.timestamp}  [${entry.status ?? '-'}]  ${entry.event}  actor=${entry.actor}`
+            + (entry.method && entry.path ? `  ${entry.method} ${entry.path}` : '')
+            + (entry.serverId ? `  server=${entry.serverId.slice(0, 12)}` : '')
+            + (entry.detail ? `  (${entry.detail})` : '')
+          )).join('\n')
+          : '(no audit events recorded yet)';
+      } catch (error) {
+        auditStatus.className = 'error';
+        auditStatus.textContent = `Unable to load audit log: ${error.message}`;
+      }
+    }
+
+    document.getElementById('toggle-audit').addEventListener('click', () => {
+      auditPanel.hidden = !auditPanel.hidden;
+      if (!auditPanel.hidden) loadAuditLog();
+    });
+    document.getElementById('audit-refresh').addEventListener('click', loadAuditLog);
+    document.getElementById('audit-close').addEventListener('click', () => {
+      auditPanel.hidden = true;
+      auditOutput.textContent = '';
+    });
+
     const status = document.getElementById('status');
     const table = document.getElementById('servers');
     const refresh = document.getElementById('refresh');
@@ -166,7 +328,7 @@
       const server = selectedSaveServer;
       uploadList.replaceChildren();
       try {
-        const response = await fetch(`/api/servers/${server.id}/uploads`, { cache: 'no-store' });
+        const response = await apiFetch(`/api/servers/${server.id}/uploads`, { cache: 'no-store' });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         if (selectedSaveServer !== server) return;
@@ -190,7 +352,7 @@
 
     async function activateUpload(server, upload) {
       try {
-        const response = await fetch(`/api/servers/${server.id}/uploads/${upload.id}/selection-preview`, { cache: 'no-store' });
+        const response = await apiFetch(`/api/servers/${server.id}/uploads/${upload.id}/selection-preview`, { cache: 'no-store' });
         const preview = await response.json();
         if (!response.ok) throw new Error(preview.error || `HTTP ${response.status}`);
         if (!confirm(`Activate ${preview.uploadName} as ${preview.target} on ${server.name}?\n\nUpload SHA-256: ${preview.uploadSha256}\nCurrent fixed-save SHA-256: ${preview.currentSha256}\n\n${preview.warning}\n\nA protected backup and explicit rollback are created. The server stays stopped. Replacing the three data directories is not atomic; external changes make this operation fail closed.`)) return;
@@ -208,7 +370,7 @@
       if (!server || !file) { uploadStatus.textContent = 'Choose a ZIP file first.'; return; }
       uploadStatus.textContent = 'Uploading and validating; live saves are not changed...';
       try {
-        const response = await fetch(`/api/servers/${server.id}/uploads`, {
+        const response = await apiFetch(`/api/servers/${server.id}/uploads`, {
           method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': file.name }, body: file,
         });
         const data = await response.json();
@@ -265,7 +427,7 @@
       logsStatus.className = '';
       logsStatus.textContent = 'Loading recent logs...';
       try {
-        const response = await fetch(`/api/servers/${id}/logs`, { cache: 'no-store', signal: controller.signal });
+        const response = await apiFetch(`/api/servers/${id}/logs`, { cache: 'no-store', signal: controller.signal });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         if (logRequest !== controller) return;
@@ -305,7 +467,7 @@
       savesStatus.textContent = 'Inspecting save metadata...';
       savesList.replaceChildren();
       try {
-        const response = await fetch(`/api/servers/${selectedSaveServer.id}/saves`, {
+        const response = await apiFetch(`/api/servers/${selectedSaveServer.id}/saves`, {
           cache: 'no-store', signal: controller.signal,
         });
         const data = await response.json();
@@ -383,7 +545,7 @@
     async function loadRetentionPolicy() {
       if (!selectedBackupServer) return;
       try {
-        const res = await fetch(`/api/servers/${selectedBackupServer.id}/retention`, { cache: 'no-store' });
+        const res = await apiFetch(`/api/servers/${selectedBackupServer.id}/retention`, { cache: 'no-store' });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         retKeepAll.value = String(data.policy.keepAllMinutes);
@@ -410,7 +572,7 @@
 
     async function toggleBackupProtection(server, backup, nextProtected) {
       try {
-        const res = await fetch(`/api/servers/${server.id}/backups/${backup.id}/protection`, {
+        const res = await apiFetch(`/api/servers/${server.id}/backups/${backup.id}/protection`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ protected: nextProtected }),
@@ -431,7 +593,7 @@
       backupsStatus.textContent = 'Reading backup manifests...';
       backupsItems.replaceChildren();
       try {
-        const response = await fetch(`/api/servers/${selectedBackupServer.id}/backups`, { cache: 'no-store' });
+        const response = await apiFetch(`/api/servers/${selectedBackupServer.id}/backups`, { cache: 'no-store' });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         backupsStatus.textContent = `${data.backups.length} backup(s); ${data.incomplete.length} incomplete staging director${data.incomplete.length === 1 ? 'y' : 'ies'} (not usable); ${data.unrecognized} unrecognized entr${data.unrecognized === 1 ? 'y' : 'ies'}.`;
@@ -472,7 +634,7 @@
       if (!selectedBackupServer) return;
       try {
         const policy = readRetentionPolicyInputs();
-        const res = await fetch(`/api/servers/${selectedBackupServer.id}/retention`, {
+        const res = await apiFetch(`/api/servers/${selectedBackupServer.id}/retention`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(policy),
@@ -497,7 +659,7 @@
       retPreviewOutput.textContent = '';
       try {
         const policy = readRetentionPolicyInputs();
-        const res = await fetch(`/api/servers/${selectedBackupServer.id}/backups/retention-preview`, {
+        const res = await apiFetch(`/api/servers/${selectedBackupServer.id}/backups/retention-preview`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ policy }),
@@ -645,6 +807,12 @@
           : ['Unknown (external reachability not verified)'],
       );
 
+      const gameUdpEp = [...(net.published ?? []), ...(net.configured ?? [])]
+        .find((ep) => ep.role === 'game' && ep.protocol === 'udp' && ep.hostPort !== null);
+      if (gameUdpEp) {
+        addLine(`DNS SRV example (planning only; Traefik cannot route UDP by hostname): _factorio._udp.<hostname> IN SRV 0 5 ${gameUdpEp.hostPort} <target-host>.`);
+      }
+
       if (net.rcon?.exposed) {
         addList('RCON privacy warning:', net.rcon.warnings, true);
       } else {
@@ -729,7 +897,7 @@
 
     async function lifecycleRequest(server, action, body) {
       try {
-        const response = await fetch(`/api/servers/${server.id}/operations/${action}`, {
+        const response = await apiFetch(`/api/servers/${server.id}/operations/${action}`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
         });
         const data = await response.json();
@@ -745,7 +913,7 @@
 
     async function restoreBackup(server, backup) {
       try {
-        const response = await fetch(`/api/servers/${server.id}/backups/${backup.id}/restore-preview`, { cache: 'no-store' });
+        const response = await apiFetch(`/api/servers/${server.id}/backups/${backup.id}/restore-preview`, { cache: 'no-store' });
         const preview = await response.json();
         if (!response.ok) throw new Error(preview.error || `HTTP ${response.status}`);
         const message = `Restore backup ${backup.id} to ${server.name}?\n\n`
@@ -766,7 +934,7 @@
 
     async function rollbackRestore(server, operation) {
       try {
-        const response = await fetch(`/api/servers/${server.id}/operations/${operation.id}/rollback-preview`, { cache: 'no-store' });
+        const response = await apiFetch(`/api/servers/${server.id}/operations/${operation.id}/rollback-preview`, { cache: 'no-store' });
         const preview = await response.json();
         if (!response.ok) throw new Error(preview.error || `HTTP ${response.status}`);
         const currentState = (preview.currentState ?? []).map((entry) =>
@@ -783,11 +951,11 @@
 
     async function reviewSelection(server) {
       try {
-        const response = await fetch(`/api/servers/${server.id}/selection-review`, { cache: 'no-store' });
+        const response = await apiFetch(`/api/servers/${server.id}/selection-review`, { cache: 'no-store' });
         const preview = await response.json();
         if (!response.ok) throw new Error(preview.error || `HTTP ${response.status}`);
         if (!confirm(`Accept the current ${preview.target} for future starts?\n\nPrevious SHA-256: ${preview.previouslyAcceptedSha256}\nCurrent SHA-256: ${preview.currentSha256}\n\n${preview.warning}`)) return;
-        const accepted = await fetch(`/api/servers/${server.id}/selection-review`, {
+        const accepted = await apiFetch(`/api/servers/${server.id}/selection-review`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ token: preview.token, previewToken: preview.fingerprint, confirm: true }),
         });
@@ -871,7 +1039,7 @@
     async function reviewServer(server) {
       if (!confirm(`Accept the displayed changes for ${server.name}? This updates the registration only and does not verify ownership.`)) return;
       try {
-        const response = await fetch(`/api/servers/${server.id}/review/${server.reviewToken}`, { method: 'POST' });
+        const response = await apiFetch(`/api/servers/${server.id}/review/${server.reviewToken}`, { method: 'POST' });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         await loadServers();
@@ -883,7 +1051,7 @@
 
     async function adoptServer(id) {
       try {
-        const response = await fetch(`/api/servers/${id}/adopt`, { method: 'POST' });
+        const response = await apiFetch(`/api/servers/${id}/adopt`, { method: 'POST' });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         status.className = '';
@@ -900,7 +1068,7 @@
       loading = true;
       refresh.disabled = true;
       try {
-        const response = await fetch('/api/servers', { cache: 'no-store' });
+        const response = await apiFetch('/api/servers', { cache: 'no-store' });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         table.replaceChildren();
@@ -985,7 +1153,7 @@
       tplStatus.textContent = 'Loading configuration templates...';
       tplList.replaceChildren();
       try {
-        const response = await fetch('/api/config/templates', { cache: 'no-store' });
+        const response = await apiFetch('/api/config/templates', { cache: 'no-store' });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         cachedTemplates = data.templates || [];
@@ -1000,7 +1168,7 @@
           del.addEventListener('click', async () => {
             if (!confirm(`Delete template "${tpl.name}"?`)) return;
             try {
-              const res = await fetch(`/api/config/templates/${tpl.id}`, { method: 'DELETE' });
+              const res = await apiFetch(`/api/config/templates/${tpl.id}`, { method: 'DELETE' });
               const out = await res.json();
               if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
               await loadTemplates();
@@ -1051,7 +1219,7 @@
         return;
       }
       try {
-        const response = await fetch('/api/config/templates', {
+        const response = await apiFetch('/api/config/templates', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, targetFile, factorioVersion, imageId, content }),
@@ -1078,7 +1246,7 @@
       configPanel.hidden = false;
       await loadTemplates();
       try {
-        const res = await fetch(`/api/servers/${server.id}/config/overrides`, { cache: 'no-store' });
+        const res = await apiFetch(`/api/servers/${server.id}/config/overrides`, { cache: 'no-store' });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         savedServerOverrides = data.overrides || {};
@@ -1124,7 +1292,7 @@
         return;
       }
       try {
-        const res = await fetch(`/api/servers/${selectedConfigServer.id}/config/overrides`, {
+        const res = await apiFetch(`/api/servers/${selectedConfigServer.id}/config/overrides`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ targetFile: selected.targetFile, templateId: selected.id, overrides }),
@@ -1156,7 +1324,7 @@
       cfgStatus.textContent = 'Computing redacted preview...';
       cfgDiff.textContent = '';
       try {
-        const res = await fetch(`/api/servers/${selectedConfigServer.id}/config/preview`, {
+        const res = await apiFetch(`/api/servers/${selectedConfigServer.id}/config/preview`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ templateId, overrides }),
@@ -1209,8 +1377,11 @@
     });
 
     refresh.addEventListener('click', loadServers);
-    loadServers();
-    setInterval(() => { if (operationRunning || Date.now() - lastLoad >= 10000) loadServers(); }, 1500);
+    checkAuthStatus();
+    setInterval(() => {
+      if (authEnabled && !authAuthenticated) return;
+      if (operationRunning || Date.now() - lastLoad >= 10000) loadServers();
+    }, 1500);
   </script>
 </body>
 </html>

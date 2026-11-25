@@ -117,6 +117,24 @@ non-secret `factorio-docker-manager.advertised-endpoint` label only declares an
 unverified endpoint). Non-loopback or host-network RCON exposure is surfaced as
 a prominent privacy warning without ever reading or displaying RCON secrets.
 
+Hostnames and security hardening decisions (implemented): opt-in operator
+authentication uses `scrypt` (`AUTH_PASSWORD_HASH` or owner-only `0600`/`0400`
+`AUTH_PASSWORD_FILE`), fails closed on `AUTH_REQUIRED=true` or malformed
+config, uses bounded in-memory sessions with `HttpOnly; SameSite=Strict`
+(and `Secure` when `COOKIE_SECURE=true` or TLS), enforces bounded per-IP and
+global login rate limits (`429` + `Retry-After`), requires per-session
+`X-CSRF-Token` plus same-origin `Origin`/`Sec-Fetch-Site` on mutating `/api/*`
+requests, sets strict HTTP security headers and `Cache-Control: no-store` on
+API responses, and writes a credential-free append-only `audit.jsonl` (mode
+`0600`, size-rotated) exposed via bounded `GET /api/audit`. Unauthenticated
+mode remains default for local loopback dev/tests with a clear UI warning.
+Authentication does not make Docker socket access or host file operations safe;
+TLS reverse proxies, restricted Docker controllers, image scanning/signing, and
+off-host backups remain documented operational requirements. Read-only DNS SRV
+(`_factorio._udp.<hostname>`) and Traefik UDP constraints are surfaced as
+planning advisories without claiming external reachability. See
+[security-and-hostnames](security-and-hostnames.md).
+
 These are intended design decisions, not claims that the features exist.
 Detailed design choices such as a future controller boundary, backup retention
 defaults and secret storage remain open.

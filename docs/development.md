@@ -277,6 +277,10 @@ the manager is not controlled.
 | `PORT` | `3000` | HTTP listener port, an integer from 1 through 65535. Compose also uses it as the container-side mapped port. |
 | `MANAGER_PORT` | `3000` | Compose host-side port, bound to `127.0.0.1`; not an application setting. |
 | `DEDICATED_DATA_ENABLED` | unset | Set to `1` only with the supported `/managed-data` bind and Docker self-inspection; see dedicated-directory setup. |
+| `AUTH_PASSWORD_HASH` | unset | Opt-in operator password hash in `scrypt$<saltHex>$<keyHex>` format (mutually exclusive with `AUTH_PASSWORD_FILE`). |
+| `AUTH_PASSWORD_FILE` | unset | Path to an owner-only (`0600`/`0400`) regular file containing the `scrypt` password hash. |
+| `AUTH_REQUIRED` | `false` | Set to `true` to fail closed at startup if authentication is not configured. |
+| `COOKIE_SECURE` | `false` | Set to `true` behind a TLS reverse proxy so session cookies include the `Secure` attribute. |
 
 For direct Docker use with a different internal port, set `PORT` and adjust
 the container side of `-p`, for example:
@@ -679,7 +683,15 @@ Limitations: host-side processes outside Docker are not inspected for port
 conflicts; external reachability and NAT/firewall forwarding are not tested;
 host-network environment changes (`PORT`/`BIND`/`RCON_PORT`) are reflected live
 in `networking` but are not stored in the credential-free registration drift
-snapshot; DNS SRV and Traefik integration remain future work (feature 13).
+snapshot.
+
+## Security hardening and hostname planning
+
+See [security-and-hostnames](security-and-hostnames.md) for configuring
+operator authentication (`AUTH_PASSWORD_HASH`, `AUTH_PASSWORD_FILE`,
+`AUTH_REQUIRED`, `COOKIE_SECURE`), CSRF protection, HTTP security headers, the
+credential-free `audit.jsonl` log (`GET /api/audit`), the full threat model,
+and DNS SRV / Traefik UDP planning constraints.
 
 ## Container integration tests
 

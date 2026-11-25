@@ -453,5 +453,21 @@ Multi-server workflows remain isolated per adopted server ID across
 registrations, dedicated data subdirectories, save listings, backups, uploads,
 world generation, configuration overrides, retention policies, and per-server
 operation locks/journals (while data-mutating operations share the global
-in-process data lock). Public server-list discovery, NAT behavior, DNS SRV
-hostnames, and optional Traefik integration remain deferred (feature 13).
+in-process data lock). Read-only DNS SRV (`_factorio._udp.<hostname>`) and Traefik UDP planning
+advisories are provided by `buildHostnameAdvisory()` in `src/networking.js` and
+displayed in the dashboard's **Network / ports** column.
+
+## Security hardening and audit logging
+
+`src/security.js` implements opt-in operator authentication (`scrypt` password
+hashes via `AUTH_PASSWORD_HASH` or owner-only `AUTH_PASSWORD_FILE`, failing
+closed on `AUTH_REQUIRED=true` or invalid configuration), bounded in-memory
+sessions (`fdm_session` cookie with `HttpOnly; SameSite=Strict; Path=/` and
+optional `Secure`), per-IP/global login rate limiting (`429` + `Retry-After`),
+CSRF enforcement (`X-CSRF-Token` + `Origin`/`Sec-Fetch-Site`), HTTP security
+headers on all responses, and a credential-free append-only JSONL audit log
+(`audit.jsonl` beside `STATE_FILE`, mode `0600`, size-rotated, exposed via
+bounded `GET /api/audit`). See
+[security-and-hostnames](security-and-hostnames.md) for the full threat model,
+TLS reverse-proxy requirements, restricted Docker access guidance, and DNS SRV /
+Traefik UDP constraints.

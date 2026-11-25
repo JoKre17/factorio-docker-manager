@@ -296,6 +296,15 @@ relevant host-network configurations without exposing test services publicly.
 authentication and authorization are mandatory before exposing the manager to
 untrusted networks.
 
+**Status: core slice implemented** (opt-in fail-closed scrypt operator
+authentication, bounded sessions, login rate limiting, CSRF protection, HTTP
+security headers, credential-free durable JSONL audit log, read-only DNS SRV /
+Traefik advisory helper, and documented threat model; multi-user RBAC,
+restricted Docker socket controller, image signing/scanning pipelines, and
+off-host backup replication remain operational/future items; see
+[security-and-hostnames](security-and-hostnames.md) and
+[progress](progress.md#feature-13-hostnames-and-security-hardening)).
+
 Plan DNS SRV hostname discovery and optional Traefik integration separately;
 Traefik cannot route ordinary UDP by hostname alone. Also consider
 authentication, authorization, CSRF protection, secure sessions, transport

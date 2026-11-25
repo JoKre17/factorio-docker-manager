@@ -10,6 +10,15 @@ import { LifecycleController, OperationError, lifecycleFor } from './operations.
 import { buildServerNetworking, missingServerNetworking } from './networking.js';
 import { dataDirectoryFor, driftFor, ownershipFor, reviewToken } from './safety.js';
 import { readSaveInventory, SaveInventoryError, verifySaveInventoryUnchanged } from './saves.js';
+import {
+  AuditLog,
+  AuthManager,
+  classifyAuditEvent,
+  extractServerIdFromPath,
+  isSameOriginRequest,
+  resolveAuthConfig,
+  securityHeaders,
+} from './security.js';
 import { listUploads, stageUpload, uploadMaxBytes, UploadError, validUploadName } from './uploads.js';
 import { WorldGenError, worldGenLimits } from './worldgen.js';
 
@@ -127,6 +136,8 @@ export function createApp({
   operationsFilePath = join(dirname(stateFilePath), 'operations.json'),
   configTemplatesFilePath = join(dirname(stateFilePath), 'config-templates.json'),
   retentionFilePath = join(dirname(stateFilePath), 'retention-policies.json'),
+  auditFilePath = join(dirname(stateFilePath), 'audit.jsonl'),
+  auth = null,
   nowFn = () => new Date(),
   stopTimeoutSeconds = configuredStopTimeout(),
   requestMarginMs = 30000,
@@ -148,6 +159,9 @@ export function createApp({
   statfsFn,
   utimesFn,
 } = {}) {
+  const authConfig = resolveAuthConfig(process.env, auth);
+  const authManager = new AuthManager(authConfig, { nowFn });
+  const auditLog = new AuditLog(auditFilePath, { nowFn });
   const registrations = new RegistrationStore(stateFilePath);
   const configTemplates = new ConfigTemplateStore(configTemplatesFilePath);
   const retentionPolicies = new RetentionPolicyStore(retentionFilePath);
@@ -187,7 +201,277 @@ export function createApp({
     restoreProfile: (server) => inspectUpstreamRestoreProfile(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
     worldGenLimits: worldGenLimitOverrides, worldGenHooks, statfsFn,
   });
-  return createServer(async (request, response) => {
+  const server = createServer(async (request, response) => {
+    const rawUrl = request.url ?? '';
+    const queryIndex = rawUrl.indexOf('?');
+    const pathname = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
+    const isApi = pathname.startsWith('/api/');
+    const isHtml = pathname === '/' && request.method === 'GET';
+    const baseHeaders = securityHeaders({ isApi, isHtml });
+    const originalWriteHead = response.writeHead.bind(response);
+    response.writeHead = (statusCode, statusMessage, headersArg) => {
+      let message = statusMessage;
+      let headers = headersArg;
+      if (statusMessage && typeof statusMessage === 'object') {
+        headers = statusMessage;
+        message = undefined;
+      }
+      const merged = { ...baseHeaders, ...(headers ?? {}) };
+      return message === undefined
+        ? originalWriteHead(statusCode, merged)
+        : originalWriteHead(statusCode, message, merged);
+    };
+
+    if (pathname === '/api/auth/status') {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      const session = authManager.getSession(request);
+      json(response, 200, {
+        enabled: authManager.enabled,
+        authenticated: authManager.enabled ? Boolean(session) : false,
+        csrfToken: session ? session.csrfToken : null,
+        warning: authManager.enabled
+          ? null
+          : 'Operator authentication is disabled (unauthenticated local mode). Restrict access to loopback or a trusted private network.',
+      });
+      return;
+    }
+
+    if (pathname === '/api/auth/login') {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (!authManager.enabled) {
+        request.resume();
+        json(response, 400, { error: 'Operator authentication is not enabled.' });
+        return;
+      }
+      if (!isSameOriginRequest(request)) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        auditLog.record({
+          event: 'auth.csrf_rejected',
+          actor: 'anonymous',
+          method: 'POST',
+          path: '/api/auth/login',
+          status: 403,
+        });
+        json(response, 403, { error: 'Cross-origin login requests are not accepted.' }, headers);
+        return;
+      }
+      if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        json(response, 400, { error: 'Login requests must be JSON.' }, headers);
+        return;
+      }
+      const remoteIp = request.socket?.remoteAddress || 'unknown';
+      const rate = authManager.checkLoginRateLimit(remoteIp);
+      if (!rate.allowed) {
+        const headers = {
+          'Retry-After': String(rate.retryAfterSeconds),
+          ...(request.complete ? {} : { Connection: 'close' }),
+        };
+        request.resume();
+        auditLog.record({
+          event: 'auth.login.rate_limited',
+          actor: 'anonymous',
+          method: 'POST',
+          path: '/api/auth/login',
+          status: 429,
+          detail: `Rate limited (${rate.scope}).`,
+        });
+        json(response, 429, { error: 'Too many failed login attempts; retry later.' }, headers);
+        return;
+      }
+      try {
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 2048) {
+            const headers = request.complete ? {} : { Connection: 'close' };
+            request.resume();
+            json(response, 413, { error: 'Login request body is too large.' }, headers);
+            return;
+          }
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.password !== 'string') {
+          json(response, 400, { error: 'Login requires a JSON object with a "password" string.' });
+          return;
+        }
+        if (!authManager.verifyCredentials(body.password)) {
+          authManager.recordLoginFailure(remoteIp);
+          auditLog.record({
+            event: 'auth.login.failed',
+            actor: 'anonymous',
+            method: 'POST',
+            path: '/api/auth/login',
+            status: 401,
+          });
+          json(response, 401, { error: 'Invalid credentials.' });
+          return;
+        }
+        authManager.clearIpFailures(remoteIp);
+        const { rawToken, session } = authManager.createSession();
+        auditLog.record({
+          event: 'auth.login.succeeded',
+          actor: `session:${session.fingerprint}`,
+          method: 'POST',
+          path: '/api/auth/login',
+          status: 200,
+        });
+        json(response, 200, {
+          authenticated: true,
+          csrfToken: session.csrfToken,
+        }, { 'Set-Cookie': authManager.sessionCookieHeader(rawToken, request) });
+      } catch (error) {
+        console.error('Login failed:', error.message);
+        if (!response.destroyed) json(response, 500, { error: 'Login failed.' });
+      }
+      return;
+    }
+
+    if (pathname === '/api/auth/logout') {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (!isSameOriginRequest(request)) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        auditLog.record({
+          event: 'auth.csrf_rejected',
+          actor: 'anonymous',
+          method: 'POST',
+          path: '/api/auth/logout',
+          status: 403,
+        });
+        json(response, 403, { error: 'Cross-origin logout requests are not accepted.' }, headers);
+        return;
+      }
+      request.resume();
+      if (!authManager.enabled) {
+        json(response, 200, { authenticated: false });
+        return;
+      }
+      const session = authManager.getSession(request);
+      if (session) {
+        if (!authManager.verifyCsrfToken(request, session)) {
+          auditLog.record({
+            event: 'auth.csrf_rejected',
+            actor: `session:${session.fingerprint}`,
+            method: 'POST',
+            path: '/api/auth/logout',
+            status: 403,
+          });
+          json(response, 403, { error: 'Missing or invalid CSRF token.' });
+          return;
+        }
+        authManager.destroySession(session);
+        auditLog.record({
+          event: 'auth.logout',
+          actor: `session:${session.fingerprint}`,
+          method: 'POST',
+          path: '/api/auth/logout',
+          status: 200,
+        });
+      }
+      json(response, 200, { authenticated: false }, { 'Set-Cookie': authManager.clearCookieHeader(request) });
+      return;
+    }
+
+    let activeSession = null;
+    if (isApi) {
+      if (authManager.enabled) {
+        activeSession = authManager.getSession(request);
+        if (!activeSession) {
+          const headers = request.complete ? {} : { Connection: 'close' };
+          request.resume();
+          json(response, 401, { error: 'Authentication required.' }, headers);
+          return;
+        }
+      }
+      const isMutating = ['POST', 'PUT', 'DELETE', 'PATCH'].includes(request.method);
+      if (isMutating) {
+        const actor = activeSession ? `session:${activeSession.fingerprint}` : 'unauthenticated-local';
+        if (!isSameOriginRequest(request)) {
+          const headers = request.complete ? {} : { Connection: 'close' };
+          request.resume();
+          auditLog.record({
+            event: 'auth.csrf_rejected',
+            actor,
+            method: request.method,
+            path: pathname,
+            status: 403,
+            serverId: extractServerIdFromPath(pathname),
+          });
+          json(response, 403, { error: 'Cross-origin requests are not accepted.' }, headers);
+          return;
+        }
+        if (authManager.enabled && !authManager.verifyCsrfToken(request, activeSession)) {
+          const headers = request.complete ? {} : { Connection: 'close' };
+          request.resume();
+          auditLog.record({
+            event: 'auth.csrf_rejected',
+            actor,
+            method: request.method,
+            path: pathname,
+            status: 403,
+            serverId: extractServerIdFromPath(pathname),
+          });
+          json(response, 403, { error: 'Missing or invalid CSRF token.' }, headers);
+          return;
+        }
+        response.once('finish', () => {
+          auditLog.record({
+            event: classifyAuditEvent(request.method, pathname),
+            actor,
+            method: request.method,
+            path: pathname,
+            status: response.statusCode,
+            serverId: extractServerIdFromPath(pathname),
+          });
+        });
+      }
+    }
+
+    if (pathname === '/api/audit') {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      let limit = 50;
+      if (queryIndex !== -1) {
+        const params = new URLSearchParams(rawUrl.slice(queryIndex + 1));
+        const limitParam = params.get('limit');
+        if (limitParam !== null) {
+          if (!/^\d+$/.test(limitParam)) {
+            json(response, 400, { error: 'Audit limit must be a positive integer.' });
+            return;
+          }
+          limit = Number(limitParam);
+        }
+      }
+      try {
+        json(response, 200, await auditLog.readRecent(limit));
+      } catch (error) {
+        console.error('Audit log read failed:', error.message);
+        json(response, 503, { error: 'Audit log could not be read.' });
+      }
+      return;
+    }
+
     const selectionPreview = /^\/api\/servers\/([a-f0-9]{64})\/uploads\/([a-f0-9-]{36})\/selection-preview$/.exec(request.url ?? '');
     const selectionReview = /^\/api\/servers\/([a-f0-9]{64})\/selection-review$/.exec(request.url ?? '');
     if (selectionPreview || selectionReview) {
@@ -1006,4 +1290,6 @@ export function createApp({
     response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     response.end('Not found\n');
   });
+  server.auditLog = auditLog;
+  return server;
 }

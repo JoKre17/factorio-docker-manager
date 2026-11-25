@@ -50,12 +50,15 @@
   below). Restore and rollback never start a server automatically.
 - Staged uploads and deterministic fixed-name next-start selection are
   implemented for the scoped supported profile; latest-mode selection remains
-  blocked. Isolated world creation (feature 9) and configuration templates with
+  blocked. Isolated world creation (feature 9), configuration templates with
   per-server overrides, redacted previews, protected-backup apply, and explicit
-  rollback (feature 10) are implemented. The manager does not create Factorio
-  servers; secret-field editing remains blocked pending protected secret
-  storage. Discovery and
-  adoption are separate operations. Authentication is not implemented.
+  rollback (feature 10), backup retention (feature 11), multi-server networking
+  (feature 12), and the core security hardening + hostname planning slice
+  (feature 13) are implemented. The manager does not create Factorio servers;
+  secret-field editing remains blocked pending protected secret storage.
+  Discovery and adoption are separate operations. Operator authentication is
+  opt-in (unauthenticated local loopback mode by default, with fail-closed
+  `AUTH_REQUIRED=true` support).
 - Single-instance assumption: the per-server locks, the global backup lock and
   the operation journal are in-process and assume exactly one active manager
   per state/data root. They are not cross-process locks; a second manager (or
@@ -530,8 +533,62 @@ two-server workflows and locks, and fail-closed conflict enforcement.
 Known limitations: host processes outside Docker are not inspected for port
 conflicts; external reachability and NAT/firewall forwarding are not tested;
 host-network environment changes are shown live in `networking` rather than
-stored in the credential-free registration drift snapshot; DNS SRV and Traefik
-integration remain deferred to feature 13.
+stored in the credential-free registration drift snapshot.
+
+## Feature 13: hostnames and security hardening
+
+**Core slice implemented** in `src/security.js`, `src/server.js`,
+`src/networking.js`, `public/index.html`, and `docs/security-and-hostnames.md`.
+
+- **Opt-in operator authentication & fail-closed configuration**: supports
+  `AUTH_PASSWORD_HASH` (`scrypt$<saltHex>$<keyHex>`) or owner-only
+  (`0600`/`0400`) regular-file `AUTH_PASSWORD_FILE`, verified with `scryptSync`
+  and `timingSafeEqual`. Fails closed at startup if `AUTH_REQUIRED=true` without
+  valid credentials, if both hash and file are set, if file permissions are
+  loose/symlinked, or if the hash is malformed. Default loopback dev/test mode
+  keeps `auth.enabled: false` and displays a clear unauthenticated-mode banner
+  in the dashboard.
+- **Sessions, rate limiting & CSRF**: bounded in-memory session table (max 100
+  sessions, 30 min idle / 12 h absolute TTL, injectable `nowFn`), `fdm_session`
+  cookie (`HttpOnly; SameSite=Strict; Path=/`, plus `Secure` when
+  `COOKIE_SECURE=true` or TLS), bounded per-IP and global failed-login rate
+  limiting (`429` + `Retry-After`), `GET /api/auth/status`, `POST /api/auth/login`,
+  and `POST /api/auth/logout`. When auth is enabled, `GET /healthz`, `GET /`,
+  `GET /api/auth/status`, and `POST /api/auth/login` remain public while all
+  other `/api/*` routes require a valid session (`401`). All mutating `/api/*`
+  requests enforce same-origin `Origin`/`Sec-Fetch-Site` checks and (when auth
+  is enabled) per-session `X-CSRF-Token` verification (`403`).
+- **HTTP security headers**: all responses set `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`,
+  and `Content-Security-Policy` (HTML-compatible for `/`, `default-src 'none'`
+  for API/other); all `/api/*` responses set `Cache-Control: no-store`.
+- **Credential-free durable audit log**: append-only `audit.jsonl` beside
+  `STATE_FILE` (mode `0600`, 2 MiB single-generation rotation) recording auth
+  events and mutating management requests with truncated session fingerprints
+  (never raw passwords, hashes, cookies, or CSRF tokens), exposed via bounded
+  `GET /api/audit` and a dashboard audit panel.
+- **Hostname planning & threat model**: `buildHostnameAdvisory()` in
+  `src/networking.js` and the dashboard display read-only DNS SRV
+  (`_factorio._udp.<hostname>`) planning examples and Traefik UDP constraints;
+  `docs/security-and-hostnames.md` documents the complete threat model and
+  operational limits.
+
+Validation: `node --check` passed on all new/modified JS modules;
+`git diff --check` passed; `npm test` passed with 115 passing tests, 0 failures,
+and 2 skips (opt-in real-Docker lifecycle test not configured; device-node
+creation unavailable), including 4 new tests in `test/security.test.js` covering
+scrypt hashing/fail-closed config, authenticated sessions/cookies/CSRF/security
+headers/logout/audit log redaction and mode `0600`, login rate limiting (`429`),
+and DNS SRV/Traefik advisories. All existing tests passed unchanged with auth
+disabled.
+
+Known limitations: single-operator password model (no multi-user RBAC);
+in-memory sessions and in-process rate limiter reset on manager restart; HTML
+CSP permits `'unsafe-inline'` for the single-file dashboard; same-disk
+`audit.jsonl` is not tamper-evident against host-root compromise; TLS
+termination, restricted Docker socket proxies, image scanning/signing, and
+off-host backup replication remain external operational responsibilities (see
+[security-and-hostnames](security-and-hostnames.md)).
 
 ## Next milestone
 

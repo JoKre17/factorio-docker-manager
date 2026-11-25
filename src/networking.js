@@ -540,6 +540,27 @@ function evaluateRconPrivacy(profile) {
   };
 }
 
+export function buildHostnameAdvisory(profile) {
+  const gameEndpoints = [
+    ...(profile.published ?? []).filter((ep) => ep.role === 'game' && ep.protocol === 'udp' && ep.hostPort !== null),
+    ...(profile.configured ?? []).filter((ep) => ep.role === 'game' && ep.protocol === 'udp' && ep.hostPort !== null),
+  ];
+  const gameUdpPort = gameEndpoints[0]?.hostPort ?? null;
+  const declared = profile.advertised?.endpoints?.[0]?.address ?? null;
+  const parsedDeclared = declared ? parseBindValue(declared) : { host: '', port: null };
+  const sampleHost = parsedDeclared.host || '<server-hostname>';
+  const effectivePort = parsedDeclared.port ?? gameUdpPort;
+
+  return {
+    gameUdpPort: effectivePort,
+    dnsSrvExample: effectivePort !== null
+      ? `_factorio._udp.${sampleHost} IN SRV 0 5 ${effectivePort} <target-host>.`
+      : null,
+    traefikNote: 'Traefik cannot route ordinary UDP traffic by DNS hostname alone (Factorio UDP has no Host/SNI header). Use Traefik only for HTTPS termination to the manager UI/API, and assign each Factorio server a dedicated host UDP port or dedicated Traefik UDP entrypoint.',
+    reachability: 'unverified',
+  };
+}
+
 export function buildServerNetworking(server, containers = [], networkProfiles = new Map()) {
   const existing = networkProfiles instanceof Map ? networkProfiles.get(server.id) : null;
   const profile = existing ?? extractContainerNetworking({
