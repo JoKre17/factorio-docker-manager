@@ -231,6 +231,13 @@ existing worlds untouched. Document image/version and resource requirements.
 
 **Prerequisites:** 2, 5 and 6.
 
+**Status: implemented** (complete templates, per-server overrides, redacted
+previews, exact version enforcement, live-secret/identity/player-list
+preservation, protected-backup apply, and explicit rollback; secret-field
+editing remains blocked pending protected secret storage; see
+[progress](progress.md#feature-10-configuration-templates-and-overrides) and
+[development](development.md#configuration-templates-and-overrides)).
+
 Import complete version-compatible templates, merge per-server overrides,
 preview redacted changes and apply explicitly while stopped with a backup.
 Design protected secret storage before allowing secret editing; preserve

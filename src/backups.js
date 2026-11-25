@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { mkdir, open, opendir, rename, rmdir, statfs, unlink, utimes } from 'node:fs/promises';
 import { descriptorPath, mountId, openSaveMetadataDescriptor } from './saves.js';
 import { UploadError, validUploadName, validateUploadZip } from './uploads.js';
+import { renderConfigWithPreservedSecrets, supportedConfigFiles, validateOverrides } from './config-templates.js';
 
 const MiB = 1024 * 1024;
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
@@ -13,6 +14,18 @@ const manifestName = 'manifest.json';
 const smallModFiles = new Set(['mod-list.json', 'mod-settings.dat']);
 const rollbackSnapshot = Symbol('rollbackSnapshot');
 export const rollbackSnapshotSymbol = rollbackSnapshot;
+const configApplyPlan = Symbol('configApplyPlan');
+const allowedRecoveryDirectories = new Set(['saves', 'config', 'mods']);
+
+function recoveryDirectories(recovery) {
+  const dirs = recovery?.directories;
+  if (dirs === undefined) return ['saves', 'config', 'mods'];
+  if (!Array.isArray(dirs) || dirs.length === 0 || dirs.length > 3
+    || new Set(dirs).size !== dirs.length || dirs.some((name) => !allowedRecoveryDirectories.has(name))) {
+    return null;
+  }
+  return dirs;
+}
 
 export const backupLimits = {
   maxBytes: 16 * 1024 * 1024 * 1024,
@@ -986,7 +999,8 @@ export class BackupStore {
         config: protectedBackup.manifest.config.files,
         mods: protectedBackup.manifest.mods.files,
       };
-      const names = ['saves', 'config', 'mods'];
+      const names = recoveryDirectories(recovery);
+      if (!names) throw fail('The rollback recovery directory list is invalid.');
       for (const name of names) {
         const current = await openDir(data, name, { mount, optional: true });
         live.push(current);
@@ -1001,7 +1015,7 @@ export class BackupStore {
         const expected = recovery.original[index];
         const current = live[index];
         const saved = originals[index];
-        if (!current && !saved) throw fail(`Rollback state for ${['saves', 'config', 'mods'][index]} is missing; no data was changed.`);
+        if (!current && !saved) throw fail(`Rollback state for ${name} is missing; no data was changed.`);
         const currentId = current ? await directoryIdentity(current) : null;
         const savedId = saved ? await directoryIdentity(saved) : null;
         const allowedCurrent = currentId === null || currentId === expected || currentId === recovery.staged[index];
@@ -1263,13 +1277,14 @@ export class BackupStore {
       throw fail('The confirmed rollback preview is missing its state snapshot.');
     }
     const recovery = restoreOperation.recovery;
+    const names = recoveryDirectories(recovery);
+    if (!names) throw fail('The rollback recovery directory list is invalid.');
     const root = await openDir(null, view);
     const handles = [root];
     let mount;
     let data;
     let originalDir;
     let replacedDir;
-    const names = ['saves', 'config', 'mods'];
     let changed = false;
     try {
       mount = await mountId(root);
@@ -1629,6 +1644,332 @@ export class BackupStore {
       throw result;
     } finally {
       await closeAll(handles);
+    }
+  }
+
+  async #configApplyInputs({ view, child, serverId, targetFile, template, overrides, imageId, factorioVersion, profileFingerprint }) {
+    if (!supportedConfigFiles.includes(targetFile)) {
+      throw fail(`Unsupported target config file "${targetFile}".`);
+    }
+    const validOverrides = validateOverrides(overrides);
+    const root = await openDir(null, view);
+    const handles = [root];
+    try {
+      const rootStat = await root.stat();
+      if (rootStat.uid !== process.geteuid() || (rootStat.mode & 0o077)) {
+        throw fail('The dedicated data view permissions changed; configuration update was blocked.');
+      }
+      const mount = await mountId(root);
+      const data = await openDir(root, child, { mount });
+      handles.push(data);
+      if ((await data.stat()).uid !== process.geteuid()) {
+        throw fail('The server data directory ownership changed; configuration update was blocked.');
+      }
+      const configDir = await openDir(data, 'config', { mount });
+      handles.push(configDir);
+      const liveConfigScan = await scan(configDir, 'live configuration', this.#limits.maxConfigFiles, mount);
+      if (liveConfigScan.entries.some((entry) => entry.size > this.#limits.smallFileBytes)) {
+        throw fail('A live configuration file exceeds the safe size limit; configuration update was blocked.');
+      }
+
+      const targetEntry = liveConfigScan.entries.find((entry) => entry.name === targetFile) ?? null;
+      let liveConfig = null;
+      let liveFileSha256 = null;
+      if (targetEntry) {
+        if (targetEntry.size > 256 * 1024) {
+          throw fail(`The live ${targetFile} exceeds the 256 KiB JSON config limit; configuration update was blocked.`);
+        }
+        const read = await copyFile(configDir, targetEntry, null, true, this.#hooks);
+        liveFileSha256 = read.sha256;
+        try {
+          liveConfig = JSON.parse(read.content.toString('utf8'));
+        } catch {
+          throw fail(`The live ${targetFile} is not valid JSON; configuration update was blocked.`);
+        }
+        if (!liveConfig || typeof liveConfig !== 'object' || Array.isArray(liveConfig)) {
+          throw fail(`The live ${targetFile} is not a JSON object; configuration update was blocked.`);
+        }
+      }
+
+      const rendered = renderConfigWithPreservedSecrets(template, validOverrides, liveConfig);
+      const renderedBytes = Buffer.byteLength(rendered.renderedText, 'utf8');
+      if (renderedBytes > this.#limits.smallFileBytes) {
+        throw fail(`The rendered ${targetFile} exceeds the safe size limit.`);
+      }
+
+      const preservedEntries = liveConfigScan.entries.filter((entry) => entry.name !== targetFile);
+      const stageBytes = preservedEntries.reduce((sum, entry) => sum + entry.size, 0) + renderedBytes;
+      if (!Number.isSafeInteger(stageBytes) || stageBytes > this.#limits.maxBytes) {
+        throw fail(`Configuration staging exceeds the ${this.#limits.maxBytes}-byte staging limit.`);
+      }
+      const space = await this.#statfs(descriptorPath(root));
+      const free = Number(space.bavail) * Number(space.bsize);
+      if (!Number.isFinite(free) || free < stageBytes + this.#limits.reserveBytes + MiB) {
+        throw fail(`Insufficient free space to stage configuration (${stageBytes} bytes plus the configured reserve are required).`);
+      }
+
+      const freshData = await openDir(root, child, { mount });
+      try {
+        if (!await sameDirectory(data, freshData)) {
+          throw fail('The server data directory changed during configuration preview.');
+        }
+        const freshConfig = await openDir(freshData, 'config', { mount });
+        try {
+          if (!await sameDirectory(configDir, freshConfig)
+            || (await scan(freshConfig, 'live configuration recheck', this.#limits.maxConfigFiles, mount)).signature !== liveConfigScan.signature) {
+            throw fail('The live configuration directory changed during configuration preview.');
+          }
+        } finally {
+          await freshConfig.close();
+        }
+      } finally {
+        await freshData.close();
+      }
+
+      const overridesSha256 = createHash('sha256').update(JSON.stringify(validOverrides), 'utf8').digest('hex');
+      const fingerprint = createHash('sha256').update(JSON.stringify({
+        serverId,
+        imageId,
+        factorioVersion,
+        profileFingerprint,
+        targetFile,
+        templateId: template.id,
+        templateSha256: template.contentSha256,
+        overridesSha256,
+        configSignature: liveConfigScan.signature,
+        liveFileSha256,
+        renderedSha256: rendered.renderedSha256,
+      })).digest('hex');
+
+      const notes = [
+        'Applying configuration requires a stopped server, creates a protected pre-change backup, and keeps the server stopped afterwards.',
+        'Server-specific identity (server-id.json), player lists (server-adminlist.json, server-banlist.json, server-whitelist.json), rconpw, and existing live secret fields are preserved untouched.',
+      ];
+      if (targetFile === 'map-gen-settings.json' || targetFile === 'map-settings.json') {
+        notes.push(`Changes to ${targetFile} affect newly generated worlds and do not retroactively modify existing saves.`);
+      } else {
+        notes.push('Changes to server-settings.json take effect on the next explicit server start.');
+      }
+
+      return {
+        root,
+        mount,
+        data,
+        configDir,
+        handles,
+        liveConfigScan,
+        preservedEntries,
+        targetEntry,
+        rendered,
+        renderedBytes,
+        stageBytes,
+        preservedConfigFiles: preservedEntries.map((entry) => entry.name),
+        notes,
+        fingerprint,
+      };
+    } catch (error) {
+      await closeAll(handles);
+      throw error;
+    }
+  }
+
+  async previewConfigApply(options) {
+    let input;
+    try {
+      input = await this.#configApplyInputs(options);
+      return {
+        targetFile: options.targetFile,
+        templateId: options.template.id,
+        templateName: options.template.name,
+        factorioVersion: options.template.factorioVersion,
+        fileExisted: Boolean(input.targetEntry),
+        changes: input.rendered.changes,
+        unchangedCount: input.rendered.unchangedCount,
+        hasChanges: input.rendered.hasChanges,
+        preservedSecretFields: input.rendered.preservedSecretFields,
+        preservedConfigFiles: input.preservedConfigFiles,
+        stageBytes: input.stageBytes,
+        notes: input.notes,
+        fingerprint: input.fingerprint,
+        [configApplyPlan]: {
+          renderedText: input.rendered.renderedText,
+          renderedSha256: input.rendered.renderedSha256,
+          configSignature: input.liveConfigScan.signature,
+        },
+      };
+    } catch (error) {
+      if (error.name === 'ConfigTemplateError') throw error;
+      throw describe(error);
+    } finally {
+      if (input) await closeAll(input.handles);
+    }
+  }
+
+  async applyConfig({
+    view, child, serverId, operationId, targetFile, template, overrides, imageId, factorioVersion, profileFingerprint,
+    expectedFingerprint, preChangeBackupId, recheck = async () => {}, onState = async () => {},
+  }) {
+    let input;
+    let tx;
+    const handles = [];
+    let swapped = false;
+    try {
+      input = await this.#configApplyInputs({
+        view, child, serverId, targetFile, template, overrides, imageId, factorioVersion, profileFingerprint,
+      });
+      if (input.fingerprint !== expectedFingerprint) {
+        throw fail('The live configuration, template or overrides changed after preview; no live data was changed.');
+      }
+      tx = await this.#restoreDirectory(view, serverId, operationId, input.mount);
+      handles.push(...tx.handles);
+      const stateRoot = tx.directory;
+      await mkdir(descriptorPath(stateRoot, 'stage'), { mode: 0o700 });
+      await mkdir(descriptorPath(stateRoot, 'original'), { mode: 0o700 });
+      await mkdir(descriptorPath(stateRoot, 'replaced'), { mode: 0o700 });
+      const stage = await openDir(stateRoot, 'stage', { mount: input.mount, privateDir: true });
+      const originalDir = await openDir(stateRoot, 'original', { mount: input.mount, privateDir: true });
+      handles.push(stage, originalDir);
+      await mkdir(descriptorPath(stage, 'config'), { mode: 0o700 });
+      const stagedConfig = await openDir(stage, 'config', { mount: input.mount, privateDir: true });
+      handles.push(stagedConfig);
+
+      await onState({ phase: 'staging', restoreOperationId: operationId, backupId: preChangeBackupId, preChangeBackupId });
+
+      const expectedStaged = [];
+      for (const entry of input.preservedEntries) {
+        const copied = await copyFile(input.configDir, entry, stagedConfig, false, this.#hooks);
+        expectedStaged.push({ name: copied.name, size: copied.size, sha256: copied.sha256 });
+      }
+      const renderedBuffer = Buffer.from(input.rendered.renderedText, 'utf8');
+      let writer;
+      try {
+        writer = await open(descriptorPath(stagedConfig, targetFile), createFlags, 0o600);
+        for (let written = 0; written < renderedBuffer.length;) {
+          written += (await writer.write(renderedBuffer, written, renderedBuffer.length - written)).bytesWritten;
+        }
+        await writer.sync();
+        await writer.close();
+        writer = undefined;
+      } finally {
+        await writer?.close().catch(() => {});
+      }
+      expectedStaged.push({
+        name: targetFile,
+        size: renderedBuffer.length,
+        sha256: input.rendered.renderedSha256,
+      });
+      expectedStaged.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+      for (const file of expectedStaged) {
+        await verifyCopy(stagedConfig, file, false);
+      }
+      await stagedConfig.sync();
+      await stage.sync();
+
+      const stagedScan = await scan(stagedConfig, 'staged configuration', this.#limits.maxConfigFiles, input.mount);
+      const stagedContentSig = contentSignature(stagedScan);
+
+      const fresh = await this.#configApplyInputs({
+        view, child, serverId, targetFile, template, overrides, imageId, factorioVersion, profileFingerprint,
+      });
+      try {
+        if (fresh.fingerprint !== expectedFingerprint) {
+          throw fail('The live configuration changed during staging; no live data was changed.');
+        }
+      } finally {
+        await closeAll(fresh.handles);
+      }
+      await recheck();
+
+      const liveIdentity = await directoryIdentity(input.configDir);
+      const stagedIdentity = await directoryIdentity(stagedConfig);
+      const liveContentSig = contentSignature(input.liveConfigScan);
+      const recovery = {
+        serverId,
+        restoreOperationId: operationId,
+        backupId: preChangeBackupId,
+        targetBackupId: preChangeBackupId,
+        child,
+        directories: ['config'],
+        original: [liveIdentity],
+        staged: [stagedIdentity],
+        originalSignature: [liveContentSig],
+        stagedSignature: [stagedContentSig],
+        state: 'staged',
+      };
+      await onState({ phase: 'staged', recovery });
+
+      await recheck();
+      const currentIdentity = await directoryIdentity(input.configDir);
+      const currentScan = await scan(input.configDir, 'live configuration', this.#limits.maxConfigFiles, input.mount);
+      if (currentIdentity !== liveIdentity || contentSignature(currentScan) !== liveContentSig) {
+        throw fail('The live configuration directory changed immediately before replacement; apply was stopped.');
+      }
+
+      await onState({ phase: 'moving-original-config', recovery: { ...recovery, state: 'moving-original-config' } });
+      await rename(descriptorPath(input.data, 'config'), descriptorPath(originalDir, 'config'));
+      swapped = true;
+      await Promise.all([input.data.sync(), originalDir.sync()]);
+      await this.#hooks?.afterRestoreRename?.('config', 'original-moved');
+
+      const moved = await openDir(originalDir, 'config', { mount: input.mount });
+      try {
+        if (await directoryIdentity(moved) !== liveIdentity
+          || contentSignature(await scan(moved, 'original configuration', this.#limits.maxConfigFiles, input.mount)) !== liveContentSig) {
+          throw fail('The original configuration directory changed while it was moved; recovery is required.', 'uncertain');
+        }
+      } finally {
+        await moved.close();
+      }
+
+      await recheck();
+      await onState({ phase: 'installing-config', recovery: { ...recovery, state: 'installing-config' } });
+      if (contentSignature(await scan(stagedConfig, 'staged configuration', this.#limits.maxConfigFiles, input.mount)) !== stagedContentSig) {
+        throw fail('The staged configuration directory changed before installation; recovery is required.', 'uncertain');
+      }
+      await rename(descriptorPath(stage, 'config'), descriptorPath(input.data, 'config'));
+      await Promise.all([input.data.sync(), stage.sync()]);
+      await this.#hooks?.afterRestoreRename?.('config', 'replacement-installed');
+
+      const installed = await openDir(input.data, 'config', { mount: input.mount, privateDir: true });
+      try {
+        const installedScan = await scan(installed, 'installed configuration', this.#limits.maxConfigFiles, input.mount);
+        if (await directoryIdentity(installed) !== stagedIdentity || contentSignature(installedScan) !== stagedContentSig) {
+          throw fail('The installed configuration directory could not be verified after replacement; recovery is required.', 'uncertain');
+        }
+        for (const file of expectedStaged) {
+          await verifyCopy(installed, file, false);
+        }
+      } finally {
+        await installed.close();
+      }
+
+      await recheck();
+      await onState({ phase: 'config-applied', recovery: { ...recovery, state: 'applied' } });
+      await recheck();
+
+      return {
+        targetFile,
+        preChangeBackupId,
+        preservedSecretFields: input.rendered.preservedSecretFields,
+        preservedConfigFiles: input.preservedConfigFiles,
+        changeCount: input.rendered.changes.length,
+        recovery,
+      };
+    } catch (error) {
+      if (error.name === 'ConfigTemplateError') throw error;
+      const result = describe(error);
+      if (swapped && result.outcome === 'failed') {
+        result.outcome = 'uncertain';
+        result.message += ' The configuration directory may already have been moved; originals and staged data are preserved for explicit rollback.';
+      } else if (tx && !swapped && result.outcome === 'failed') {
+        result.message += ' Incomplete staging was preserved under .manager/restores and is not live data.';
+      }
+      throw result;
+    } finally {
+      await closeAll(handles);
+      if (input) await closeAll(input.handles);
+      await closeAll(tx?.handles ?? []);
     }
   }
 }

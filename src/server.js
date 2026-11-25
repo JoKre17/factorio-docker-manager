@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { discoverInventory, inspectSaveFolderConfiguration, inspectUpstreamRestoreProfile, readContainerLogs } from './docker.js';
 import { BackupError, BackupStore, backupLimits } from './backups.js';
+import { ConfigTemplateError, ConfigTemplateStore } from './config-templates.js';
 import { RegistrationError, RegistrationStore } from './registrations.js';
 import { LifecycleController, OperationError, lifecycleFor } from './operations.js';
 import { dataDirectoryFor, driftFor, ownershipFor, reviewToken } from './safety.js';
@@ -118,6 +119,7 @@ export function createApp({
   selfId = process.env.HOSTNAME,
   readMountInfo,
   operationsFilePath = join(dirname(stateFilePath), 'operations.json'),
+  configTemplatesFilePath = join(dirname(stateFilePath), 'config-templates.json'),
   stopTimeoutSeconds = configuredStopTimeout(),
   requestMarginMs = 30000,
   settleMs = 2000,
@@ -139,6 +141,7 @@ export function createApp({
   utimesFn,
 } = {}) {
   const registrations = new RegistrationStore(stateFilePath);
+  const configTemplates = new ConfigTemplateStore(configTemplatesFilePath);
   let activeLogs = 0;
   let activeSaves = 0;
   let activeBackupLists = 0;
@@ -169,7 +172,8 @@ export function createApp({
   }
   const lifecycle = new LifecycleController({
     socketPath: dockerSocketPath, journalPath: operationsFilePath, evaluate, stopTimeoutSeconds, requestMarginMs, settleMs,
-    backups, configuration: (server) => inspectSaveFolderConfiguration(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
+    backups, configTemplates,
+    configuration: (server) => inspectSaveFolderConfiguration(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
     restoreProfile: (server) => inspectUpstreamRestoreProfile(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
     worldGenLimits: worldGenLimitOverrides, worldGenHooks, statfsFn,
   });
@@ -368,7 +372,175 @@ export function createApp({
       return;
     }
 
-    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|acknowledge)$/.exec(request.url ?? '');
+    if (request.url === '/api/config/templates') {
+      if (request.method === 'GET') {
+        try {
+          json(response, 200, { templates: await configTemplates.listTemplates() });
+        } catch (error) {
+          const known = error instanceof ConfigTemplateError;
+          if (!known) console.error('Template listing failed:', error.message);
+          json(response, known ? error.statusCode : 503, { error: known ? error.message : 'Templates could not be listed.' });
+        }
+        return;
+      }
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'GET, POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        const origin = request.headers.origin;
+        if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+          throw new ConfigTemplateError('Cross-origin template requests are not accepted.', 403);
+        }
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new ConfigTemplateError('Template import requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 320 * 1024) throw new ConfigTemplateError('Template import request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ConfigTemplateError('Template import requires a JSON object body.', 400);
+        }
+        const template = await configTemplates.importTemplate(body);
+        json(response, 201, { template });
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof ConfigTemplateError;
+        if (!known) console.error('Template import failed:', error.message);
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Template could not be imported.',
+        }, headers);
+      }
+      return;
+    }
+
+    const templateDelete = /^\/api\/config\/templates\/([a-f0-9-]{36})$/.exec(request.url ?? '');
+    if (templateDelete) {
+      if (request.method !== 'DELETE') {
+        response.writeHead(405, { Allow: 'DELETE', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        const origin = request.headers.origin;
+        if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+          throw new ConfigTemplateError('Cross-origin template deletion requests are not accepted.', 403);
+        }
+        json(response, 200, await configTemplates.deleteTemplate(templateDelete[1]));
+      } catch (error) {
+        const known = error instanceof ConfigTemplateError;
+        if (!known) console.error('Template deletion failed:', error.message);
+        json(response, known ? error.statusCode : 503, { error: known ? error.message : 'Template could not be deleted.' });
+      }
+      return;
+    }
+
+    const serverOverrides = /^\/api\/servers\/([a-f0-9]{64})\/config\/overrides$/.exec(request.url ?? '');
+    if (serverOverrides) {
+      if (!['GET', 'PUT'].includes(request.method)) {
+        response.writeHead(405, { Allow: 'GET, PUT', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        const stored = await registrations.list();
+        if (!stored.some((item) => item.id === serverOverrides[1])) {
+          throw new ConfigTemplateError('Only explicitly adopted servers have configuration overrides.', 404);
+        }
+        if (request.method === 'GET') {
+          json(response, 200, { overrides: await configTemplates.getServerOverrides(serverOverrides[1]) });
+          return;
+        }
+        const origin = request.headers.origin;
+        if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+          throw new ConfigTemplateError('Cross-origin override requests are not accepted.', 403);
+        }
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new ConfigTemplateError('Override requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 80 * 1024) throw new ConfigTemplateError('Override request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ConfigTemplateError('Override request requires a JSON object body.', 400);
+        }
+        const override = await configTemplates.setServerOverrides(serverOverrides[1], body);
+        json(response, 200, { override });
+      } catch (error) {
+        const headers = request.method === 'PUT' && !request.complete ? { Connection: 'close' } : {};
+        if (request.method === 'PUT') request.resume();
+        const known = error instanceof ConfigTemplateError || error instanceof RegistrationError;
+        if (!known) console.error('Server overrides failed:', error.message);
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Server overrides could not be accessed.',
+        }, headers);
+      }
+      return;
+    }
+
+    const configPreview = /^\/api\/servers\/([a-f0-9]{64})\/config\/preview$/.exec(request.url ?? '');
+    if (configPreview) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeRecoveryPreviews >= 1) {
+        request.resume();
+        json(response, 503, { error: 'Another recovery or configuration preview is running; retry shortly.' });
+        return;
+      }
+      activeRecoveryPreviews++;
+      try {
+        const origin = request.headers.origin;
+        if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+          throw new ConfigTemplateError('Cross-origin configuration previews are not accepted.', 403);
+        }
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new ConfigTemplateError('Configuration previews must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 80 * 1024) throw new ConfigTemplateError('Configuration preview body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ConfigTemplateError('Configuration preview requires a JSON object body.', 400);
+        }
+        json(response, 200, await lifecycle.previewConfigApply(configPreview[1], body));
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof OperationError || error instanceof BackupError || error instanceof ConfigTemplateError;
+        if (!known) console.error('Configuration preview failed:', error.message);
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Configuration preview is unavailable; no data was changed.',
+        }, headers);
+      } finally {
+        activeRecoveryPreviews--;
+      }
+      return;
+    }
+
+    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|apply-config|acknowledge)$/.exec(request.url ?? '');
     if (operation) {
       if (request.method !== 'POST') {
         response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
@@ -383,7 +555,7 @@ export function createApp({
         if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
           throw new OperationError('Lifecycle requests must be JSON.', 400);
         }
-        const bodyLimit = operation[2] === 'generate' ? 544 * 1024 : 2048;
+        const bodyLimit = operation[2] === 'generate' ? 544 * 1024 : operation[2] === 'apply-config' ? 80 * 1024 : 2048;
         const chunks = [];
         let size = 0;
         for await (const chunk of request) {
@@ -405,7 +577,7 @@ export function createApp({
         const headers = !request.complete ? { Connection: 'close' } : {};
         request.resume();
         const known = error instanceof OperationError || error instanceof RegistrationError
-          || error instanceof BackupError || error instanceof WorldGenError;
+          || error instanceof BackupError || error instanceof WorldGenError || error instanceof ConfigTemplateError;
         if (!known) console.error('Lifecycle request failed:', error.message);
         if (!response.destroyed) json(response, known ? error.statusCode : 503, {
           error: known ? error.message : 'Docker inspection failed; no operation was started.',

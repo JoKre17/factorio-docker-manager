@@ -78,6 +78,23 @@ into staging rather than bind-mounted live. Validated generated archives are
 staged into `.manager/uploads/<server-id>/<uuid>/` so activation stays a
 separate confirmed feature 8 operation with protected backup and rollback.
 
+Configuration templates and overrides decisions (implemented): templates must be
+complete JSON objects for `server-settings.json`, `map-gen-settings.json`, or
+`map-settings.json` and declare an exact `factorioVersion` (plus optional
+`imageId`); missing/unknown or mismatched server versions fail closed. Because
+protected secret storage is not yet designed, secret-field editing is blocked
+in plain templates (non-empty values rejected on import) and in per-server
+overrides (any secret key rejected, including `""` or `null`). Existing live
+secret fields (`game_password`, `username`, `password`, `token`, `rcon*`, and
+matching secret/credential keys) are preserved verbatim when writing the merged
+file, and are always redacted in previews, responses, and journals. Server
+identity (`server-id.json`), player lists (`server-adminlist.json`,
+`server-banlist.json`, `server-whitelist.json`), and `rconpw` are never
+editable via templates and are copied verbatim during staged `config/`
+replacement. Application requires a stopped server, a current preview bound to
+live `config/`, a verified protected pre-change backup, and reuses the durable
+staged replacement and explicit rollback machinery without starting the server.
+
 These are intended design decisions, not claims that the features exist.
 Detailed design choices such as a future controller boundary, backup retention
 defaults and secret storage remain open.

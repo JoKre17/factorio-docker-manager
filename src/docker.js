@@ -206,8 +206,10 @@ export async function inspectUpstreamRestoreProfile(socketPath, server, { requir
     .update(JSON.stringify({ values: [...values].sort(([a], [b]) => a.localeCompare(b)),
       entrypoint: config.Entrypoint, command: config.Cmd }))
     .digest('hex');
+  const serverSettingsFile = values.get('SERVER_SETTINGS_FILE') || '/factorio/config/server-settings.json';
   return {
     fingerprint,
+    serverSettingsFile,
     loadingMode: {
       selection: loadLatest ? 'latest-save' : 'fixed-save-name',
       loadLatestSave: loadLatest,

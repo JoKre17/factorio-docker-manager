@@ -3,12 +3,14 @@ import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { controlContainer } from './docker.js';
 import { BackupError, newBackupId, rollbackSnapshotSymbol } from './backups.js';
+import { assertVersionCompatible, ConfigTemplateError, validateOverrides } from './config-templates.js';
 import { controlToken, dataDirectoryFor, hostDataRootFor } from './safety.js';
 import { generateIsolatedWorld, validateWorldGenRequest, WorldGenError, worldGenLimits } from './worldgen.js';
 
 const actions = ['start', 'stop', 'restart'];
-const journalActions = [...actions, 'backup', 'restore', 'rollback', 'select', 'generate'];
-const disruptive = new Set(['stop', 'restart', 'restore', 'rollback', 'select']);
+const journalActions = [...actions, 'backup', 'restore', 'rollback', 'select', 'generate', 'apply-config'];
+const disruptive = new Set(['stop', 'restart', 'restore', 'rollback', 'select', 'apply-config']);
+const rollbackableActions = new Set(['restore', 'select', 'apply-config']);
 const statuses = ['running', 'succeeded', 'failed', 'uncertain', 'interrupted'];
 const configFields = ['id', 'name', 'image', 'imageId', 'version', 'restartPolicy', 'restartRetries', 'networkMode',
   'mounts', 'portBindings', 'mappingFingerprint'];
@@ -20,12 +22,12 @@ const restoreToken = (server, registration, ownership, action, target, fingerpri
   })).digest('hex');
 const rollbackRecord = (id, operations, restoreOperationId) => {
   const record = operations[id];
-  if (record?.id === restoreOperationId && ['restore', 'select'].includes(record.action)) return { ...record, action: 'restore' };
+  if (record?.id === restoreOperationId && rollbackableActions.has(record.action)) return { ...record, action: 'restore' };
   if (record?.action === 'rollback' && record.rollbackOf === restoreOperationId && record.recovery) {
     return { ...record, id: restoreOperationId, action: 'restore' };
   }
   const historical = record?.recoveryHistory?.[restoreOperationId];
-  if (['restore', 'select'].includes(historical?.action) && historical.recovery) return { ...historical, action: 'restore' };
+  if (rollbackableActions.has(historical?.action) && historical.recovery) return { ...historical, action: 'restore' };
   return null;
 };
 
@@ -98,7 +100,7 @@ class Journal {
 
 // Results that may hide data-loss risk or an unrecorded outcome must be acknowledged before any further action.
 function blocking(record) {
-  if (record && ['restore', 'rollback', 'select'].includes(record.action) && record.recovery && record.status !== 'succeeded') {
+  if (record && (rollbackableActions.has(record.action) || record.action === 'rollback') && record.recovery && record.status !== 'succeeded') {
     return true;
   }
   return Boolean(record && !record.acknowledged
@@ -169,6 +171,7 @@ export class LifecycleController {
   #active = new Set();
   #latest = new Map();
   #backups;
+  #configTemplates;
   #configuration;
   #restoreProfile;
   #worldGenLimits;
@@ -177,9 +180,10 @@ export class LifecycleController {
   #dataMutationId = null;
 
   constructor({ socketPath, journalPath, evaluate, stopTimeoutSeconds = 60, requestMarginMs = 30000, settleMs = 2000,
-    backups = null, configuration = async () => null, restoreProfile = async () => null,
+    backups = null, configTemplates = null, configuration = async () => null, restoreProfile = async () => null,
     worldGenLimits: wgLimits = worldGenLimits, worldGenHooks = null, statfsFn } = {}) {
     this.#backups = backups;
+    this.#configTemplates = configTemplates;
     this.#configuration = configuration;
     this.#restoreProfile = restoreProfile;
     this.#worldGenLimits = { ...worldGenLimits, ...wgLimits };
@@ -201,9 +205,11 @@ export class LifecycleController {
           ? `The manager stopped or restarted during this backup. No recovery point was replaced, but an incomplete staging directory (incomplete-${record.backupId}) may remain and is not a usable backup. The server was not started.`
           : record.action === 'generate'
             ? 'The manager stopped or restarted during isolated world generation. No live server data was modified, but a disposable generation container or staging directory under .manager/worldgen may remain; inspect Docker and staging, then acknowledge.'
-            : ['restore', 'rollback', 'select'].includes(record.action)
-              ? 'The manager stopped during staged restore or rollback. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original directories are available.'
-              : 'The manager stopped or restarted during this operation, so its Docker outcome is unknown.' };
+            : record.action === 'apply-config'
+              ? 'The manager stopped or restarted while applying configuration. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original config directory is available.'
+              : ['restore', 'rollback', 'select'].includes(record.action)
+                ? 'The manager stopped during staged restore or rollback. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original directories are available.'
+                : 'The manager stopped or restarted during this operation, so its Docker outcome is unknown.' };
     }
     return record;
   }
@@ -214,11 +220,11 @@ export class LifecycleController {
     const { recoveryHistory, ...visible } = record;
     const rollbackRestoreIds = new Set(
       Object.values(recoveryHistory ?? {})
-        .filter((historical) => ['restore', 'select'].includes(historical?.action) && historical.recovery
+        .filter((historical) => rollbackableActions.has(historical?.action) && historical.recovery
           && typeof historical.id === 'string' && /^[a-f0-9-]{36}$/.test(historical.id))
         .map((historical) => historical.id),
     );
-    if (record.status !== 'running' && ['restore', 'select'].includes(record.action) && record.recovery
+    if (record.status !== 'running' && rollbackableActions.has(record.action) && record.recovery
       && typeof record.id === 'string' && /^[a-f0-9-]{36}$/.test(record.id)) rollbackRestoreIds.add(record.id);
     if (record.status !== 'running' && record.action === 'rollback' && record.recovery
       && typeof record.rollbackOf === 'string' && /^[a-f0-9-]{36}$/.test(record.rollbackOf)) rollbackRestoreIds.add(record.rollbackOf);
@@ -271,9 +277,9 @@ export class LifecycleController {
       throw new OperationError(`Confirm the ${action} explicitly; it interrupts connected players.`, 400);
     }
     if (this.#active.has(id)) throw new OperationError('Another operation is already running for this server.', 409);
-    const mutatesData = ['backup', 'restore', 'rollback', 'select', 'generate'].includes(action);
+    const mutatesData = ['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config'].includes(action);
     if (mutatesData && this.#dataMutationId) {
-      throw new OperationError('Another backup is already running; restore, rollback, selection and world generation are serialized with backups.', 409);
+      throw new OperationError('Another backup is already running; restore, rollback, selection, world generation and configuration apply are serialized with backups.', 409);
     }
     const lockOwner = mutatesData ? randomUUID() : null;
     if (lockOwner) this.#dataMutationId = lockOwner;
@@ -289,7 +295,7 @@ export class LifecycleController {
       const effectiveOperations = { ...operations, ...(currentOperation ? { [id]: currentOperation } : {}) };
       const rollbackTarget = action === 'rollback' ? rollbackRecord(id, effectiveOperations, requestBody.restoreOperationId) : null;
       const mayRollbackBlockedRestore = action === 'rollback' && rollbackTarget?.recovery
-        && ['restore', 'rollback', 'select'].includes(operations[id]?.action);
+        && (rollbackableActions.has(operations[id]?.action) || operations[id]?.action === 'rollback');
       if (blocked && !mayRollbackBlockedRestore) throw new OperationError(blocked, 409);
       if (action === 'rollback' && (!rollbackTarget || rollbackTarget.serverId !== id
         || rollbackTarget.status === 'running' || !rollbackTarget.recovery)) {
@@ -306,13 +312,20 @@ export class LifecycleController {
         record.previousSelection = currentOperation?.selection ? { ...currentOperation.selection } : null;
       }
       const recoveryHistory = { ...(currentOperation?.recoveryHistory ?? {}) };
-      if (['restore', 'select'].includes(currentOperation?.action) && currentOperation.recovery) {
+      if (rollbackableActions.has(currentOperation?.action) && currentOperation.recovery) {
         const restored = { ...currentOperation };
         delete restored.recoveryHistory;
         recoveryHistory[currentOperation.id] = restored;
       }
       if (Object.keys(recoveryHistory).length) record.recoveryHistory = recoveryHistory;
       if (action === 'backup') record.backupId = newBackupId();
+      if (action === 'apply-config') {
+        if (typeof requestBody.templateId !== 'string' || typeof requestBody.previewToken !== 'string') {
+          throw new OperationError('A current configuration preview and template ID are required.', 400);
+        }
+        record.backupId = newBackupId();
+        record.templateId = requestBody.templateId;
+      }
       let worldGenParams = null;
       if (action === 'generate') {
         worldGenParams = validateWorldGenRequest(requestBody);
@@ -366,6 +379,16 @@ export class LifecycleController {
           if (entry.token !== token) throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
           context = await this.#generateContext(evaluation, worldGenParams);
           record.message = 'Reinspected the stopped container; preparing isolated world generation.';
+        } else if (action === 'apply-config') {
+          context = await this.#configApplyContext(evaluation, requestBody);
+          const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+            action, `${context.template.targetFile}:${context.template.id}`, context.preview.fingerprint);
+          if (requestBody.previewToken !== context.preview.fingerprint || token !== expected) {
+            throw new OperationError('The configuration preview, live config or server state changed; preview again.', 409);
+          }
+          record.targetFile = context.template.targetFile;
+          record.templateName = context.template.name;
+          record.message = 'The configuration preview and stopped server were revalidated; creating a protected pre-change backup.';
         } else if (action === 'select') {
           context = await this.#selectionContext(evaluation, requestBody.uploadId);
           const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
@@ -526,11 +549,28 @@ export class LifecycleController {
     };
   }
 
+  async previewConfigApply(id, body = {}) {
+    if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.templateId !== 'string') {
+      throw new ConfigTemplateError('A valid templateId is required for configuration preview.', 400);
+    }
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) throw new OperationError('The adopted container is missing.', 404);
+    const blocked = previousBlock(await this.current(id));
+    if (blocked) throw new OperationError(blocked, 409);
+    const context = await this.#configApplyContext(evaluation, body);
+    return {
+      ...context.preview,
+      token: restoreToken(evaluation.server, evaluation.registration, evaluation.ownership, 'apply-config',
+        `${context.template.targetFile}:${context.template.id}`, context.preview.fingerprint),
+    };
+  }
+
   async #execute(id, action, record, before, context, lockOwner) {
     let outcome;
     try {
       if (action === 'backup') outcome = await this.#backup(id, record, before, context);
       else if (action === 'generate') outcome = await this.#generate(id, record, before, context);
+      else if (action === 'apply-config') outcome = await this.#applyConfig(id, record, before, context);
       else if (action === 'select') outcome = await this.#select(id, record, before, context);
       else if (action === 'restore') outcome = await this.#restore(id, record, before, context);
       else if (action === 'rollback') outcome = await this.#rollback(id, record, before, context);
@@ -551,11 +591,13 @@ export class LifecycleController {
       final.message += ' The previous selection needs explicit review before another start.';
     }
     if (outcome.status === 'succeeded' && action === 'rollback') {
-      if (context.restoreOperation.previousSelection) final.selection = { ...context.restoreOperation.previousSelection };
-      else delete final.selection;
-      final.message += ' The selection state was returned to its pre-operation state.';
+      if (Object.hasOwn(context.restoreOperation, 'previousSelection')) {
+        if (context.restoreOperation.previousSelection) final.selection = { ...context.restoreOperation.previousSelection };
+        else delete final.selection;
+        final.message += ' The selection state was returned to its pre-operation state.';
+      }
     }
-    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
+    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
     try {
       await this.#journal.update((current) => ({ ...current, [id]: final }));
     } catch (error) {
@@ -657,6 +699,96 @@ export class LifecycleController {
         return { status: 'uncertain', message: 'Isolated world generation could not be verified; no live server data was modified.' };
       }
       return { status: error.outcome, message: `${error.message} No live server data was modified.` };
+    }
+  }
+
+  async #configApplyContext(evaluation, body) {
+    const lifecycle = lifecycleFor(evaluation, null);
+    if (lifecycle.blockedReason) throw new OperationError(lifecycle.blockedReason, 409);
+    if (evaluation.server.state !== 'exited') {
+      throw new OperationError('Applying configuration requires a confirmed stopped (exited) server.', 409);
+    }
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !this.#configTemplates || !location) {
+      throw new OperationError('The verified server data mapping or configuration template store is unavailable.', 409);
+    }
+    const profile = await this.#restoreProfile(evaluation.server);
+    if (!profile || !profile.loadingMode || profile.fingerprint !== await this.#configuration(evaluation.server)) {
+      throw new OperationError('The upstream container configuration is unavailable or unsupported; configuration apply was blocked.', 409);
+    }
+    const template = await this.#configTemplates.getTemplate(body.templateId);
+    assertVersionCompatible(template, evaluation.server);
+    if (template.targetFile === 'server-settings.json'
+      && profile.serverSettingsFile !== '/factorio/config/server-settings.json') {
+      throw new OperationError(
+        `This server uses SERVER_SETTINGS_FILE=${profile.serverSettingsFile}, not /factorio/config/server-settings.json; applying server-settings.json was blocked.`,
+        409,
+      );
+    }
+    let overrides = body.overrides;
+    if (overrides === undefined) {
+      const saved = await this.#configTemplates.getServerOverrides(evaluation.server.id);
+      const entry = saved[template.targetFile];
+      overrides = entry?.templateId === template.id ? entry.overrides : {};
+    }
+    const validOverrides = validateOverrides(overrides);
+    const preview = await this.#backups.previewConfigApply({
+      view: location.view,
+      child: location.child,
+      serverId: evaluation.server.id,
+      targetFile: template.targetFile,
+      template,
+      overrides: validOverrides,
+      imageId: evaluation.server.imageId,
+      factorioVersion: evaluation.server.version,
+      profileFingerprint: profile.fingerprint,
+    });
+    return { location, profile, configuration: profile.fingerprint, template, overrides: validOverrides, preview };
+  }
+
+  async #applyConfig(id, record, before, context) {
+    const protectedBackup = await this.#backup(id, record, before, context, true);
+    if (protectedBackup.status !== 'succeeded') {
+      return {
+        status: protectedBackup.status,
+        message: `Configuration was not applied because the verified pre-change backup failed. ${protectedBackup.message}`,
+      };
+    }
+    record.preChangeBackupId = record.backupId;
+    record.phase = 'pre-change-backed-up';
+    record.message = `Protected pre-change backup ${record.preChangeBackupId} was verified; staging ${context.template.targetFile}.`;
+    await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+    try {
+      await this.#recheckRestore(id, before, context);
+      const result = await this.#backups.applyConfig({
+        view: context.location.view,
+        child: context.location.child,
+        serverId: id,
+        operationId: record.id,
+        targetFile: context.template.targetFile,
+        template: context.template,
+        overrides: context.overrides,
+        imageId: before.server.imageId,
+        factorioVersion: before.server.version,
+        profileFingerprint: context.profile.fingerprint,
+        expectedFingerprint: context.preview.fingerprint,
+        preChangeBackupId: record.preChangeBackupId,
+        recheck: () => this.#recheckRestore(id, before, context),
+        onState: (state) => this.#persistRestoreState(id, record, state),
+      });
+      return {
+        status: 'succeeded',
+        message: `Applied template "${context.template.name}" to ${result.targetFile} (${result.changeCount} change(s); ${result.preservedSecretFields.length} live secret field(s) and ${result.preservedConfigFiles.length} other config file(s) preserved untouched). Protected pre-change backup (${result.preChangeBackupId}) and explicit rollback path remain available. The server remains stopped.`,
+      };
+    } catch (error) {
+      if (!(error instanceof BackupError) && !(error instanceof ConfigTemplateError)) {
+        console.error('Configuration apply failed unexpectedly:', error.message);
+        return { status: 'uncertain', message: 'Configuration apply could not be verified; the server remains stopped and recovery data was preserved.' };
+      }
+      return {
+        status: error instanceof BackupError ? error.outcome : 'failed',
+        message: `${error.message} The server remains stopped; protected recovery data was preserved.`,
+      };
     }
   }
 

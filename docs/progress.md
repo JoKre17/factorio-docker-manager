@@ -50,8 +50,11 @@
   below). Restore and rollback never start a server automatically.
 - Staged uploads and deterministic fixed-name next-start selection are
   implemented for the scoped supported profile; latest-mode selection remains
-  blocked. The manager does not create Factorio servers and has no configuration
-  editor. Discovery and
+  blocked. Isolated world creation (feature 9) and configuration templates with
+  per-server overrides, redacted previews, protected-backup apply, and explicit
+  rollback (feature 10) are implemented. The manager does not create Factorio
+  servers; secret-field editing remains blocked pending protected secret
+  storage. Discovery and
   adoption are separate operations. Authentication is not implemented.
 - Single-instance assumption: the per-server locks, the global backup lock and
   the operation journal are in-process and assume exactly one active manager
@@ -402,6 +405,48 @@ loadability across changed mods or versions; bundled Space Age DLC mods remain
 subject to feature 7/8's mod-file restrictions on activation; an interrupted
 manager restart during generation requires manual inspection of any leftover
 `worldgen` container or `.manager/worldgen` directory before acknowledging.
+
+## Feature 10: configuration templates and overrides
+
+**Implemented** in `src/config-templates.js`, `src/backups.js`,
+`src/operations.js`, `src/docker.js`, `src/server.js`, and `public/index.html`.
+Supports importing complete, version-compatible templates for
+`server-settings.json`, `map-gen-settings.json`, and `map-settings.json`,
+merging per-server JSON overrides via `mergeSettings` (preserving `""`,
+`false`, `0`, `null`, arrays, and nested objects while rejecting invalid input
+and prototype-pollution keys), previewing redacted diffs, and applying
+explicitly while stopped with a verified protected pre-change backup and
+explicit rollback.
+
+Version compatibility requires an exact match between `template.factorioVersion`
+and the target server's inspected `factorio.version` label (plus `imageId` when
+pinned), and fails closed on missing/unknown or mismatched versions or
+non-default `SERVER_SETTINGS_FILE`. Secret-field editing is blocked in plain
+templates (non-empty values rejected on import) and in overrides (all secret
+keys rejected); existing live secrets, `server-id.json`, player lists
+(`server-adminlist.json`, `server-banlist.json`, `server-whitelist.json`), and
+`rconpw` are preserved verbatim and never exposed in previews, API responses,
+or journals. Staged replacement reuses `.manager/restores/` with
+`recovery.directories: ['config']` so both completed and interrupted
+`apply-config` operations recover cleanly through the existing
+`rollback-preview` and `rollback` endpoints while keeping the server stopped.
+
+Validation: `node --check` passed on all new/modified JS modules; `git diff
+--check` passed; `npm test` passed with 99 passing tests, 0 failures, and 2
+skips (opt-in real-Docker lifecycle test not configured; device-node creation
+unavailable), including 7 new tests in `test/config-templates.test.js` covering
+completeness validation, explicit JSON values (`""`, `false`, `0`, `null`,
+arrays, nested objects), unsafe keys, version/image/env enforcement, secret
+rejection/redaction/preservation, preservation of `server-id.json`/player
+lists/`rconpw`, concurrent live changes invalidating preview, explicit
+rollback, interrupted mid-rename recovery, and `map-gen-settings.json`
+creation.
+
+Known limitations: completeness checks are structural rather than full Factorio
+runtime schema validation; exact `factorio.version` label matching is required;
+secret-field editing requires future protected secret storage; `map-gen-settings.json`
+and `map-settings.json` changes do not retroactively modify existing saves;
+external filesystem writers can still race final checks.
 
 ## Next milestone
 

@@ -335,6 +335,42 @@ force-removed and the staging directory is cleaned up; live server directories
 are never modified. Activation remains a separate confirmed feature 8 operation
 (`selection-preview` + `select`) with protected backup and rollback.
 
+## Configuration templates and overrides
+
+`src/config-templates.js` persists imported complete configuration templates
+(`server-settings.json`, `map-gen-settings.json`, `map-settings.json`) and
+per-server JSON overrides atomically in `config-templates.json` beside the
+registration state file (mode `0600`). Templates must pass structural
+completeness checks for their target file, must specify a valid Factorio
+version string (and optionally a pinned `imageId`), and must not contain
+non-empty secret values. Per-server overrides are validated through
+`mergeSettings` (`src/settings.js`) and reject any secret keys (even empty
+strings or `null`), prototype-pollution keys, and non-JSON values.
+
+`POST /api/servers/{id}/config/preview` requires an explicitly adopted,
+ownership-verified, undrifted stopped (`exited`) server in the supported
+upstream profile, an exact match between `template.factorioVersion` and the
+server's inspected `factorio.version` label (plus `imageId` when pinned), and
+default `SERVER_SETTINGS_FILE` when targeting `server-settings.json`. It scans
+live `/factorio/config` via pinned descriptors, merges the secret-stripped
+template and overrides, preserves all existing live secret fields verbatim in
+memory (never in responses, previews, or journals), and returns a redacted
+structural diff with a fingerprint and confirmation token bound to the live
+`config/` snapshot.
+
+`POST /api/servers/{id}/operations/apply-config` is serialized with backups,
+restores, rollbacks, selections and world generation. After revalidating the
+preview fingerprint and server state, it creates a verified protected
+pre-change backup, stages a replacement `config/` directory under
+`.manager/restores/<server-id>/<operation-id>/` copying every other live config
+file verbatim (`server-id.json`, `server-adminlist.json`, `server-banlist.json`,
+`server-whitelist.json`, `rconpw`, and any other files) alongside the newly
+rendered target file, verifies read-back SHA-256 hashes, swaps `config/` via
+journaled renames, and leaves the server stopped. Existing rollback endpoints
+(`rollback-preview` and `rollback`) support rolling back `apply-config`
+operations (including interrupted renames) by restoring `original/config` while
+preserving current live `config/` under `replaced/<rollback-id>/config`.
+
 ## Networking
 
 Under bridge networking, map a unique host UDP port for each game server.

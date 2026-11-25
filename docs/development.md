@@ -565,6 +565,45 @@ directories/containers only, verifies failure isolation, generates a real
 `factoriotools/factorio:2.1.24` world, activates it via feature 8, and confirms
 real Factorio loads the activated world.
 
+## Configuration templates and overrides
+
+Imported templates and per-server overrides are stored atomically in
+`config-templates.json` beside `STATE_FILE` (mode `0600`). Supported target
+files are `server-settings.json`, `map-gen-settings.json`, and
+`map-settings.json` (up to 100 templates, 256 KiB per template, 64 KiB per
+override).
+
+- `GET /api/config/templates`, `POST /api/config/templates`, and
+  `DELETE /api/config/templates/{template-id}` list, import, and delete
+  templates. Templates must be complete for their target file, declare a valid
+  `factorioVersion` (and optional `sha256:` `imageId`), and have no non-empty
+  secret fields (empty `""` placeholders from upstream examples are accepted
+  and stripped).
+- `GET /api/servers/{id}/config/overrides` and
+  `PUT /api/servers/{id}/config/overrides` read and save per-server overrides
+  for an adopted server without modifying live files. Overrides reject all
+  secret keys (even `""` or `null`) and prototype-pollution keys.
+- `POST /api/servers/{id}/config/preview` validates the stopped, verified,
+  undrifted server, enforces exact Factorio version (and optional `imageId`)
+  compatibility and default `SERVER_SETTINGS_FILE` for `server-settings.json`,
+  and returns a redacted diff, lists of preserved secret fields and preserved
+  config files, notes, and a confirmation `fingerprint` + `token`.
+- `POST /api/servers/{id}/operations/apply-config` requires
+  `{"token","previewToken","templateId","overrides","confirm":true}`. It
+  revalidates the live config snapshot, creates a verified protected pre-change
+  backup, stages a replacement `config/` directory preserving `server-id.json`,
+  player lists, `rconpw`, and live secret values verbatim, swaps `config/` via
+  journaled renames, and keeps the server stopped. Use the standard
+  `rollback-preview` and `rollback` endpoints to restore the original `config/`
+  directory if needed or after an interrupted rename.
+
+Limitations: structural completeness checks verify required top-level keys,
+not Factorio's full runtime schema; exact `factorioVersion` label matching is
+required; secret-field editing remains disabled until protected secret storage
+is designed; changes to `map-gen-settings.json` and `map-settings.json` affect
+only newly generated worlds, not existing saves; external filesystem writers
+can still race final checks.
+
 ## Container integration tests
 
 ```sh

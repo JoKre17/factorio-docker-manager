@@ -28,6 +28,7 @@
     <p>Only containers configured with the official Factorio image name are shown.
       An image name alone does not establish compatibility or ownership.</p>
     <button id="refresh" type="button">Refresh</button>
+    <button id="toggle-templates" type="button">Configuration templates</button>
     <p id="status" role="status" aria-live="polite">Loading servers...</p>
     <div class="table-container">
       <table>
@@ -80,6 +81,46 @@
       <button id="close-backups" type="button">Close</button>
       <p id="backups-status" role="status" aria-live="polite"></p>
       <ul id="backups-items"></ul>
+    </section>
+    <section id="templates-panel" hidden>
+      <h2>Configuration templates</h2>
+      <p>Import complete, version-compatible Factorio configuration templates (<code>server-settings.json</code>, <code>map-gen-settings.json</code>, or <code>map-settings.json</code>). Secret fields (such as <code>game_password</code>, <code>username</code>, <code>password</code>, <code>token</code>) must be empty in imported templates; existing live secrets, <code>server-id.json</code>, <code>rconpw</code>, and player lists are always preserved untouched.</p>
+      <div>
+        <label>Template name: <input id="tpl-name" type="text" placeholder="Standard 2.1.24 server"></label>
+        <label>Target file:
+          <select id="tpl-target">
+            <option value="server-settings.json">server-settings.json</option>
+            <option value="map-gen-settings.json">map-gen-settings.json</option>
+            <option value="map-settings.json">map-settings.json</option>
+          </select>
+        </label>
+        <label>Factorio version: <input id="tpl-version" type="text" placeholder="2.1.24"></label>
+        <label>Image ID (optional): <input id="tpl-image-id" type="text" placeholder="sha256:..."></label>
+      </div>
+      <div>
+        <label>Complete template JSON:<br><textarea id="tpl-content" rows="8" cols="80"></textarea></label>
+      </div>
+      <button id="tpl-import" type="button">Import template</button>
+      <button id="tpl-refresh" type="button">Refresh templates</button>
+      <button id="tpl-close" type="button">Close</button>
+      <p id="tpl-status" role="status" aria-live="polite"></p>
+      <ul id="tpl-list"></ul>
+    </section>
+    <section id="config-panel" hidden>
+      <h2 id="config-title"></h2>
+      <p>Select a version-compatible template and specify per-server JSON overrides. Secret fields cannot be edited here; existing live secrets, <code>server-id.json</code>, <code>rconpw</code>, and player lists are preserved untouched. Applying requires a stopped server, creates a protected pre-change backup, and keeps the server stopped.</p>
+      <div>
+        <label>Template: <select id="cfg-template"></select></label>
+      </div>
+      <div>
+        <label>Per-server JSON overrides:<br><textarea id="cfg-overrides" rows="6" cols="80">{}</textarea></label>
+      </div>
+      <button id="cfg-save-overrides" type="button">Save overrides (does not apply)</button>
+      <button id="cfg-preview" type="button">Preview redacted changes</button>
+      <button id="cfg-apply" type="button" disabled>Apply configuration (with backup)</button>
+      <button id="cfg-close" type="button">Close</button>
+      <p id="cfg-status" role="status" aria-live="polite"></p>
+      <pre id="cfg-diff"></pre>
     </section>
   </main>
   <script>
@@ -411,7 +452,7 @@
     const actionText = {
       start: 'Start', stop: 'Stop gracefully', restart: 'Restart', backup: 'Create offline backup',
       restore: 'Restore backup', rollback: 'Roll back restore', select: 'Activate uploaded save',
-      generate: 'Generate world',
+      generate: 'Generate world', 'apply-config': 'Apply configuration',
     };
 
     async function lifecycleRequest(server, action, body) {
@@ -629,6 +670,11 @@
               backupsButton.textContent = 'View backups';
               backupsButton.addEventListener('click', () => showBackups(server));
               diagnosticCell.append(backupsButton);
+              const configButton = document.createElement('button');
+              configButton.type = 'button';
+              configButton.textContent = 'Configure';
+              configButton.addEventListener('click', () => showConfig(server));
+              diagnosticCell.append(configButton);
             }
           }
         }
@@ -649,6 +695,249 @@
         refresh.disabled = false;
       }
     }
+
+    const templatesPanel = document.getElementById('templates-panel');
+    const tplStatus = document.getElementById('tpl-status');
+    const tplList = document.getElementById('tpl-list');
+    const configPanel = document.getElementById('config-panel');
+    const configTitle = document.getElementById('config-title');
+    const cfgTemplateSelect = document.getElementById('cfg-template');
+    const cfgOverridesInput = document.getElementById('cfg-overrides');
+    const cfgStatus = document.getElementById('cfg-status');
+    const cfgDiff = document.getElementById('cfg-diff');
+    const cfgApplyButton = document.getElementById('cfg-apply');
+    let cachedTemplates = [];
+    let selectedConfigServer = null;
+    let savedServerOverrides = {};
+    let currentConfigPreview = null;
+
+    async function loadTemplates() {
+      tplStatus.className = '';
+      tplStatus.textContent = 'Loading configuration templates...';
+      tplList.replaceChildren();
+      try {
+        const response = await fetch('/api/config/templates', { cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        cachedTemplates = data.templates || [];
+        tplStatus.textContent = `${cachedTemplates.length} template(s) imported.`;
+        for (const tpl of cachedTemplates) {
+          const item = document.createElement('li');
+          item.textContent = `${tpl.name} — ${tpl.targetFile} — Factorio ${tpl.factorioVersion}`
+            + (tpl.imageId ? ` (pinned image ${tpl.imageId.slice(0, 19)}…)` : '');
+          const del = document.createElement('button');
+          del.type = 'button';
+          del.textContent = 'Delete';
+          del.addEventListener('click', async () => {
+            if (!confirm(`Delete template "${tpl.name}"?`)) return;
+            try {
+              const res = await fetch(`/api/config/templates/${tpl.id}`, { method: 'DELETE' });
+              const out = await res.json();
+              if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+              await loadTemplates();
+              populateConfigTemplateSelect();
+            } catch (error) {
+              tplStatus.className = 'error';
+              tplStatus.textContent = `Delete failed: ${error.message}`;
+            }
+          });
+          item.append(' ', del);
+          tplList.append(item);
+        }
+        populateConfigTemplateSelect();
+      } catch (error) {
+        tplStatus.className = 'error';
+        tplStatus.textContent = `Unable to load templates: ${error.message}`;
+      }
+    }
+
+    function populateConfigTemplateSelect() {
+      const previous = cfgTemplateSelect.value;
+      cfgTemplateSelect.replaceChildren();
+      for (const tpl of cachedTemplates) {
+        const option = document.createElement('option');
+        option.value = tpl.id;
+        option.textContent = `${tpl.name} (${tpl.targetFile}, v${tpl.factorioVersion})`;
+        cfgTemplateSelect.append(option);
+      }
+      if (previous && cachedTemplates.some((t) => t.id === previous)) cfgTemplateSelect.value = previous;
+    }
+
+    document.getElementById('toggle-templates').addEventListener('click', () => {
+      templatesPanel.hidden = !templatesPanel.hidden;
+      if (!templatesPanel.hidden) loadTemplates();
+    });
+    document.getElementById('tpl-refresh').addEventListener('click', loadTemplates);
+    document.getElementById('tpl-close').addEventListener('click', () => { templatesPanel.hidden = true; });
+    document.getElementById('tpl-import').addEventListener('click', async () => {
+      const name = document.getElementById('tpl-name').value.trim();
+      const targetFile = document.getElementById('tpl-target').value;
+      const factorioVersion = document.getElementById('tpl-version').value.trim();
+      const imageId = document.getElementById('tpl-image-id').value.trim() || null;
+      const raw = document.getElementById('tpl-content').value.trim();
+      let content;
+      try { content = JSON.parse(raw); } catch (error) {
+        tplStatus.className = 'error';
+        tplStatus.textContent = `Invalid template JSON: ${error.message}`;
+        return;
+      }
+      try {
+        const response = await fetch('/api/config/templates', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, targetFile, factorioVersion, imageId, content }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        tplStatus.className = '';
+        tplStatus.textContent = `Imported template "${data.template.name}".`;
+        await loadTemplates();
+      } catch (error) {
+        tplStatus.className = 'error';
+        tplStatus.textContent = `Template import failed: ${error.message}`;
+      }
+    });
+
+    async function showConfig(server) {
+      selectedConfigServer = server;
+      currentConfigPreview = null;
+      cfgApplyButton.disabled = true;
+      cfgDiff.textContent = '';
+      cfgStatus.className = '';
+      cfgStatus.textContent = 'Loading templates and saved overrides...';
+      configTitle.textContent = `Configuration: ${server.name} (${server.id.slice(0, 12)}) — Factorio ${server.version ?? 'unknown'}`;
+      configPanel.hidden = false;
+      await loadTemplates();
+      try {
+        const res = await fetch(`/api/servers/${server.id}/config/overrides`, { cache: 'no-store' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        savedServerOverrides = data.overrides || {};
+        const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value);
+        const saved = selected ? savedServerOverrides[selected.targetFile] : null;
+        cfgOverridesInput.value = JSON.stringify(saved?.templateId === selected?.id ? saved.overrides : {}, null, 2);
+        cfgStatus.textContent = 'Ready. Preview redacted changes before applying.';
+      } catch (error) {
+        cfgStatus.className = 'error';
+        cfgStatus.textContent = `Unable to load overrides: ${error.message}`;
+      }
+    }
+
+    cfgTemplateSelect.addEventListener('change', () => {
+      currentConfigPreview = null;
+      cfgApplyButton.disabled = true;
+      cfgDiff.textContent = '';
+      const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value);
+      const saved = selected ? savedServerOverrides[selected.targetFile] : null;
+      cfgOverridesInput.value = JSON.stringify(saved?.templateId === selected?.id ? saved.overrides : {}, null, 2);
+    });
+    cfgOverridesInput.addEventListener('input', () => {
+      currentConfigPreview = null;
+      cfgApplyButton.disabled = true;
+    });
+    document.getElementById('cfg-close').addEventListener('click', () => {
+      selectedConfigServer = null;
+      currentConfigPreview = null;
+      cfgApplyButton.disabled = true;
+      cfgDiff.textContent = '';
+      cfgStatus.textContent = '';
+      configPanel.hidden = true;
+    });
+
+    document.getElementById('cfg-save-overrides').addEventListener('click', async () => {
+      if (!selectedConfigServer) return;
+      const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value);
+      if (!selected) { cfgStatus.className = 'error'; cfgStatus.textContent = 'Import and select a template first.'; return; }
+      let overrides;
+      try { overrides = JSON.parse(cfgOverridesInput.value.trim() || '{}'); } catch (error) {
+        cfgStatus.className = 'error';
+        cfgStatus.textContent = `Invalid overrides JSON: ${error.message}`;
+        return;
+      }
+      try {
+        const res = await fetch(`/api/servers/${selectedConfigServer.id}/config/overrides`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetFile: selected.targetFile, templateId: selected.id, overrides }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        savedServerOverrides[selected.targetFile] = data.override;
+        cfgStatus.className = '';
+        cfgStatus.textContent = 'Overrides saved (live server files were not modified).';
+      } catch (error) {
+        cfgStatus.className = 'error';
+        cfgStatus.textContent = `Save overrides failed: ${error.message}`;
+      }
+    });
+
+    document.getElementById('cfg-preview').addEventListener('click', async () => {
+      if (!selectedConfigServer) return;
+      const templateId = cfgTemplateSelect.value;
+      if (!templateId) { cfgStatus.className = 'error'; cfgStatus.textContent = 'Import and select a template first.'; return; }
+      let overrides;
+      try { overrides = JSON.parse(cfgOverridesInput.value.trim() || '{}'); } catch (error) {
+        cfgStatus.className = 'error';
+        cfgStatus.textContent = `Invalid overrides JSON: ${error.message}`;
+        return;
+      }
+      currentConfigPreview = null;
+      cfgApplyButton.disabled = true;
+      cfgStatus.className = '';
+      cfgStatus.textContent = 'Computing redacted preview...';
+      cfgDiff.textContent = '';
+      try {
+        const res = await fetch(`/api/servers/${selectedConfigServer.id}/config/preview`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ templateId, overrides }),
+        });
+        const preview = await res.json();
+        if (!res.ok) throw new Error(preview.error || `HTTP ${res.status}`);
+        currentConfigPreview = { preview, templateId, overrides };
+        cfgApplyButton.disabled = false;
+        cfgStatus.textContent = `Preview ready for ${preview.targetFile} (${preview.changes.length} change(s), ${preview.unchangedCount} unchanged).`;
+        const lines = [
+          `Target: ${preview.targetFile} (${preview.fileExisted ? 'updating existing file' : 'creating new file'})`,
+          `Template: ${preview.templateName} (Factorio ${preview.factorioVersion})`,
+          `Preserved live secret fields (redacted): ${preview.preservedSecretFields.length ? preview.preservedSecretFields.join(', ') : 'none'}`,
+          `Preserved other config files: ${preview.preservedConfigFiles.length ? preview.preservedConfigFiles.join(', ') : 'none'}`,
+          '',
+          'Notes:',
+          ...preview.notes.map((n) => `  - ${n}`),
+          '',
+          'Redacted changes:',
+          ...(preview.changes.length
+            ? preview.changes.map((c) => c.change === 'added'
+              ? `  + ${c.path}: ${JSON.stringify(c.after)}`
+              : c.change === 'removed'
+                ? `  - ${c.path}: ${JSON.stringify(c.before)}`
+                : `  ~ ${c.path}: ${JSON.stringify(c.before)} -> ${JSON.stringify(c.after)}`)
+            : ['  (no non-secret field changes)']),
+        ];
+        cfgDiff.textContent = lines.join('\n');
+      } catch (error) {
+        cfgStatus.className = 'error';
+        cfgStatus.textContent = `Preview failed: ${error.message}`;
+      }
+    });
+
+    cfgApplyButton.addEventListener('click', async () => {
+      if (!selectedConfigServer || !currentConfigPreview) return;
+      const { preview, templateId, overrides } = currentConfigPreview;
+      if (!confirm(`Apply template "${preview.templateName}" to ${preview.targetFile} on ${selectedConfigServer.name}?\n\n`
+        + `${preview.changes.length} field change(s). Existing live secrets, server-id.json, rconpw, and player lists are preserved untouched.\n`
+        + 'A protected pre-change backup and explicit rollback path will be created. The server remains stopped.')) return;
+      cfgApplyButton.disabled = true;
+      await lifecycleRequest(selectedConfigServer, 'apply-config', {
+        token: preview.token,
+        previewToken: preview.fingerprint,
+        templateId,
+        overrides,
+        confirm: true,
+      });
+      currentConfigPreview = null;
+    });
 
     refresh.addEventListener('click', loadServers);
     loadServers();
