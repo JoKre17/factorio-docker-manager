@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, opendir, rename, rmdir, statfs, unlink } from 'node:fs/promises';
+import { mkdir, open, opendir, rename, rmdir, statfs, unlink, utimes } from 'node:fs/promises';
 import { descriptorPath, mountId, openSaveMetadataDescriptor } from './saves.js';
 
 const MiB = 1024 * 1024;
@@ -10,6 +10,8 @@ const backupIdPattern = /^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{16}$/;
 const stagingPrefix = 'incomplete-';
 const manifestName = 'manifest.json';
 const smallModFiles = new Set(['mod-list.json', 'mod-settings.dat']);
+const rollbackSnapshot = Symbol('rollbackSnapshot');
+export const rollbackSnapshotSymbol = rollbackSnapshot;
 
 export const backupLimits = {
   maxBytes: 16 * 1024 * 1024 * 1024,
@@ -35,6 +37,50 @@ const fail = (message, outcome) => new BackupError(message, outcome);
 const validName = (name) => typeof name === 'string' && name.length > 0 && Buffer.byteLength(name) <= 200
   && name !== '.' && name !== '..' && !/[\u0000-\u001f\u007f\uFFFD/\\]/.test(name);
 const key = (stat) => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+
+async function directoryIdentity(handle) {
+  const info = await handle.stat({ bigint: true });
+  return JSON.stringify([String(info.dev), String(info.ino), await mountId(handle)]);
+}
+const contentSignature = (snapshot) => JSON.stringify(snapshot.entries.map((entry) => [entry.name, entry.key]));
+const compareNs = (left, right) => left < right ? -1 : left > right ? 1 : 0;
+const timestampSeconds = (nanoseconds) => {
+  const seconds = nanoseconds / 1_000_000_000n;
+  const remainder = nanoseconds % 1_000_000_000n;
+  return Number(seconds) + Number(remainder) / 1_000_000_000;
+};
+
+function latestArchive(files, label) {
+  const archives = files.filter((file) => /\.zip$/i.test(file.name)).map((file) => {
+    if (file.mtimeNs === undefined || !/^-?\d+$/.test(file.mtimeNs)) {
+      throw fail(`The ${label} lacks save timestamps required to preserve LOAD_LATEST_SAVE behavior.`);
+    }
+    return { name: file.name, mtimeNs: BigInt(file.mtimeNs) };
+  });
+  if (!archives.length) throw fail(`The ${label} contains no ZIP save for the upstream latest-save mode.`);
+  archives.sort((a, b) => compareNs(b.mtimeNs, a.mtimeNs));
+  if (archives.length > 1 && archives[0].mtimeNs === archives[1].mtimeNs) {
+    throw fail(`The ${label} contains tied save timestamps; the upstream latest-save selection cannot be preserved safely.`);
+  }
+  return archives;
+}
+
+function verifyArchiveOrder(original, actual, selected) {
+  const actualTimes = new Map(actual.map((file) => [file.name, BigInt(file.mtimeNs)]));
+  for (let left = 0; left < original.length; left++) {
+    for (let right = left + 1; right < original.length; right++) {
+      const expectedOrder = compareNs(original[left].mtimeNs, original[right].mtimeNs);
+      const actualOrder = compareNs(actualTimes.get(original[left].name), actualTimes.get(original[right].name));
+      if (expectedOrder !== actualOrder) {
+        throw fail('Staging could not preserve the save timestamp order at this filesystem precision; no live data was changed.');
+      }
+    }
+  }
+  const stagedLatest = latestArchive(actual, 'staged restore');
+  if (stagedLatest[0].name !== selected) {
+    throw fail('The staged restore would change the upstream latest-save selection; no live data was changed.');
+  }
+}
 
 export function newBackupId(now = new Date()) {
   const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
@@ -99,7 +145,7 @@ async function scan(dir, label, maxEntries, mount) {
           throw fail(`The ${label} directory contains a symlink, directory, special file or foreign mount; these are unsupported.`);
         }
         if (stat.size > BigInt(Number.MAX_SAFE_INTEGER)) throw fail(`A ${label} file is too large to represent safely.`);
-        entries.push({ name: dirent.name, key: key(stat), size: Number(stat.size) });
+        entries.push({ name: dirent.name, key: key(stat), size: Number(stat.size), mtimeNs: String(stat.mtimeNs) });
       } catch (error) {
         if (error instanceof BackupError) throw error;
         throw fail(`A ${label} entry changed or became inaccessible while it was scanned.`);
@@ -284,18 +330,26 @@ function publicView(manifest) {
     config: { present: manifest.config.present, files: manifest.config.files.map(({ name, size }) => ({ name, size })) },
     mods: { present: manifest.mods.present, files: manifest.mods.files, enabled: manifest.mods.enabled, archivesIncluded: false, selfContained: false },
     totalBytes: manifest.totalBytes,
+    protected: manifest.protected === true,
     notes: manifest.notes,
   };
 }
 
 function validManifest(manifest, id, serverId) {
   const files = (list) => Array.isArray(list) && list.every((file) => validName(file?.name) && Number.isSafeInteger(file.size)
-    && file.size >= 0 && /^[a-f0-9]{64}$/.test(file.sha256));
-  return manifest?.version === 1 && manifest.id === id && manifest.serverId === serverId
+    && file.size >= 0 && /^[a-f0-9]{64}$/.test(file.sha256))
+    && new Set(list.map((file) => file.name)).size === list.length;
+  const valid = manifest?.version === 1 && manifest.id === id && manifest.serverId === serverId
     && typeof manifest.createdAt === 'string' && typeof manifest.completedAt === 'string'
     && files(manifest.saves) && manifest.saves.length > 0 && files(manifest.config?.files) && manifest.mods
     && files(manifest.mods.files) && files(manifest.mods.copied) && manifest.mods.selfContained === false && Number.isSafeInteger(manifest.totalBytes) && manifest.source
-    && Array.isArray(manifest.notes);
+    && Array.isArray(manifest.notes)
+    && (manifest.protected === undefined || typeof manifest.protected === 'boolean')
+    && manifest.saves.every((file) => file.mtimeNs === undefined || /^-?\d+$/.test(file.mtimeNs));
+  return valid && manifest.mods.copied.every((copy) => {
+    const stored = manifest.mods.files.find((file) => file.name === copy.name);
+    return stored && stored.size === copy.size && stored.sha256 === copy.sha256;
+  });
 }
 
 async function readManifest(directory) {
@@ -327,11 +381,13 @@ export class BackupStore {
   #limits;
   #hooks;
   #statfs;
+  #utimes;
 
-  constructor({ limits = {}, hooks = null, statfsFn = statfs } = {}) {
+  constructor({ limits = {}, hooks = null, statfsFn = statfs, utimesFn = utimes } = {}) {
     this.#limits = { ...backupLimits, ...limits };
     this.#hooks = hooks;
     this.#statfs = statfsFn;
+    this.#utimes = utimesFn;
   }
 
   async #open(view, serverId, create) {
@@ -422,6 +478,803 @@ export class BackupStore {
       return { id, status: 'invalid', reason: 'The manifest or a saved file is missing, unreadable or inconsistent; do not rely on this backup.' };
     } finally {
       await directory?.close().catch(() => {});
+    }
+  }
+
+  async #verifiedBackup(context, backupId, serverId) {
+    let directory;
+    const folders = [];
+    try {
+      if (!backupIdPattern.test(backupId)) throw fail('Invalid backup identifier.');
+      directory = await openDir(context.directory, backupId, { mount: context.mount, privateDir: true });
+      const manifest = await readManifest(directory);
+      if (!validManifest(manifest, backupId, serverId)) throw fail('The selected backup manifest is invalid; restore was blocked.');
+      const expected = {
+        saves: manifest.saves,
+        config: manifest.config.files,
+        mods: manifest.mods.copied,
+      };
+      const snapshots = {};
+      for (const group of ['saves', 'config', 'mods']) {
+        const folder = await openDir(directory, group, { mount: context.mount, privateDir: true });
+        folders.push(folder);
+        const scanned = await scan(folder, `backup ${group}`, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, context.mount);
+        const list = expected[group];
+        if (scanned.entries.length !== list.length
+          || scanned.entries.some((entry, index) => entry.name !== list[index]?.name || entry.size !== list[index]?.size)) {
+          throw fail(`The backup ${group} directory does not match its manifest; restore was blocked.`);
+        }
+        for (const file of list) {
+          await verifyCopy(folder, file, group === 'saves' && /\.zip$/i.test(file.name));
+        }
+        snapshots[group] = { folder, scanned };
+      }
+      const modListFile = manifest.mods.copied.find((file) => file.name === 'mod-list.json');
+      const modEntry = snapshots.mods.scanned.entries.find((file) => file.name === 'mod-list.json');
+      if (!modListFile || !modEntry) throw fail('The backup has no verifiable mod-list.json; restore was blocked.');
+      const modListCopy = await copyFile(snapshots.mods.folder, modEntry, null, true, this.#hooks);
+      if (!Array.isArray(manifest.mods.enabled)
+        || JSON.stringify(modList(modListCopy.content)) !== JSON.stringify(manifest.mods.enabled)) {
+        throw fail('The backup mod-list does not match its manifest; restore was blocked.');
+      }
+      return { directory, folders, manifest, snapshots };
+    } catch (error) {
+      await closeAll(folders);
+      await directory?.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  async #verifyDirectoryFiles(directory, files, group, mount) {
+    const scanned = await scan(directory, `${group} recovery`, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount);
+    if (scanned.entries.length !== files.length
+      || scanned.entries.some((entry, index) => entry.name !== files[index]?.name || entry.size !== files[index]?.size)) {
+      throw fail(`The ${group} recovery directory changed or no longer matches its protected backup.`);
+    }
+    for (const file of files) {
+      const entry = scanned.entries.find((candidate) => candidate.name === file.name);
+      if (!entry || (await copyFile(directory, entry, null, false, this.#hooks)).sha256 !== file.sha256) {
+        throw fail(`The ${group} recovery file "${file.name}" does not match the protected backup.`);
+      }
+    }
+    return scanned.signature;
+  }
+
+  async #restoreInputs({ view, child, serverId, backupId, loadingMode, imageId }) {
+    const context = await this.#open(view, serverId, false);
+    if (!context.directory) {
+      await closeAll(context.handles);
+      throw fail('No verified backup directory exists for this server.');
+    }
+    let data;
+    const liveFolders = [];
+    let saved;
+    try {
+      data = await openDir(context.root, child, { mount: context.mount });
+      for (const name of ['saves', 'config', 'mods']) {
+        liveFolders.push(await openDir(data, name, { mount: context.mount }));
+      }
+      const [saves, config, mods] = liveFolders;
+      const live = {
+        saves: await scan(saves, 'live saves', this.#limits.maxSaves, context.mount),
+        config: await scan(config, 'live configuration', this.#limits.maxConfigFiles, context.mount),
+        mods: await scan(mods, 'live mods', this.#limits.maxModEntries, context.mount),
+      };
+      saved = await this.#verifiedBackup(context, backupId, serverId);
+      const manifest = saved.manifest;
+      if (typeof imageId !== 'string' || imageId.length === 0 || manifest.source.imageId !== imageId) {
+        throw fail('The backup was created from a different or unidentified Factorio image; restore requires an exact image ID match.');
+      }
+      if (!manifest.config.present || !manifest.mods.present
+        || !manifest.mods.copied.some((file) => file.name === 'mod-list.json')
+        || !Array.isArray(manifest.mods.enabled)) {
+        throw fail('This backup lacks the required configuration or mod-list metadata; restore was blocked.');
+      }
+
+      const copiedNames = new Set(manifest.mods.copied.map((file) => file.name));
+      const modFiles = new Map(live.mods.entries.map((file) => [file.name, file]));
+      const archivedModNames = new Set(manifest.mods.files.map((file) => file.name));
+      if (live.mods.entries.some((file) => !archivedModNames.has(file.name))) {
+        throw fail('The live mods directory contains files not recorded in this backup; restore was blocked to avoid changing mod selection.');
+      }
+      const hashOnly = manifest.mods.files.filter((file) => !copiedNames.has(file.name));
+      const presentHashes = [];
+      for (const required of hashOnly) {
+        const current = modFiles.get(required.name);
+        if (!current || current.size !== required.size) {
+          throw fail(`Required mod file "${required.name}" is missing or changed; every mod hash must match before restore.`);
+        }
+        const copied = await copyFile(mods, current, null, false, this.#hooks);
+        if (copied.sha256 !== required.sha256) {
+          throw fail(`Required mod file "${required.name}" has a different hash; every mod hash must match before restore.`);
+        }
+        presentHashes.push(required.name);
+      }
+      for (const name of manifest.mods.enabled.filter((mod) => mod !== 'base')) {
+        const prefix = `${name}_`;
+        if (!hashOnly.some((file) => file.name.startsWith(prefix) && /\.zip$/i.test(file.name))) {
+          throw fail(`Enabled mod "${name}" has no archived hash in this backup; restore was blocked.`);
+        }
+      }
+
+      const saveNames = manifest.saves.map((file) => file.name);
+      let willLoad;
+      let latestSaveOrder = null;
+      if (loadingMode.generateNewSave) {
+        throw fail('GENERATE_NEW_SAVE=true can create or mutate a world on startup; restore is not supported in that mode.');
+      }
+      if (loadingMode.loadLatestSave) {
+        latestSaveOrder = latestArchive(manifest.saves, 'selected backup');
+        willLoad = latestSaveOrder[0].name;
+      } else {
+        if (!loadingMode.saveName) throw fail('The upstream fixed-save mode has no SAVE_NAME; restore was blocked.');
+        const filename = loadingMode.saveName.endsWith('.zip')
+          ? loadingMode.saveName : `${loadingMode.saveName}.zip`;
+        if (!saveNames.includes(filename)) {
+          throw fail(`The backup does not contain the configured fixed save "${filename}"; restore was blocked.`);
+        }
+        willLoad = filename;
+      }
+
+      const stageBytes = manifest.saves.concat(manifest.config.files, manifest.mods.copied)
+        .reduce((sum, file) => sum + file.size, 0)
+        + live.mods.entries.filter((file) => !copiedNames.has(file.name))
+          .reduce((sum, file) => sum + file.size, 0);
+      if (!Number.isSafeInteger(stageBytes) || stageBytes > this.#limits.maxBytes) {
+        throw fail(`Restore staging exceeds the ${this.#limits.maxBytes}-byte staging limit.`);
+      }
+      const stat = await this.#statfs(descriptorPath(context.root));
+      const free = Number(stat.bavail) * Number(stat.bsize);
+      if (!Number.isFinite(free) || free < stageBytes + this.#limits.reserveBytes + MiB) {
+        throw fail(`Insufficient free space to stage this restore (${stageBytes} bytes plus the configured reserve are required).`);
+      }
+      const fingerprint = createHash('sha256').update(JSON.stringify({
+        serverId, backupId, backupCompletedAt: manifest.completedAt, imageId,
+        mode: loadingMode,
+        liveSignatures: [live.saves.signature, live.config.signature, live.mods.signature],
+        files: [manifest.saves, manifest.config.files, manifest.mods.files],
+      })).digest('hex');
+      return {
+        context, data, liveFolders, live, saved, manifest, stageBytes, willLoad,
+        presentHashes, latestSaveOrder, fingerprint,
+      };
+    } catch (error) {
+      await closeAll(liveFolders);
+      await data?.close().catch(() => {});
+      await closeAll(context.handles);
+      await closeAll(saved?.folders ?? []);
+      await saved?.directory?.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  async previewRestore(options) {
+    let input;
+    try {
+      input = await this.#restoreInputs(options);
+      return {
+        backupId: options.backupId,
+        target: input.willLoad,
+        loadingMode: options.loadingMode,
+        stageBytes: input.stageBytes,
+        requiredModFiles: input.presentHashes,
+        fingerprint: input.fingerprint,
+      };
+    } catch (error) {
+      throw describe(error);
+    } finally {
+      if (input) await this.#closeRestoreInputs(input);
+    }
+  }
+
+  async #closeRestoreInputs(input) {
+    await closeAll(input.liveFolders);
+    await input.data?.close().catch(() => {});
+    await closeAll(input.context.handles);
+    await closeAll(input.saved?.folders ?? []);
+    await input.saved?.directory?.close().catch(() => {});
+  }
+
+  async #setTimestampAndSync(directory, name, nanoseconds) {
+    const path = descriptorPath(directory, name);
+    const seconds = timestampSeconds(BigInt(nanoseconds));
+    await this.#utimes(path, seconds, seconds);
+    let handle;
+    try {
+      handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const before = await handle.stat({ bigint: true });
+      if (!before.isFile()) throw fail(`The staged save "${name}" is not a regular file.`);
+      await handle.sync();
+      const after = await handle.stat({ bigint: true });
+      if (!after.isFile()) throw fail(`The staged save "${name}" changed type while its timestamp was synchronized.`);
+      return String(after.mtimeNs);
+    } finally {
+      await handle?.close().catch(() => {});
+    }
+  }
+
+  async #verifyInstalledData(view, child, input) {
+    const root = await openDir(null, view);
+    let data;
+    const folders = [];
+    try {
+      const mount = await mountId(root);
+      data = await openDir(root, child, { mount });
+      for (const name of ['saves', 'config', 'mods']) {
+        folders.push(await openDir(data, name, { mount }));
+      }
+      const expected = {
+        saves: input.manifest.saves,
+        config: input.manifest.config.files,
+        mods: input.manifest.mods.copied,
+      };
+      for (let index = 0; index < folders.length; index++) {
+        const group = ['saves', 'config', 'mods'][index];
+        const scanned = await scan(folders[index], `restored ${group}`, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount);
+        const files = expected[group];
+        if (scanned.entries.length !== files.length
+          + (group === 'mods' ? input.live.mods.entries.filter((file) => !input.manifest.mods.copied.some((copy) => copy.name === file.name)).length : 0)) {
+          throw fail(`The restored ${group} directory does not match the selected backup.`);
+        }
+        for (const file of files) {
+          const entry = scanned.entries.find((candidate) => candidate.name === file.name);
+          if (!entry || entry.size !== file.size) throw fail(`Restored ${group} file "${file.name}" is missing or has the wrong size.`);
+          if (group === 'saves' && input.stagedMtimes?.has(file.name)
+            && entry.mtimeNs !== input.stagedMtimes.get(file.name)) {
+            throw fail(`Restored save "${file.name}" did not retain its synchronized timestamp.`);
+          }
+          const result = await copyFile(folders[index], entry, null, false, this.#hooks);
+          if (result.sha256 !== file.sha256) throw fail(`Restored ${group} file "${file.name}" failed its hash check.`);
+          if (group === 'saves' && /\.zip$/i.test(file.name)) await verifyCopy(folders[index], file, true);
+        }
+        if (group === 'mods') {
+          const copied = new Set(input.manifest.mods.copied.map((file) => file.name));
+          for (const required of input.manifest.mods.files.filter((file) => !copied.has(file.name))) {
+            const entry = scanned.entries.find((candidate) => candidate.name === required.name);
+            if (!entry || entry.size !== required.size
+              || (await copyFile(folders[index], entry, null, false, this.#hooks)).sha256 !== required.sha256) {
+              throw fail(`Restored mod dependency "${required.name}" failed its required hash check.`);
+            }
+          }
+        }
+        if (group === 'saves' && input.latestSaveOrder) {
+          verifyArchiveOrder(input.latestSaveOrder, scanned.entries, input.willLoad);
+        }
+      }
+      await this.#hooks?.afterInstalledDataVerification?.();
+    } finally {
+      await closeAll(folders);
+      await data?.close().catch(() => {});
+      await root.close().catch(() => {});
+    }
+  }
+
+  async #restoreDirectory(view, serverId, operationId, mount) {
+    const root = await openDir(null, view);
+    const handles = [root];
+    try {
+      if (await mountId(root) !== mount) throw fail('The data mount changed; restore was blocked.');
+      let parent = root;
+      for (const name of ['.manager', 'restores', serverId, operationId]) {
+        const handle = await openDir(parent, name, { create: true, mount, privateDir: true });
+        handles.push(handle);
+        parent = handle;
+      }
+      return { root, directory: parent, handles };
+    } catch (error) {
+      await closeAll(handles);
+      throw error;
+    }
+  }
+
+  async #hashSnapshotFiles(directory, snapshot, label, mount) {
+    const files = [];
+    for (const entry of snapshot.entries) {
+      const copied = await copyFile(directory, entry, null, false, this.#hooks);
+      files.push({ name: copied.name, size: copied.size, sha256: copied.sha256 });
+    }
+    const after = await scan(directory, label, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount);
+    if (contentSignature(after) !== contentSignature(snapshot)) {
+      throw fail(`The ${label} directory changed while its rollback snapshot was verified.`);
+    }
+    return files;
+  }
+
+  async #verifySnapshotFiles(directory, signature, files, label, mount) {
+    const before = await scan(directory, label, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount);
+    if (contentSignature(before) !== signature || before.entries.length !== files.length) {
+      throw fail(`The ${label} directory changed from its confirmed rollback snapshot.`, 'uncertain');
+    }
+    for (const expected of files) {
+      const entry = before.entries.find((candidate) => candidate.name === expected.name);
+      if (!entry || entry.size !== expected.size
+        || (await copyFile(directory, entry, null, false, this.#hooks)).sha256 !== expected.sha256) {
+        throw fail(`The ${label} file set or contents changed from its confirmed rollback snapshot.`, 'uncertain');
+      }
+    }
+    const after = await scan(directory, label, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount);
+    if (contentSignature(after) !== signature) {
+      throw fail(`The ${label} directory changed while its rollback snapshot was verified.`, 'uncertain');
+    }
+  }
+
+  async previewRollback({ view, serverId, restoreOperation }) {
+    const recovery = restoreOperation?.recovery;
+    if (!recovery || recovery.serverId !== serverId || recovery.restoreOperationId !== restoreOperation.id
+      || !/^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{16}$/.test(recovery.backupId)) {
+      throw fail('No durable rollback record is available for this restore.');
+    }
+    const handles = [];
+    let data;
+    let backupContext;
+    let protectedBackup;
+    const live = [];
+    const originals = [];
+    try {
+      const root = await openDir(null, view);
+      handles.push(root);
+      const mount = await mountId(root);
+      const manager = await openDir(root, '.manager', { mount, privateDir: true });
+      handles.push(manager);
+      const restores = await openDir(manager, 'restores', { mount, privateDir: true });
+      handles.push(restores);
+      const server = await openDir(restores, serverId, { mount, privateDir: true });
+      handles.push(server);
+      const directory = await openDir(server, restoreOperation.id, { mount, privateDir: true });
+      handles.push(directory);
+      const originalDir = await openDir(directory, 'original', { mount, privateDir: true });
+      handles.push(originalDir);
+      const serverData = await openDir(root, recovery.child, { mount });
+      data = serverData;
+      handles.push(serverData);
+      backupContext = await this.#open(view, serverId, false);
+      if (!backupContext.directory || backupContext.mount !== mount) throw fail('The protected pre-change backup is unavailable.');
+      protectedBackup = await this.#verifiedBackup(backupContext, recovery.backupId, serverId);
+      const expectedFiles = {
+        saves: protectedBackup.manifest.saves,
+        config: protectedBackup.manifest.config.files,
+        mods: protectedBackup.manifest.mods.files,
+      };
+      const names = ['saves', 'config', 'mods'];
+      for (const name of names) {
+        const current = await openDir(data, name, { mount, optional: true });
+        live.push(current);
+        const original = await openDir(originalDir, name, { mount, optional: true });
+        originals.push(original);
+      }
+      const snapshots = [];
+      const currentState = [];
+      let totalCurrentBytes = 0;
+      for (let index = 0; index < live.length; index++) {
+        const name = names[index];
+        const expected = recovery.original[index];
+        const current = live[index];
+        const saved = originals[index];
+        if (!current && !saved) throw fail(`Rollback state for ${['saves', 'config', 'mods'][index]} is missing; no data was changed.`);
+        const currentId = current ? await directoryIdentity(current) : null;
+        const savedId = saved ? await directoryIdentity(saved) : null;
+        const allowedCurrent = currentId === null || currentId === expected || currentId === recovery.staged[index];
+        if (!allowedCurrent || (savedId !== null && savedId !== expected)
+          || (currentId !== expected && savedId !== expected)) {
+          throw fail(`The ${name} directory changed outside this restore; rollback is blocked.`);
+        }
+        let currentSignature = null;
+        let currentEntries = [];
+        let currentHashes = [];
+        if (currentId === expected) {
+          const currentScan = await scan(current, `rollback live ${name}`,
+            this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount);
+          currentSignature = contentSignature(currentScan);
+          currentEntries = currentScan.entries;
+          currentHashes = await this.#hashSnapshotFiles(current, currentScan, `rollback live ${name}`, mount);
+          if (currentSignature !== recovery.originalSignature[index]) {
+            throw fail(`The live original ${name} directory changed; rollback is blocked.`);
+          }
+          await this.#verifyDirectoryFiles(current, expectedFiles[name], name, mount);
+        } else if (currentId === recovery.staged[index]) {
+          const currentScan = await scan(current, `rollback live ${name}`,
+            this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount);
+          currentSignature = contentSignature(currentScan);
+          currentEntries = currentScan.entries;
+          currentHashes = await this.#hashSnapshotFiles(current, currentScan, `rollback live ${name}`, mount);
+        }
+        if (savedId === expected) {
+          const savedSignature = contentSignature(await scan(saved, `rollback original ${name}`,
+            this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount));
+          if (savedSignature !== recovery.originalSignature[index]) {
+            throw fail(`The saved original ${name} directory changed; rollback is blocked.`);
+          }
+          await this.#verifyDirectoryFiles(saved, expectedFiles[name], name, mount);
+        }
+        const totalBytes = currentEntries.reduce((sum, entry) => sum + entry.size, 0);
+        if (!Number.isSafeInteger(totalBytes) || totalBytes > this.#limits.maxBytes) {
+          throw fail(`The current ${name} directory exceeds the safe rollback snapshot limit.`);
+        }
+        totalCurrentBytes += totalBytes;
+        if (!Number.isSafeInteger(totalCurrentBytes) || totalCurrentBytes > this.#limits.maxBytes) {
+          throw fail('The current rollback state exceeds the safe snapshot limit.');
+        }
+        const state = currentId === expected ? 'original-already-restored'
+          : currentId === recovery.staged[index]
+            ? currentSignature === recovery.stagedSignature[index] ? 'restored-data-unchanged' : 'restored-data-changed'
+            : 'live-directory-missing';
+        currentState.push({
+          name, state, fileCount: currentEntries.length, totalBytes,
+          changedSinceRestore: state === 'restored-data-changed',
+        });
+        snapshots.push({
+          name, currentId, currentSignature, savedId,
+          currentHashes,
+          currentEntries: currentEntries.map(({ name: fileName, key: fileKey, size, mtimeNs }) =>
+            [fileName, fileKey, size, mtimeNs]),
+        });
+      }
+      const fingerprint = createHash('sha256').update(JSON.stringify({ recovery, snapshots })).digest('hex');
+      return {
+        operationId: restoreOperation.id, backupId: recovery.backupId,
+        fingerprint,
+        currentState,
+        [rollbackSnapshot]: snapshots,
+      };
+    } catch (error) {
+      throw describe(error);
+    } finally {
+      await closeAll(live);
+      await closeAll(originals);
+      await closeAll(handles);
+      await closeAll(protectedBackup?.folders ?? []);
+      await protectedBackup?.directory?.close().catch(() => {});
+      await closeAll(backupContext?.handles ?? []);
+    }
+  }
+
+  async restore({ view, child, serverId, backupId, operationId, loadingMode, imageId, expectedFingerprint, preChangeBackupId,
+    recheck = async () => {}, onState = async () => {} }) {
+    let input;
+    let tx;
+    let stage;
+    let originalDir;
+    const handles = [];
+    let swapped = false;
+    const names = ['saves', 'config', 'mods'];
+    const identity = [];
+    try {
+      input = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId });
+      if (input.fingerprint !== expectedFingerprint) {
+        throw fail('The backup, live data or upstream loading mode changed after preview; no live data was changed.');
+      }
+      tx = await this.#restoreDirectory(view, serverId, operationId, input.context.mount);
+      handles.push(...tx.handles);
+      const stateRoot = tx.directory;
+      await mkdir(descriptorPath(stateRoot, 'stage'), { mode: 0o700 });
+      await mkdir(descriptorPath(stateRoot, 'original'), { mode: 0o700 });
+      await mkdir(descriptorPath(stateRoot, 'replaced'), { mode: 0o700 });
+      stage = await openDir(stateRoot, 'stage', { mount: input.context.mount, privateDir: true });
+      originalDir = await openDir(stateRoot, 'original', { mount: input.context.mount, privateDir: true });
+      handles.push(stage, originalDir);
+      const stagedFolders = {};
+      for (const name of names) {
+        await mkdir(descriptorPath(stage, name), { mode: 0o700 });
+        stagedFolders[name] = await openDir(stage, name, { mount: input.context.mount, privateDir: true });
+        handles.push(stagedFolders[name]);
+      }
+      await onState({ phase: 'staging', restoreOperationId: operationId, backupId, preChangeBackupId });
+
+      const manifest = input.manifest;
+      const filesByGroup = {
+        saves: manifest.saves,
+        config: manifest.config.files,
+        mods: manifest.mods.copied,
+      };
+      const copies = {};
+      const stagedMtimes = new Map();
+      for (const group of names) copies[group] = [];
+      const copiedNames = new Set(manifest.mods.copied.map((file) => file.name));
+      for (const file of input.live.mods.entries) {
+        if (copiedNames.has(file.name)) continue;
+        const result = await copyFile(input.liveFolders[2], file, stagedFolders.mods, false, this.#hooks);
+        const expected = manifest.mods.files.find((candidate) => candidate.name === file.name);
+        if (!expected || result.sha256 !== expected.sha256) {
+          throw fail(`Required mod file "${file.name}" changed while staging; no live data was changed.`);
+        }
+        copies.mods.push({ ...result, archive: 'not-checked' });
+      }
+      for (const group of names) {
+        const source = input.saved.snapshots[group].folder;
+        const files = filesByGroup[group];
+        for (const file of files) {
+          const entry = input.saved.snapshots[group].scanned.entries.find((candidate) => candidate.name === file.name);
+          if (!entry) throw fail(`The backup ${group} file "${file.name}" is missing; no live data was changed.`);
+          const result = await copyFile(source, entry, stagedFolders[group], false, this.#hooks);
+          if (result.sha256 !== file.sha256) throw fail(`The backup ${group} file "${file.name}" failed its hash check.`);
+          if (group === 'saves' && file.mtimeNs !== undefined) {
+            stagedMtimes.set(file.name,
+              await this.#setTimestampAndSync(stagedFolders[group], file.name, file.mtimeNs));
+          }
+          copies[group].push({ ...result, archive: file.archive ?? 'not-checked' });
+        }
+      }
+      for (const group of names) {
+        for (const file of copies[group]) {
+          const expected = group === 'mods'
+            ? manifest.mods.files.find((candidate) => candidate.name === file.name)
+            : filesByGroup[group].find((candidate) => candidate.name === file.name);
+          await verifyCopy(stagedFolders[group], { ...file, sha256: expected.sha256 }, group === 'saves' && /\.zip$/i.test(file.name));
+        }
+        await stagedFolders[group].sync();
+      }
+      await stage.sync();
+      const stagedSignatures = await Promise.all(names.map((name, index) =>
+        scan(stagedFolders[name], `staged ${name}`, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, input.context.mount)
+          .then(contentSignature)));
+      if (input.latestSaveOrder) {
+        const stagedSaves = await scan(stagedFolders.saves, 'staged saves for latest-save verification',
+          this.#limits.maxSaves, input.context.mount);
+        verifyArchiveOrder(input.latestSaveOrder, stagedSaves.entries, input.willLoad);
+      }
+      input.stagedMtimes = stagedMtimes;
+
+      const fresh = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId });
+      try {
+        if (fresh.fingerprint !== expectedFingerprint) {
+          throw fail('Live data or the selected backup changed during staging; the server remains untouched.');
+        }
+      } finally {
+        await this.#closeRestoreInputs(fresh);
+      }
+      await recheck();
+
+      for (let index = 0; index < names.length; index++) {
+        identity.push(await directoryIdentity(input.liveFolders[index]));
+      }
+      const stagedIdentity = await Promise.all(names.map((name) => directoryIdentity(stagedFolders[name])));
+      const recovery = {
+        serverId, restoreOperationId: operationId, backupId: preChangeBackupId,
+        targetBackupId: backupId, child,
+        original: identity, staged: stagedIdentity,
+        originalSignature: [input.live.saves, input.live.config, input.live.mods].map(contentSignature),
+        stagedSignature: stagedSignatures,
+        state: 'staged',
+      };
+      await onState({ phase: 'staged', recovery });
+      for (let index = 0; index < names.length; index++) {
+        const name = names[index];
+        await recheck();
+        const currentIdentity = await directoryIdentity(input.liveFolders[index]);
+        const currentScan = await scan(input.liveFolders[index], `live ${name}`, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, input.context.mount);
+        if (currentIdentity !== identity[index] || contentSignature(currentScan) !== recovery.originalSignature[index]) {
+          throw fail(`The live ${name} directory changed immediately before replacement; restore was stopped.`);
+        }
+        await onState({ phase: `moving-original-${name}`, recovery: { ...recovery, state: `moving-original-${name}` } });
+        await rename(descriptorPath(input.data, name), descriptorPath(originalDir, name));
+        swapped = true;
+        await Promise.all([input.data.sync(), originalDir.sync()]);
+        await this.#hooks?.afterRestoreRename?.(name, 'original-moved');
+        const moved = await openDir(originalDir, name, { mount: input.context.mount });
+        try {
+          if (await directoryIdentity(moved) !== identity[index]
+            || contentSignature(await scan(moved, `original ${name}`, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, input.context.mount)) !== recovery.originalSignature[index]) {
+            throw fail(`The original ${name} directory changed while it was moved; recovery is required.`, 'uncertain');
+          }
+        } finally { await moved.close(); }
+        await recheck();
+        await onState({ phase: `installing-${name}`, recovery: { ...recovery, state: `installing-${name}` } });
+        if (contentSignature(await scan(stagedFolders[name], `staged ${name}`, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, input.context.mount)) !== recovery.stagedSignature[index]) {
+          throw fail(`The staged ${name} directory changed before installation; recovery is required.`, 'uncertain');
+        }
+        await rename(descriptorPath(stage, name), descriptorPath(input.data, name));
+        await Promise.all([input.data.sync(), stage.sync()]);
+        await this.#hooks?.afterRestoreRename?.(name, 'replacement-installed');
+        const installed = await openDir(input.data, name, { mount: input.context.mount, privateDir: true });
+        try {
+          if (await directoryIdentity(installed) !== stagedIdentity[index]
+            || contentSignature(await scan(installed, `installed ${name}`, this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, input.context.mount)) !== recovery.stagedSignature[index]) {
+            throw fail(`The staged ${name} directory could not be verified after replacement; recovery is required.`, 'uncertain');
+          }
+        } finally { await installed.close(); }
+        await onState({ phase: `installed-${name}`, recovery: { ...recovery, state: `installed-${name}` } });
+      }
+      await recheck();
+      await this.#verifyInstalledData(view, child, input);
+      await recheck();
+      const verified = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId });
+      try {
+        await this.#closeRestoreInputs(verified);
+      } catch (error) {
+        throw fail(`The restored data could not be verified after replacement; recovery is required (${error.message}).`, 'uncertain');
+      }
+      await onState({ phase: 'restore-applied', recovery: { ...recovery, state: 'applied' } });
+      await recheck();
+      return { backupId, preChangeBackupId, target: input.willLoad, stageBytes: input.stageBytes, recovery };
+    } catch (error) {
+      const result = describe(error);
+      if (swapped && result.outcome === 'failed') {
+        result.outcome = 'uncertain';
+        result.message += ' Some directories may already have been replaced; all originals and staged data are preserved for explicit rollback.';
+      } else if (tx && !swapped && result.outcome === 'failed') {
+        result.message += ' Incomplete restore staging was preserved under .manager/restores and is not live data.';
+      }
+      throw result;
+    } finally {
+      await closeAll(handles);
+      if (input) await this.#closeRestoreInputs(input);
+      await closeAll(tx?.handles ?? []);
+    }
+  }
+
+  async rollbackRestore({ view, serverId, restoreOperation, rollbackOperationId, expectedFingerprint, expectedSnapshot,
+    recheck = async () => {}, onState = async () => {} }) {
+    if (typeof expectedFingerprint !== 'string' || !Array.isArray(expectedSnapshot)) {
+      throw fail('The confirmed rollback preview is missing its state snapshot.');
+    }
+    const recovery = restoreOperation.recovery;
+    const root = await openDir(null, view);
+    const handles = [root];
+    let mount;
+    let data;
+    let originalDir;
+    let replacedDir;
+    const names = ['saves', 'config', 'mods'];
+    let changed = false;
+    try {
+      mount = await mountId(root);
+      const openChild = async (parent, name, create = false) => {
+        const handle = await openDir(parent, name, { mount, create, privateDir: true });
+        handles.push(handle);
+        return handle;
+      };
+      const manager = await openChild(root, '.manager');
+      const restores = await openChild(manager, 'restores');
+      const server = await openChild(restores, serverId);
+      const directory = await openChild(server, restoreOperation.id);
+      originalDir = await openChild(directory, 'original');
+      const replacedRoot = await openChild(directory, 'replaced', true);
+      replacedDir = await openChild(replacedRoot, rollbackOperationId, true);
+      data = await openDir(root, recovery.child, { mount });
+      handles.push(data);
+      await onState({ phase: 'rollback-verifying', rollbackOf: restoreOperation.id });
+      if (expectedSnapshot.length !== names.length) {
+        throw fail('The confirmed rollback preview does not match the recovery state.');
+      }
+      for (let index = 0; index < names.length; index++) {
+        const name = names[index];
+        const snapshot = expectedSnapshot[index];
+        if (snapshot.name !== name) throw fail('The confirmed rollback preview directory order is invalid.');
+        await recheck();
+        const current = await openDir(data, name, { mount, optional: true });
+        let original;
+        try {
+          original = await openDir(originalDir, name, { mount, optional: true });
+          const currentId = current ? await directoryIdentity(current) : null;
+          const originalId = original ? await directoryIdentity(original) : null;
+          if (currentId !== snapshot.currentId || originalId !== snapshot.savedId) {
+            throw fail(`The ${name} directory changed after rollback preview; no data was moved.`, 'uncertain');
+          }
+          if (current) await this.#verifySnapshotFiles(current, snapshot.currentSignature, snapshot.currentHashes,
+            `rollback preflight ${name}`, mount);
+          if (original && contentSignature(await scan(original, `rollback preflight original ${name}`,
+            this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount)) !== recovery.originalSignature[index]) {
+            throw fail(`The saved original ${name} directory changed after rollback preview; no data was moved.`, 'uncertain');
+          }
+        } finally {
+          await current?.close().catch(() => {});
+          await original?.close().catch(() => {});
+        }
+      }
+      for (let index = 0; index < names.length; index++) {
+        const name = names[index];
+        const snapshot = expectedSnapshot[index];
+        await recheck();
+        const expected = recovery.original[index];
+        let current;
+        let original;
+        let hasCurrent;
+        try {
+          current = await openDir(data, name, { mount, optional: true });
+          original = await openDir(originalDir, name, { mount, optional: true });
+          if (!current && !original) throw fail(`Rollback stopped safely: both live and recovery ${name} directories are missing.`, 'uncertain');
+          const currentId = current ? await directoryIdentity(current) : null;
+          const originalId = original ? await directoryIdentity(original) : null;
+          hasCurrent = current !== null;
+          if (currentId !== snapshot.currentId || originalId !== snapshot.savedId) {
+            throw fail(`The ${name} directory changed after rollback preview; rollback stopped safely.`, 'uncertain');
+          }
+          if (currentId === expected) {
+            if (contentSignature(await scan(current, `rollback original ${name}`,
+              this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount))
+              !== recovery.originalSignature[index]) {
+              throw fail(`The live original ${name} directory changed after rollback preview; rollback stopped safely.`, 'uncertain');
+            }
+            await this.#verifySnapshotFiles(current, snapshot.currentSignature, snapshot.currentHashes,
+              `rollback original ${name}`, mount);
+            continue;
+          }
+          if ((currentId !== null && currentId !== recovery.staged[index]) || originalId !== expected) {
+            throw fail(`Rollback stopped safely: ${name} changed outside the restore and its original directory is not available.`, 'uncertain');
+          }
+          if (current) await this.#verifySnapshotFiles(current, snapshot.currentSignature, snapshot.currentHashes,
+            `rollback preserved live ${name}`, mount);
+          if (contentSignature(await scan(original, `rollback original ${name}`,
+            this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount))
+            !== recovery.originalSignature[index]) {
+            throw fail(`The saved original ${name} directory changed after rollback preview; rollback stopped safely.`, 'uncertain');
+          }
+        } finally {
+          await current?.close().catch(() => {});
+          await original?.close().catch(() => {});
+        }
+        await onState({ phase: `rollback-${name}-preserving-current`, rollbackOf: restoreOperation.id, changed: true });
+        if (hasCurrent) {
+          await rename(descriptorPath(data, name), descriptorPath(replacedDir, name));
+          changed = true;
+          await Promise.all([data.sync(), replacedDir.sync()]);
+          const preserved = await openDir(replacedDir, name, { mount });
+          try {
+            if (await directoryIdentity(preserved) !== snapshot.currentId) {
+              throw fail(`The current ${name} directory could not be verified in rollback recovery; it remains preserved.`, 'uncertain');
+            }
+            await this.#verifySnapshotFiles(preserved, snapshot.currentSignature, snapshot.currentHashes,
+              `preserved pre-rollback ${name}`, mount);
+          } finally {
+            await preserved.close();
+          }
+          await this.#hooks?.afterRollbackRename?.(name, 'current-preserved');
+          await onState({ phase: `rollback-${name}-current-preserved`, rollbackOf: restoreOperation.id, changed: true });
+        }
+        await onState({ phase: `rollback-${name}-restoring-original`, rollbackOf: restoreOperation.id, changed: true });
+        await rename(descriptorPath(originalDir, name), descriptorPath(data, name));
+        changed = true;
+        await Promise.all([data.sync(), originalDir.sync(), replacedDir.sync()]);
+        const restored = await openDir(data, name, { mount });
+        try {
+          if (await directoryIdentity(restored) !== expected
+            || contentSignature(await scan(restored, `restored original ${name}`,
+              this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount)) !== recovery.originalSignature[index]) {
+            throw fail(`The original ${name} directory could not be verified after rollback; recovery data remains preserved.`, 'uncertain');
+          }
+        } finally {
+          await restored.close();
+        }
+      }
+      for (let index = 0; index < names.length; index++) {
+        await recheck();
+        const name = names[index];
+        const liveOriginal = await openDir(data, name, { mount });
+        const identity = await directoryIdentity(liveOriginal);
+        const signature = contentSignature(await scan(liveOriginal, `final rollback verification ${name}`,
+          this.#limits.maxSaves + this.#limits.maxConfigFiles + this.#limits.maxModEntries, mount));
+        await liveOriginal.close();
+        if (identity !== recovery.original[index] || signature !== recovery.originalSignature[index]) {
+          throw fail(`The restored original ${name} directory changed before rollback completed; all recovery directories remain preserved.`, 'uncertain');
+        }
+        const snapshot = expectedSnapshot[index];
+        if (snapshot.currentId === recovery.staged[index]) {
+          const preserved = await openDir(replacedDir, name, { mount, optional: true });
+          if (!preserved) throw fail(`The pre-rollback ${name} directory is missing from recovery; rollback cannot be verified.`, 'uncertain');
+          try {
+            if (await directoryIdentity(preserved) !== snapshot.currentId) {
+              throw fail(`The preserved pre-rollback ${name} directory changed before rollback completed.`, 'uncertain');
+            }
+            await this.#verifySnapshotFiles(preserved, snapshot.currentSignature, snapshot.currentHashes,
+              `final preserved rollback verification ${name}`, mount);
+          } finally {
+            await preserved.close();
+          }
+        }
+      }
+      await onState({ phase: 'rollback-verified', rollbackOf: restoreOperation.id, changed });
+      return { changed, backupId: recovery.backupId, previewFingerprint: expectedFingerprint,
+        preservedCurrent: expectedSnapshot.filter((snapshot) => snapshot.currentId === recovery.staged[names.indexOf(snapshot.name)])
+          .map((snapshot) => snapshot.name) };
+    } catch (error) {
+      const result = describe(error);
+      if (changed && result.outcome === 'failed') {
+        result.outcome = 'uncertain';
+        result.message += ' Partial rollback state and every moved directory are preserved for explicit recovery.';
+      }
+      throw result;
+    } finally {
+      await closeAll(handles);
     }
   }
 
@@ -556,9 +1409,13 @@ export class BackupStore {
         createdAt: metadata.createdAt,
         completedAt: new Date().toISOString(),
         operationId: metadata.operationId,
+        protected: metadata.protected === true,
         consistency: 'offline-container-exited-before-and-after-copy',
         source: metadata.source,
-        saves: results.saves.map(({ name, size, sha256, archive }) => ({ name, size, sha256, archive })),
+        saves: results.saves.map(({ name, size, sha256, archive }) => ({
+          name, size, sha256, archive,
+          mtimeNs: sources.saves.entries.find((entry) => entry.name === name).mtimeNs,
+        })),
         config: {
           present: Boolean(config),
           files: results.config.map(({ name, size, sha256 }) => ({ name, size, sha256 })),

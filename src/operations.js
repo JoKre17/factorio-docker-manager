@@ -1,18 +1,32 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { controlContainer } from './docker.js';
-import { BackupError, newBackupId } from './backups.js';
+import { BackupError, newBackupId, rollbackSnapshotSymbol } from './backups.js';
 import { controlToken, dataDirectoryFor } from './safety.js';
 
 const actions = ['start', 'stop', 'restart'];
-const journalActions = [...actions, 'backup'];
-const disruptive = new Set(['stop', 'restart']);
-const statuses = ['running', 'succeeded', 'failed', 'uncertain'];
+const journalActions = [...actions, 'backup', 'restore', 'rollback'];
+const disruptive = new Set(['stop', 'restart', 'restore', 'rollback']);
+const statuses = ['running', 'succeeded', 'failed', 'uncertain', 'interrupted'];
 const configFields = ['id', 'name', 'image', 'imageId', 'version', 'restartPolicy', 'restartRetries', 'networkMode',
   'mounts', 'portBindings', 'mappingFingerprint'];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const startableStates = ['exited', 'created'];
+const restoreToken = (server, registration, ownership, action, target, fingerprint) =>
+  createHash('sha256').update(JSON.stringify({
+    base: controlToken(server, registration, ownership, action), action, target, fingerprint,
+  })).digest('hex');
+const rollbackRecord = (id, operations, restoreOperationId) => {
+  const record = operations[id];
+  if (record?.id === restoreOperationId && record.action === 'restore') return record;
+  if (record?.action === 'rollback' && record.rollbackOf === restoreOperationId && record.recovery) {
+    return { ...record, id: restoreOperationId, action: 'restore' };
+  }
+  const historical = record?.recoveryHistory?.[restoreOperationId];
+  if (historical?.action === 'restore' && historical.recovery) return historical;
+  return null;
+};
 
 export class OperationError extends Error {
   constructor(message, statusCode = 500) {
@@ -83,6 +97,9 @@ class Journal {
 
 // Results that may hide data-loss risk or an unrecorded outcome must be acknowledged before any further action.
 function blocking(record) {
+  if (record && ['restore', 'rollback'].includes(record.action) && record.recovery && record.status !== 'succeeded') {
+    return true;
+  }
   return Boolean(record && !record.acknowledged
     && (['interrupted', 'uncertain'].includes(record.status) || record.requiresAcknowledgement || record.journalUnresolved));
 }
@@ -144,12 +161,14 @@ export class LifecycleController {
   #latest = new Map();
   #backups;
   #configuration;
-  #backupId = null;
+  #restoreProfile;
+  #dataMutationId = null;
 
   constructor({ socketPath, journalPath, evaluate, stopTimeoutSeconds = 60, requestMarginMs = 30000, settleMs = 2000,
-    backups = null, configuration = async () => null }) {
+    backups = null, configuration = async () => null, restoreProfile = async () => null }) {
     this.#backups = backups;
     this.#configuration = configuration;
+    this.#restoreProfile = restoreProfile;
     this.#socketPath = socketPath;
     this.#journal = new Journal(journalPath);
     this.#evaluate = evaluate;
@@ -164,14 +183,32 @@ export class LifecycleController {
       return { ...record, status: 'interrupted', phase: 'interrupted',
         message: record.action === 'backup'
           ? `The manager stopped or restarted during this backup. No recovery point was replaced, but an incomplete staging directory (incomplete-${record.backupId}) may remain and is not a usable backup. The server was not started.`
-          : 'The manager stopped or restarted during this operation, so its Docker outcome is unknown.' };
+          : record.action === 'restore' || record.action === 'rollback'
+            ? 'The manager stopped during staged restore or rollback. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original directories are available.'
+            : 'The manager stopped or restarted during this operation, so its Docker outcome is unknown.' };
     }
     return record;
   }
 
   // Clients render acknowledgement from this single server-side flag.
   #view(record) {
-    return record ? { ...record, needsAcknowledgement: blocking(record) } : null;
+    if (!record) return null;
+    const { recoveryHistory, ...visible } = record;
+    const rollbackRestoreIds = new Set(
+      Object.values(recoveryHistory ?? {})
+        .filter((historical) => historical?.action === 'restore' && historical.recovery
+          && typeof historical.id === 'string' && /^[a-f0-9-]{36}$/.test(historical.id))
+        .map((historical) => historical.id),
+    );
+    if (record.status !== 'running' && record.action === 'restore' && record.recovery
+      && typeof record.id === 'string' && /^[a-f0-9-]{36}$/.test(record.id)) rollbackRestoreIds.add(record.id);
+    if (record.status !== 'running' && record.action === 'rollback' && record.recovery
+      && typeof record.rollbackOf === 'string' && /^[a-f0-9-]{36}$/.test(record.rollbackOf)) rollbackRestoreIds.add(record.rollbackOf);
+    return {
+      ...visible,
+      rollbackRestoreIds: [...rollbackRestoreIds],
+      needsAcknowledgement: blocking(record),
+    };
   }
 
   async records() {
@@ -194,7 +231,7 @@ export class LifecycleController {
     if (!blocking(record) || record.id !== operationId) {
       throw new OperationError('There is no matching unacknowledged operation result.', 409);
     }
-    const updated = { ...(this.#latest.get(id) ?? operations[id]), acknowledged: true };
+    const updated = { ...record, acknowledged: true };
     delete updated.journalUnresolved;
     await this.#journal.update((current) => {
       if (this.#active.has(id) || (current[id] && current[id].id !== operationId)) {
@@ -206,7 +243,8 @@ export class LifecycleController {
     return this.#view(updated);
   }
 
-  async request(id, action, { token, confirm }) {
+  async request(id, action, requestBody = {}) {
+    const { token, confirm } = requestBody;
     if (!journalActions.includes(action)) throw new OperationError('Unsupported operation.', 404);
     if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) {
       throw new OperationError('A current control token is required.', 400);
@@ -215,21 +253,55 @@ export class LifecycleController {
       throw new OperationError(`Confirm the ${action} explicitly; it interrupts connected players.`, 400);
     }
     if (this.#active.has(id)) throw new OperationError('Another operation is already running for this server.', 409);
-    if (action === 'backup' && this.#backupId) throw new OperationError('Another backup is already running; backups run one at a time.', 409);
+    const mutatesData = ['backup', 'restore', 'rollback'].includes(action);
+    if (mutatesData && this.#dataMutationId) {
+      throw new OperationError('Another backup is already running; restore and rollback are serialized with backups.', 409);
+    }
+    const lockOwner = mutatesData ? randomUUID() : null;
+    if (lockOwner) this.#dataMutationId = lockOwner;
     this.#active.add(id);
     let background = false;
-    if (action === 'backup') this.#backupId = newBackupId();
     try {
       const { operations } = await this.#journal.read();
       const blocked = previousBlock(this.#effective(id, operations));
-      if (blocked) throw new OperationError(blocked, 409);
+      const currentOperation = operations[id]?.status === 'running'
+        ? { ...operations[id], status: 'interrupted', phase: 'interrupted',
+          message: 'The manager stopped or restarted during this operation, so its outcome is unknown.' }
+        : this.#effective(id, operations);
+      const effectiveOperations = { ...operations, ...(currentOperation ? { [id]: currentOperation } : {}) };
+      const rollbackTarget = action === 'rollback' ? rollbackRecord(id, effectiveOperations, requestBody.restoreOperationId) : null;
+      const mayRollbackBlockedRestore = action === 'rollback' && rollbackTarget?.recovery
+        && ['restore', 'rollback'].includes(operations[id]?.action);
+      if (blocked && !mayRollbackBlockedRestore) throw new OperationError(blocked, 409);
+      if (action === 'rollback' && (!rollbackTarget || rollbackTarget.serverId !== id
+        || rollbackTarget.status === 'running' || !rollbackTarget.recovery)) {
+        throw new OperationError('Rollback requires a completed or interrupted restore with a durable recovery record.', 409);
+      }
 
       const record = {
         id: randomUUID(), serverId: id, action, status: 'running', phase: 'checking',
         message: 'Reinspecting the container before changing it.', warnings: [],
         startedAt: new Date().toISOString(), finishedAt: null, acknowledged: false,
       };
-      if (action === 'backup') record.backupId = this.#backupId;
+      const recoveryHistory = { ...(currentOperation?.recoveryHistory ?? {}) };
+      if (currentOperation?.action === 'restore' && currentOperation.recovery) {
+        const restored = { ...currentOperation };
+        delete restored.recoveryHistory;
+        recoveryHistory[currentOperation.id] = restored;
+      }
+      if (Object.keys(recoveryHistory).length) record.recoveryHistory = recoveryHistory;
+      if (action === 'backup') record.backupId = newBackupId();
+      if (action === 'restore') {
+        if (typeof requestBody.backupId !== 'string' || typeof requestBody.previewToken !== 'string') {
+          throw new OperationError('A current restore preview and backup ID are required.', 400);
+        }
+        record.backupId = newBackupId();
+        record.targetBackupId = requestBody.backupId;
+      }
+      if (action === 'rollback') {
+        record.rollbackOf = requestBody.restoreOperationId;
+        record.recovery = rollbackTarget.recovery;
+      }
       try {
         await this.#journal.update((current) => ({ ...current, [id]: record }));
       } catch (error) {
@@ -244,14 +316,33 @@ export class LifecycleController {
         if (!evaluation.registration) throw new OperationError('The container is not adopted.', 404);
         if (!evaluation.server) throw new OperationError('The registered container is missing.', 409);
         const lifecycle = lifecycleFor(evaluation, null);
-        const entry = action === 'backup' ? lifecycle.backup : lifecycle.actions[action];
-        if (!entry.available) throw new OperationError(entry.reason, 409);
-        if (entry.token !== token) {
-          throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
-        }
         if (action === 'backup') {
+          const entry = lifecycle.backup;
+          if (!entry.available) throw new OperationError(entry.reason, 409);
+          if (entry.token !== token) throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
           context = await this.#backupContext(evaluation);
           record.message = 'Reinspected the stopped container; preparing the backup.';
+        } else if (action === 'restore') {
+          context = await this.#restoreContext(evaluation, requestBody.backupId);
+          const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+            action, requestBody.backupId, context.preview.fingerprint);
+          if (requestBody.previewToken !== context.preview.fingerprint || token !== expected) {
+            throw new OperationError('The restore preview, backup or server state changed; preview again.', 409);
+          }
+          record.message = 'The backup and stopped server were revalidated; creating a protected pre-change backup.';
+        } else if (action === 'rollback') {
+          context = await this.#rollbackContext(evaluation, rollbackTarget);
+          const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+            action, rollbackTarget.id, context.preview.fingerprint);
+          if (requestBody.previewToken !== context.preview.fingerprint || token !== expected) {
+            throw new OperationError('The rollback preview or server state changed; preview again.', 409);
+          }
+          context.restoreOperation = rollbackTarget;
+          record.message = 'The stopped server and rollback directories were revalidated.';
+        } else {
+          const entry = lifecycle.actions[action];
+          if (!entry.available) throw new OperationError(entry.reason, 409);
+          if (entry.token !== token) throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
         }
         record.serverName = evaluation.server.name;
         record.previousState = evaluation.server.state;
@@ -273,24 +364,56 @@ export class LifecycleController {
         throw error;
       }
       background = true;
-      this.#execute(id, action, record, evaluation, context).catch((error) => {
+      this.#execute(id, action, record, evaluation, context, lockOwner).catch((error) => {
         console.error('Lifecycle operation failed unexpectedly:', error.message);
         this.#active.delete(id);
-        if (action === 'backup') this.#backupId = null;
+        if (lockOwner && this.#dataMutationId === lockOwner) this.#dataMutationId = null;
       });
       return this.#view(record);
     } finally {
       if (!background) {
         this.#active.delete(id);
-        if (action === 'backup') this.#backupId = null;
+        if (lockOwner && this.#dataMutationId === lockOwner) this.#dataMutationId = null;
       }
     }
   }
 
-  async #execute(id, action, record, before, context) {
+  async previewRestore(id, backupId) {
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) throw new OperationError('The adopted container is missing.', 404);
+    const blocked = previousBlock(await this.current(id));
+    if (blocked) throw new OperationError(blocked, 409);
+    const context = await this.#restoreContext(evaluation, backupId);
+    return {
+      ...context.preview,
+      token: restoreToken(evaluation.server, evaluation.registration, evaluation.ownership, 'restore', backupId, context.preview.fingerprint),
+    };
+  }
+
+  async previewRollback(id, restoreOperationId) {
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) throw new OperationError('The adopted container is missing.', 404);
+    const { operations } = await this.#journal.read();
+    const effective = this.#effective(id, operations);
+    const restoreOperation = rollbackRecord(id, { ...operations, ...(effective ? { [id]: effective } : {}) }, restoreOperationId);
+    if (!restoreOperation || restoreOperation.serverId !== id
+      || !restoreOperation.recovery || restoreOperation.status === 'running') {
+      throw new OperationError('No completed or interrupted restore with a durable rollback path was found.', 409);
+    }
+    const context = await this.#rollbackContext(evaluation, restoreOperation);
+    return {
+      ...context.preview,
+      token: restoreToken(evaluation.server, evaluation.registration, evaluation.ownership, 'rollback',
+        restoreOperation.id, context.preview.fingerprint),
+    };
+  }
+
+  async #execute(id, action, record, before, context, lockOwner) {
     let outcome;
     try {
       if (action === 'backup') outcome = await this.#backup(id, record, before, context);
+      else if (action === 'restore') outcome = await this.#restore(id, record, before, context);
+      else if (action === 'rollback') outcome = await this.#rollback(id, record, before, context);
       else if (action === 'restart') outcome = await this.#restart(id, record, before);
       else outcome = await this.#step(id, action, record, before.server);
     } catch (error) {
@@ -299,7 +422,7 @@ export class LifecycleController {
     }
     const final = { ...record, status: outcome.status, phase: 'finished', message: outcome.message,
       finishedAt: new Date().toISOString() };
-    if (outcome.forced || (action === 'backup' && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
+    if (outcome.forced || (['backup', 'restore', 'rollback'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
     try {
       await this.#journal.update((current) => ({ ...current, [id]: final }));
     } catch (error) {
@@ -310,7 +433,7 @@ export class LifecycleController {
     }
     this.#latest.set(id, final);
     this.#active.delete(id);
-    if (action === 'backup') this.#backupId = null;
+    if (lockOwner && this.#dataMutationId === lockOwner) this.#dataMutationId = null;
   }
 
   async #backupContext(evaluation) {
@@ -323,8 +446,42 @@ export class LifecycleController {
     return { location, configuration };
   }
 
+  async #restoreContext(evaluation, backupId) {
+    const lifecycle = lifecycleFor(evaluation, null);
+    if (lifecycle.blockedReason) throw new OperationError(lifecycle.blockedReason, 409);
+    if (evaluation.server.state !== 'exited') {
+      throw new OperationError('Restore requires a confirmed stopped (exited) server.', 409);
+    }
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !location) throw new OperationError('The verified server data mapping is unavailable.', 409);
+    const profile = await this.#restoreProfile(evaluation.server);
+    if (!profile || !profile.loadingMode || profile.fingerprint !== await this.#configuration(evaluation.server)) {
+      throw new OperationError('The actual upstream loading configuration is unavailable or changed; restore was blocked.', 409);
+    }
+    const preview = await this.#backups.previewRestore({
+      view: location.view, child: location.child, serverId: evaluation.server.id, backupId,
+      loadingMode: profile.loadingMode,
+      imageId: evaluation.server.imageId,
+    });
+    return { location, profile, configuration: profile.fingerprint, preview };
+  }
+
+  async #rollbackContext(evaluation, restoreOperation) {
+    const { server, ownership, drift } = evaluation;
+    if (ownership.status !== 'verified' || ownership.conflicts.length || drift.length) {
+      throw new OperationError('Rollback requires verified ownership and an undrifted container.', 409);
+    }
+    if (server.state !== 'exited') throw new OperationError('Rollback requires a stopped (exited) server.', 409);
+    const location = dataDirectoryFor(server, evaluation.ownershipContext);
+    if (!this.#backups || !location) throw new OperationError('The verified server data mapping is unavailable.', 409);
+    const preview = await this.#backups.previewRollback({
+      view: location.view, serverId: server.id, restoreOperation,
+    });
+    return { location, preview };
+  }
+
   // A backup never starts the container, whatever its outcome.
-  async #backup(id, record, before, context) {
+  async #backup(id, record, before, context, protectedBackup = false) {
     const unchanged = (value, other, fields) => fields.every((field) => same(value[field], other[field]));
     const recheck = async () => {
       let evaluation;
@@ -354,6 +511,7 @@ export class LifecycleController {
         onPhase: (phase, message) => { record.phase = phase; record.message = message; },
         metadata: {
           createdAt: record.startedAt, operationId: record.id,
+          protected: protectedBackup,
           source: { name: server.name, image: server.image, imageId: server.imageId, factorioVersion: server.version,
             exitCode: server.exitCode, startedAt: server.startedAt, finishedAt: server.finishedAt, restartPolicy: server.restartPolicy },
         },
@@ -366,6 +524,117 @@ export class LifecycleController {
         return { status: 'uncertain', message: 'The backup could not be verified; the server was not started.' };
       }
       return { status: error.outcome, message: `${error.message} The server was not started.` };
+    }
+  }
+
+  async #recheckRestore(id, before, context) {
+    let evaluation;
+    let profile;
+    try {
+      evaluation = await this.#evaluate(id);
+      if (evaluation.server) profile = await this.#restoreProfile(evaluation.server);
+    } catch {
+      throw new BackupError('The container could not be reinspected during restore; no further directory changes were attempted.', 'uncertain');
+    }
+    const location = evaluation.server && dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!evaluation.registration || !evaluation.server || !profile
+      || evaluation.server.state !== 'exited' || profile.fingerprint !== context.profile.fingerprint
+      || !location || location.view !== context.location.view || location.child !== context.location.child
+      || !same(evaluation.registration, before.registration)
+      || evaluation.ownership.status !== 'verified' || evaluation.ownership.conflicts.length
+      || evaluation.ownership.mappingFingerprint !== before.ownership.mappingFingerprint
+      || evaluation.drift.length
+      || !same(evaluation.server, before.server)) {
+      throw new BackupError('The stopped container, registration, data mapping or upstream loading mode changed during restore; no further directory changes were attempted.', 'uncertain');
+    }
+  }
+
+  async #persistRestoreState(id, record, state) {
+    if (state.recovery) record.recovery = state.recovery;
+    if (state.rollbackOf) record.rollbackRecoveryState = state;
+    record.phase = state.phase;
+    record.message = `Restore recovery state recorded: ${state.phase}.`;
+    await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+  }
+
+  async #restore(id, record, before, context) {
+    const protectedBackup = await this.#backup(id, record, before, context, true);
+    if (protectedBackup.status !== 'succeeded') {
+      return {
+        status: protectedBackup.status,
+        message: `Restore was not applied because the verified pre-change backup failed. ${protectedBackup.message}`,
+      };
+    }
+    record.preChangeBackupId = record.backupId;
+    record.phase = 'pre-change-backed-up';
+    record.message = `Protected pre-change backup ${record.preChangeBackupId} was verified; staging the selected restore.`;
+    await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+    try {
+      const result = await this.#backups.restore({
+        view: context.location.view,
+        child: context.location.child,
+        serverId: id,
+        backupId: record.targetBackupId,
+        operationId: record.id,
+        loadingMode: context.profile.loadingMode,
+        imageId: before.server.imageId,
+        expectedFingerprint: context.preview.fingerprint,
+        preChangeBackupId: record.preChangeBackupId,
+        recheck: () => this.#recheckRestore(id, before, context),
+        onState: (state) => this.#persistRestoreState(id, record, state),
+      });
+      return {
+        status: 'succeeded',
+        message: `Restore ${result.backupId} was staged and verified, then installed while the server remained stopped. The inspected upstream mode is ${context.profile.loadingMode.selection}; it is configured to load ${result.target} on its next startup. A protected pre-change backup (${result.preChangeBackupId}) and explicit rollback path remain available. No multi-directory atomicity is claimed.`,
+      };
+    } catch (error) {
+      if (!(error instanceof BackupError)) {
+        console.error('Restore failed unexpectedly:', error.message);
+        return { status: 'uncertain', message: 'Restore could not be verified; the server remains stopped and recovery data was preserved.' };
+      }
+      return { status: error.outcome, message: `${error.message} The server remains stopped; protected recovery data was preserved.` };
+    }
+  }
+
+  async #rollback(id, record, before, context) {
+    const recheck = async () => {
+      const evaluation = await this.#evaluate(id);
+      const location = evaluation.server && dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+      if (!evaluation.registration || !evaluation.server || evaluation.server.state !== 'exited'
+        || !location || location.view !== context.location.view || location.child !== context.location.child
+        || evaluation.ownership.status !== 'verified' || evaluation.ownership.conflicts.length
+        || evaluation.ownership.mappingFingerprint !== before.ownership.mappingFingerprint
+        || evaluation.drift.length || !same(evaluation.registration, before.registration)
+        || !same(evaluation.server, before.server)) {
+        throw new BackupError('The stopped container or its ownership changed during rollback; no further directory changes were attempted.', 'uncertain');
+      }
+    };
+    try {
+      const result = await this.#backups.rollbackRestore({
+        view: context.location.view,
+        serverId: id,
+        restoreOperation: context.restoreOperation,
+        rollbackOperationId: record.id,
+        expectedFingerprint: context.preview.fingerprint,
+        expectedSnapshot: context.preview[rollbackSnapshotSymbol],
+        recheck,
+        onState: async (state) => {
+          record.phase = state.phase;
+          record.rollbackRecoveryState = state;
+          record.message = `Rollback recovery state recorded: ${state.phase}.`;
+          await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+        },
+      });
+      return {
+        status: 'succeeded',
+        message: `The original live saves, configuration and mod settings were restored from protected directory identities. The confirmed pre-rollback live directories were preserved and verified${result.preservedCurrent.length ? ` (${result.preservedCurrent.join(', ')})` : ''} under .manager/restores/${context.restoreOperation.id}/replaced/${record.id}. The server remains stopped; no multi-directory atomicity is claimed. Recovery backup ${result.backupId} remains available.`,
+      };
+    } catch (error) {
+      if (!(error instanceof BackupError)) {
+        console.error('Rollback failed unexpectedly:', error.message);
+        return { status: 'uncertain', message: 'Rollback could not be verified; the server remains stopped and recovery data was preserved.' };
+      }
+      return { status: error.outcome, message: `${error.message} The server remains stopped; recovery data was preserved.` };
     }
   }
 

@@ -183,25 +183,76 @@ same-origin; the body is limited to 2 KiB. The manager does not set a restart
 policy, change environment or save selection, or remove containers; Docker
 restart policies other than `no` are displayed as warnings.
 
-Implemented backup storage is `<data>/.manager/backups/<server-id>/<id>/`
-(manifest.json, saves, config, mods). Conceptual future storage (not implemented):
+Backup storage is `<data>/.manager/backups/<server-id>/<id>/`
+(manifest.json, saves, config, mods). Restore staging and original directories
+are kept separately from live saves:
 
 ```text
-servers/<server-id>/
-  live/                 # Factorio data; mounted into that server
-  backups/manual/       # manual and protected pre-change backups
-  backups/retention/    # automatically retained snapshots
-  staging/              # uploads and prepared restores
+.manager/
+  backups/<server-id>/<backup-id>/
+  restores/<server-id>/<operation-id>/
+    stage/
+    original/
+    replaced/
 ```
 
 Keep backups outside live saves, so the upstream latest-save behavior cannot
-select them accidentally. Separate the running world, next-start selection and
-backups. Upstream supports latest-save and fixed `SAVE_NAME` modes; deterministic
-switching must respect the actual configured mode and must not rely solely on
-timestamps. An optional wrapper or derived image may be considered later
-without changing upstream or altering its defaults. Back up, validate, stage
-and allow rollback before destructive operations; after uncertainty or failure
-leave the server stopped and recovery data intact.
+select them accidentally. Restore/rollback are offline operations and replace
+only `saves`, `config` and `mods`; they do not alter the container environment
+or start the server. The manager inspects the actual upstream profile: latest
+mode relies on unique backed-up ZIP mtimes, fixed mode requires its configured
+`SAVE_NAME`, and generation-on-start is unsupported. A restore also requires
+the exact inspected Factorio image ID recorded in the backup; changing and
+reviewing the container image does not make an older backup compatible.
+Unexpected live mod-directory files are refused, so unrecorded archives cannot
+affect the restored mod selection. Mod archives are not copied; every required
+mod hash must match a live file.
+
+For latest-save mode, the manager preserves all backed-up ZIP timestamp
+ordering, fsyncs each timestamp-adjusted staged save, and checks the actual
+filesystem timestamps before replacement. If filesystem rounding changes the
+ordering or makes the newest save ambiguous, staging fails without touching
+live data. The pinned real-upstream test observes Factorio 2.1.24 selecting
+the newer ZIP with a one-millisecond timestamp difference; this observation is
+not generalized to arbitrary Factorio versions or filesystems.
+
+The original live directory identities and staged replacements are journaled
+through individual renames with directory synchronization. A protected
+pre-change backup is retained separately. This is **not** atomic across the
+three directories. An interrupted or uncertain operation keeps the server
+stopped and blocks normal controls until explicit rollback; rollback verifies
+the original directory identities and preserves the current live directories
+under `replaced/<rollback-id>` before restoring those originals. The preview
+summarizes the current state and its confirmation token binds the directory
+snapshot; changes after confirmation or during rollback stop further
+replacement. The preserved current directories are checked after each rename
+and at completion, allowing rollback after Factorio has legitimately written
+to a restored world without discarding those writes. Recovery history survives
+later start/stop operations. Retention,
+off-host backups, upload staging and changing next-start selection remain
+future work; do not infer atomicity or Factorio loadability from these checks.
+
+## Staged restore and rollback
+
+`src/backups.js` verifies the selected backup manifest and copied-file hashes,
+checks the selected upstream save and required mod hashes, computes staging
+space, stages and verifies the replacement directories, then rechecks the live
+data before each rename. `src/operations.js` serializes backups/restores and
+rollbacks, requires a stopped adopted server with verified ownership, persists
+recovery phases, creates the protected pre-change backup and exposes preview
+and confirmation tokens. The UI never starts the server after restore or
+rollback; start remains an explicit operator action.
+
+`GET /api/servers/{id}/backups/{backup-id}/restore-preview` returns the
+selection mode, target save, required mod filenames, staging estimate and a
+fingerprint. `POST /api/servers/{id}/operations/restore` requires the current
+token, fingerprint, backup ID and `confirm: true`. Rollback uses
+`GET /api/servers/{id}/operations/{restore-operation-id}/rollback-preview` and
+`POST /api/servers/{id}/operations/rollback`, naming the restore operation and
+confirming its current preview. Stale tokens, changed mappings, unsupported
+loading semantics and external directory changes fail closed. Same-disk
+recovery and per-process locks do not prevent external writers or eliminate
+the residual race after a final check.
 
 ## Networking
 

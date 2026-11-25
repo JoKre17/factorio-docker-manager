@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { discoverInventory, inspectSaveFolderConfiguration, readContainerLogs } from './docker.js';
+import { discoverInventory, inspectSaveFolderConfiguration, inspectUpstreamRestoreProfile, readContainerLogs } from './docker.js';
 import { BackupError, BackupStore, backupLimits } from './backups.js';
 import { RegistrationError, RegistrationStore } from './registrations.js';
 import { LifecycleController, OperationError, lifecycleFor } from './operations.js';
@@ -119,12 +119,19 @@ export function createApp({
   },
   backupHooks = null,
   statfsFn,
+  utimesFn,
 } = {}) {
   const registrations = new RegistrationStore(stateFilePath);
   let activeLogs = 0;
   let activeSaves = 0;
   let activeBackupLists = 0;
-  const backups = new BackupStore({ limits: backupLimitOverrides, hooks: backupHooks, ...(statfsFn ? { statfsFn } : {}) });
+  let activeRecoveryPreviews = 0;
+  const backups = new BackupStore({
+    limits: backupLimitOverrides,
+    hooks: backupHooks,
+    ...(statfsFn ? { statfsFn } : {}),
+    ...(utimesFn ? { utimesFn } : {}),
+  });
   async function inventory() {
     const result = await discoverInventory(dockerSocketPath, { selfId: dataView ? selfId : null });
     result.ownershipContext = dataView
@@ -144,9 +151,62 @@ export function createApp({
   const lifecycle = new LifecycleController({
     socketPath: dockerSocketPath, journalPath: operationsFilePath, evaluate, stopTimeoutSeconds, requestMarginMs, settleMs,
     backups, configuration: (server) => inspectSaveFolderConfiguration(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
+    restoreProfile: (server) => inspectUpstreamRestoreProfile(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
   });
   return createServer(async (request, response) => {
-    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|acknowledge)$/.exec(request.url ?? '');
+    const restorePreview = /^\/api\/servers\/([a-f0-9]{64})\/backups\/([0-9]{8}T[0-9]{6}Z-[a-f0-9]{16})\/restore-preview$/.exec(request.url ?? '');
+    if (restorePreview) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeRecoveryPreviews >= 1) {
+        json(response, 503, { error: 'A restore or rollback preview is already running; retry shortly.' });
+        return;
+      }
+      activeRecoveryPreviews++;
+      try {
+        json(response, 200, await lifecycle.previewRestore(restorePreview[1], restorePreview[2]));
+      } catch (error) {
+        const known = error instanceof OperationError || error instanceof BackupError;
+        if (!known) console.error('Restore preview failed:', error.message);
+        json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Restore preview is unavailable; no data was changed.',
+        });
+      } finally {
+        activeRecoveryPreviews--;
+      }
+      return;
+    }
+
+    const rollbackPreview = /^\/api\/servers\/([a-f0-9]{64})\/operations\/([a-f0-9-]{36})\/rollback-preview$/.exec(request.url ?? '');
+    if (rollbackPreview) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeRecoveryPreviews >= 1) {
+        json(response, 503, { error: 'A restore or rollback preview is already running; retry shortly.' });
+        return;
+      }
+      activeRecoveryPreviews++;
+      try {
+        json(response, 200, await lifecycle.previewRollback(rollbackPreview[1], rollbackPreview[2]));
+      } catch (error) {
+        const known = error instanceof OperationError || error instanceof BackupError;
+        if (!known) console.error('Rollback preview failed:', error.message);
+        json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Rollback preview is unavailable; no data was changed.',
+        });
+      } finally {
+        activeRecoveryPreviews--;
+      }
+      return;
+    }
+
+    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|acknowledge)$/.exec(request.url ?? '');
     if (operation) {
       if (request.method !== 'POST') {
         response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });

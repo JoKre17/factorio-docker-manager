@@ -13,8 +13,10 @@ case-insensitive `.zip` files and metadata in `/factorio/saves`; it never reads
 or modifies save contents. The listing has strict configuration and folder-layout
 requirements and is not an authoritative inventory of saves used by Factorio.
 Manual offline backups of stopped, verified servers are available
-(see [development](docs/development.md#offline-backups)). Configuration editing
-and save upload/selection/restore are not implemented.
+(see [development](docs/development.md#offline-backups)); staged restore and
+explicit rollback are available for the supported upstream loading modes
+(see [staged restore and rollback](docs/development.md#staged-restore-and-rollback)).
+Configuration editing and save upload/selection are not implemented.
 
 The project is independent of the third-party
 [Factorio Docker image](https://github.com/factoriotools/factorio-docker);

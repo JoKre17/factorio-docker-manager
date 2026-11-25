@@ -58,8 +58,10 @@
 
 Backup decisions (implemented): backups live under `.manager/backups`, are
 immutable once committed, are staged and committed by atomic rename, never
-auto-deleted, and a failed backup blocks starting until acknowledged. Retention,
-off-host copies, mod archive copying and restore remain open.
+auto-deleted, and a failed backup blocks starting until acknowledged. Staged
+restore and explicit rollback are implemented; restore keeps the server stopped
+and never claims multi-directory atomicity. Retention, off-host copies and mod
+archive copying remain open.
 
 These are intended design decisions, not claims that the features exist.
 Detailed design choices such as a future controller boundary, backup retention

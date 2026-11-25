@@ -35,15 +35,24 @@ Unless noted otherwise, features below are **planned**, not implemented. See
   selection remain unknown. See the [safe data access limits](roadmap.md#5-safe-data-access-and-save-inventory).
 - Future: browse/download, upload, rename and delete saves, and generate worlds
   in isolated staging using the server's version, mods and map settings.
-- Select a next-start save, upload and activate, restore, and roll back. Preview
-  and confirm destructive actions; distinguish current, selected and backup
-  saves. Record the latest confirmed save without accidentally loading an older
-  one. Safely support the upstream loading mode actually in use.
-- Start with completed, consistent offline backups. Make and verify a protected
-  pre-change backup before switching or restoring. Validate upload sizes,
-  filenames, paths and archives, check free space, stage writes and use atomic
-  replacement where possible. Do not silently resume after uncertain or failed
-  operations; retain recovery data and enough state for crash recovery.
+- **Implemented (feature 7):** staged offline restore with a verified protected
+  pre-change backup, an explicit preview/confirmation flow and explicit
+  rollback, for supported inspected upstream loading modes. It fails closed on
+  a different source image ID, missing/changed or extra mod files, unsupported
+  save selection, unsafe timestamp rounding, insufficient space, interruption
+  and data changes after rollback confirmation. Rollback preserves and
+  verifies legitimate post-restore directory changes. It does not claim
+  atomicity across directory replacement; see
+  [development](development.md#staged-restore-and-rollback).
+- Select a next-start save and upload/activate it. Distinguish current,
+  selected and backup saves. Record the latest confirmed save without
+  accidentally loading an older one. Safely support the upstream loading mode
+  actually in use.
+- **Implemented (feature 6):** completed, consistent offline backups, with a
+  protected pre-change backup before restore. Future uploads must validate
+  sizes, filenames, paths and archives, check free space and stage writes.
+  Do not silently resume after uncertain or failed operations; retain recovery
+  data and enough state for crash recovery.
 - Offer configurable time-based retention: for example all snapshots from the
   last hour, one per hour for the rest of the last day, and one per six hours
   for the rest of the last week. Preview deletions, protect manual/pre-change
@@ -65,10 +74,10 @@ Unless noted otherwise, features below are **planned**, not implemented. See
 
 ## Additional ideas and future security improvements
 
-- Extend the minimal lifecycle journal into a general operation journal with
-  history, a recovery checklist for interrupted operations, and notification
+- Expand the minimal lifecycle journal into a queryable operation history
+  with a recovery checklist for interrupted operations, and add notification
   of external restarts or unexpected exits; add a Factorio-aware readiness
-  check (for example RCON or log markers) instead of Docker state alone; include a dry-run preview for restore and retention actions.
+  check (for example RCON or log markers) instead of Docker state alone.
 - Add a read-only diagnostics/export view with secrets redacted and an explicit
   test for backup restorability in an isolated environment.
 - Add authentication, authorization, CSRF protection, secure session

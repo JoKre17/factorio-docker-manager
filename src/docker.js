@@ -164,7 +164,7 @@ const configFileKeys = ['SERVER_SETTINGS_FILE', 'SERVER_ID_FILE', 'SERVER_ADMINL
 
 // With requireDefaultConfigFiles, an active settings/admin/ban/whitelist/id file must be a canonical
 // path directly inside /factorio/config, so a backup of that directory covers it.
-export async function inspectSaveFolderConfiguration(socketPath, server, { requireDefaultConfigFiles = false } = {}) {
+export async function inspectUpstreamRestoreProfile(socketPath, server, { requireDefaultConfigFiles = false } = {}) {
   const details = await dockerGet(socketPath, `/containers/${server.id}/json`);
   const config = details?.Config;
   if (details?.Id !== server.id || details.Image !== server.imageId || config?.Image !== server.image
@@ -199,10 +199,26 @@ export async function inspectSaveFolderConfiguration(socketPath, server, { requi
   }
   const name = values.get('SAVE_NAME');
   if (name && (name === '.' || name === '..' || name.includes('/') || name.includes('\\'))) return null;
-  return createHash('sha256')
+  const loadLatest = values.get('LOAD_LATEST_SAVE') !== 'false';
+  const generateNew = values.get('GENERATE_NEW_SAVE') === 'true';
+  const fingerprint = createHash('sha256')
     .update(JSON.stringify({ values: [...values].sort(([a], [b]) => a.localeCompare(b)),
       entrypoint: config.Entrypoint, command: config.Cmd }))
     .digest('hex');
+  return {
+    fingerprint,
+    loadingMode: {
+      selection: loadLatest ? 'latest-save' : 'fixed-save-name',
+      loadLatestSave: loadLatest,
+      saveName: name || null,
+      generateNewSave: generateNew,
+      semantics: 'Observed from the inspected upstream container environment; the manager does not change it.',
+    },
+  };
+}
+
+export async function inspectSaveFolderConfiguration(socketPath, server, options = {}) {
+  return (await inspectUpstreamRestoreProfile(socketPath, server, options))?.fingerprint ?? null;
 }
 
 const logWireLimit = 4 * 1024 * 1024;

@@ -171,10 +171,18 @@ concurrent requests, interruption and external state changes.
 
 **Prerequisites:** 6.
 
+**Status: implemented** (same-disk staging; see
+[progress](progress.md#feature-7-staged-restore-and-rollback) and
+[development](development.md#staged-restore-and-rollback) for validation and
+limits).
+
 Preview and confirm a restore, create and verify a protected pre-change backup,
 stage and validate the replacement, and keep a rollback path. Record each
 operation's recovery state; preserve data and keep the server stopped on
-failure or uncertainty.
+failure or uncertainty. Require a matching source Factorio image ID and reject
+unrecorded live mod archives. Rollback must preview and preserve the current
+live state after legitimate server writes, while failing closed on changes
+after confirmation.
 
 **Done when:** a successful restore and rollback can be demonstrated using
 isolated test data; interrupted, invalid, insufficient-space and externally

@@ -56,7 +56,7 @@
     </section>
     <section id="backup-list" hidden>
       <h2 id="backups-title"></h2>
-      <p>Offline backups are stored under the manager's private data directory, outside the live saves. Archive checks are structural only and do not prove that Factorio can load a save; mod archives are not copied. Backups are on the same disk as the live data and are not off-host copies. Configuration contents are never displayed.</p>
+      <p>Offline backups are stored under the manager's private data directory, outside the live saves. Archive checks are structural only and do not prove that Factorio can load a save; mod archives are not copied. Restore requires matching mod hashes, creates a protected pre-change backup, and leaves the server stopped. Multi-directory replacement is not atomic; use the explicit rollback path if a restore is interrupted or needs reversing. Backups are on the same disk as the live data and are not off-host copies. Configuration contents are never displayed.</p>
       <button id="refresh-backups" type="button">Refresh backups</button>
       <button id="close-backups" type="button">Close</button>
       <p id="backups-status" role="status" aria-live="polite"></p>
@@ -182,8 +182,16 @@
         for (const backup of data.backups) {
           const item = document.createElement('li');
           item.textContent = backup.status === 'complete'
-            ? `${backup.id} — ${backup.completedAt} — ${backup.totalBytes.toLocaleString()} bytes — ${backup.saves.length} save file(s), Factorio ${backup.source.factorioVersion ?? 'version unknown'}, ${backup.mods.files.length} mod file(s) hashed (archives not copied; not self-contained)`
+            ? `${backup.id}${backup.protected ? ' — protected pre-change recovery' : ''} — ${backup.completedAt} — ${backup.totalBytes.toLocaleString()} bytes — ${backup.saves.length} save file(s), Factorio ${backup.source.factorioVersion ?? 'version unknown'}, ${backup.mods.files.length} mod file(s) hashed (archives not copied; not self-contained)`
             : `${backup.id} — INVALID: ${backup.reason}`;
+          if (backup.status === 'complete') {
+            const restore = document.createElement('button');
+            restore.type = 'button';
+            restore.textContent = backup.protected ? 'Preview protected backup restore' : 'Preview restore';
+            restore.disabled = selectedBackupServer.state !== 'exited';
+            restore.addEventListener('click', () => restoreBackup(selectedBackupServer, backup));
+            item.append(' ', restore);
+          }
           backupsItems.append(item);
         }
       } catch (error) {
@@ -283,6 +291,7 @@
 
     const actionText = {
       start: 'Start', stop: 'Stop gracefully', restart: 'Restart', backup: 'Create offline backup',
+      restore: 'Restore backup', rollback: 'Roll back restore',
     };
 
     async function lifecycleRequest(server, action, body) {
@@ -301,6 +310,44 @@
       await loadServers();
     }
 
+    async function restoreBackup(server, backup) {
+      try {
+        const response = await fetch(`/api/servers/${server.id}/backups/${backup.id}/restore-preview`, { cache: 'no-store' });
+        const preview = await response.json();
+        if (!response.ok) throw new Error(preview.error || `HTTP ${response.status}`);
+        const message = `Restore backup ${backup.id} to ${server.name}?\n\n`
+          + `Upstream mode: ${preview.loadingMode.selection}; the inspected environment will load ${preview.target} on next startup.\n`
+          + `Required mod hashes matched: ${preview.requiredModFiles.length}.\n`
+          + `Staging requires about ${preview.stageBytes.toLocaleString()} bytes, plus the configured reserve.\n`
+          + 'A protected verified pre-change backup will be made first. The server will stay stopped. '
+          + 'Directory replacements occur in separate steps and are not atomic; the original directories remain available for explicit rollback.';
+        if (!confirm(message)) return;
+        await lifecycleRequest(server, 'restore', {
+          token: preview.token, previewToken: preview.fingerprint, backupId: backup.id, confirm: true,
+        });
+      } catch (error) {
+        status.className = 'error';
+        status.textContent = `Restore preview failed; no data was changed: ${error.message}`;
+      }
+    }
+
+    async function rollbackRestore(server, operation) {
+      try {
+        const response = await fetch(`/api/servers/${server.id}/operations/${operation.id}/rollback-preview`, { cache: 'no-store' });
+        const preview = await response.json();
+        if (!response.ok) throw new Error(preview.error || `HTTP ${response.status}`);
+        const currentState = (preview.currentState ?? []).map((entry) =>
+          `${entry.name}: ${entry.state} (${entry.fileCount} files, ${entry.totalBytes.toLocaleString()} bytes)`).join('\n');
+        if (!confirm(`Roll back restore ${operation.id} for ${server.name}?\n\nCurrent directories:\n${currentState || 'State unavailable'}\n\nThe manager will preserve and verify these current directories under the restore recovery path, then restore the original directory identities from ${preview.backupId}. The server must remain stopped. Any change after this preview makes rollback fail closed.`)) return;
+        await lifecycleRequest(server, 'rollback', {
+          token: preview.token, previewToken: preview.fingerprint, restoreOperationId: operation.id, confirm: true,
+        });
+      } catch (error) {
+        status.className = 'error';
+        status.textContent = `Rollback preview failed; no data was changed: ${error.message}`;
+      }
+    }
+
     function lifecycleControls(element, server) {
       const operation = server.operation;
       if (operation) {
@@ -316,6 +363,16 @@
           button.textContent = 'I checked the container; acknowledge result';
           button.addEventListener('click', () => lifecycleRequest(server, 'acknowledge', { operationId: operation.id }));
           element.append(button);
+        }
+        if (operation.rollbackRestoreIds?.length && server.state === 'exited'
+          && server.ownership?.status === 'verified' && !server.drift?.length) {
+          for (const restoreOperationId of operation.rollbackRestoreIds) {
+            const rollback = document.createElement('button');
+            rollback.type = 'button';
+            rollback.textContent = `Preview rollback (${restoreOperationId.slice(0, 8)})`;
+            rollback.addEventListener('click', () => rollbackRestore(server, { id: restoreOperationId }));
+            element.append(rollback);
+          }
         }
       }
       if (!server.lifecycle) return;

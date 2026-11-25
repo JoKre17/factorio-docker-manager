@@ -14,8 +14,10 @@ npm test
 
 The local process defaults to `127.0.0.1:3000`. Test fixtures are in memory;
 HTTP tests use a temporary loopback port and a simulated Docker socket in a new
-temporary directory. Docker integration tests use isolated manager containers.
-No test starts Factorio or uses its data. Follow the
+temporary directory. Docker image integration tests use isolated manager containers and simulated
+Docker/filesystem fixtures. The opt-in restore integration test starts only new
+Factorio containers with dedicated data directories and removes only resources
+it created. No test uses existing Factorio servers or data. Follow the
 isolated integration-test rules in [progress](progress.md).
 Filesystem fixtures use `os.tmpdir()`; set `TMPDIR` to a writable isolated
 directory when necessary. The image integration script sets `TMPDIR=/data`
@@ -358,6 +360,94 @@ the size cap and free-space reserve. After a failed or interrupted backup,
 acknowledge the operation; remove `incomplete-*` directories under
 `.manager/backups/<server>/` manually. Limitations are listed in
 [progress](progress.md#feature-6-offline-backups).
+
+## Staged restore and rollback
+
+The dashboard offers restore from a verified backup and an explicit rollback
+from a completed or interrupted restore. Restore is available only for an
+adopted, verified, undrifted container that is confirmed `exited`, with a
+supported upstream entrypoint/configuration. The preview validates the backup,
+requires an exact match between the backup source image ID and the currently
+inspected server image ID, checks every required hash-only mod file against the
+live mod directory, and rejects any live mod-directory file absent from the
+backup manifest, calculates staging space and reports the save the inspected
+upstream mode is configured to load. Confirmation uses a fresh preview
+fingerprint and control token; stale previews fail with HTTP 409.
+Restore and rollback previews share a one-request concurrency cap because
+validating their file sets can be I/O intensive; excess concurrent requests
+receive HTTP 503 and can be retried.
+
+The manager inspects `LOAD_LATEST_SAVE` and `SAVE_NAME` rather than changing
+them. The supported upstream entrypoint passes `--start-server-load-latest`
+when `LOAD_LATEST_SAVE=true`; the manager compares the saved ZIP modification
+times at full available nanosecond precision and requires a unique newest
+timestamp. It fsyncs each timestamp-adjusted staged file and verifies that the
+filesystem preserved the complete ZIP timestamp ordering; rounding or ties
+that could change the winner fail before live data is replaced. The pinned
+2.1.24 integration test confirms the actual startup log selects the newer ZIP
+when the two ZIP mtimes are one millisecond apart. This does not establish
+semantics for every Factorio version or filesystem.
+For `LOAD_LATEST_SAVE=false`, the configured `SAVE_NAME` must exist in the
+backup. `GENERATE_NEW_SAVE=true`, unsupported profiles and missing or tied
+selection data are refused. Restore does not start the server; start it
+explicitly and inspect its logs/readiness.
+
+Every enabled non-`base` mod must have a matching archived `.zip` hash in the
+backup and the identical live file. This deliberately fails closed for enabled
+mods with no archived hash, including image-bundled DLC that is not present as
+a file in `/factorio/mods`; that bundled-mod case is not yet supported.
+
+Before changing live directories, restore creates and verifies a protected
+pre-change backup. It copies and hashes saves/config/mod settings into
+`.manager/restores/<server-id>/<operation-id>/stage`, validates copied files
+and rechecks the preview, server and mappings. It then moves the existing
+`saves`, `config` and `mods` directory identities into `original` and installs
+the staged directories one at a time. Each phase is written to the durable
+operation journal and each directory rename is synchronized. **This is not an
+atomic multi-directory transaction**: a crash can leave a mixed state.
+
+The server remains stopped throughout. After interruption or any uncertain
+change, lifecycle controls fail closed; use the explicit rollback preview and
+confirmation. The preview summarizes current directory state and the
+confirmation token binds that snapshot. Rollback preserves each current live
+directory by moving it under
+`.manager/restores/<server-id>/<restore-operation-id>/replaced/<rollback-id>`,
+then verifies its identity/content signature before restoring the original
+directory. This supports legitimate server writes after restore without
+discarding them. A change after preview or during rollback is detected and
+stops further replacement; already-moved directories remain in recovery.
+Restore history is kept across later start/stop actions and manager restarts.
+Recovery directories are never auto-deleted. Same-disk recovery is not a
+substitute for off-host backup.
+
+The opt-in actual-upstream check is:
+
+```sh
+sh e2e/factorio-restore.sh
+```
+
+It requires the `docker:dind` image already present on the host and network
+access to pull `factoriotools/factorio:2.1.24` and the manager's Node base
+image. It creates a new `.factorio-restore-validation` directory, a disposable
+privileged Docker-in-Docker container, and only new offline Factorio containers
+with new saves/config. It refuses to reuse an existing directory or named
+container and cleans only resources it created. It does not use or alter the
+shared daemon's containers, volumes or server data. The test verifies actual
+upstream latest-save selection from close restored timestamps, performs an
+actual start/stop, then explicitly rolls back while preserving and verifying
+the post-start live directories before confirming the original save loads
+again. It disables Space Age for this fixture because
+bundled DLC mods are not archived as files under `/factorio/mods`. Do not run
+it on a host where privileged containers are not trusted.
+
+Limitations: structural ZIP validation does not establish that Factorio can
+load an archive; the opt-in integration checks one pinned upstream image and
+one close-timestamp latest-save scenario, not arbitrary versions/configurations.
+Mod archives remain hash-only and must already exist with matching hashes;
+unexpected live mod files and bundled DLC mods are refused. Directory
+replacement is not atomic, external writers can race final checks, data is
+stored on the same filesystem, and recovery files require deliberate manual
+cleanup only after verifying they are no longer needed.
 
 Run exactly one manager per state/data root: operation locks and the journal
 are in-process, not cross-process, so a second manager is an unsupported

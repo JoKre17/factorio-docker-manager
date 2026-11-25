@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { appendFile, chmod, mkdir, mkdtemp, copyFile, open, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, mkdtemp, copyFile, open, readdir, readFile, rename, rm, stat, statfs as readStatfs, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chmodSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
@@ -32,7 +32,7 @@ async function lab(t, appOptions = {}, { second = false } = {}) {
   const mount = { Type: 'bind', Source: '/host-data/world', Destination: '/factorio', RW: true };
   const managerMount = { Type: 'bind', Source: '/host-data', Destination: view, RW: true, Propagation: 'rprivate' };
   const docker = {
-    status: 'exited', exitCode: 0, startedAt: 'start-0', restart: 'no', starts: 0, calls: [],
+    status: 'exited', exitCode: 0, startedAt: 'start-0', restart: 'no', imageId: 'image-id', starts: 0, calls: [],
     stop: 'ok', start: 'ok', otherMounts: [], gate: null, inspections: 0,
   };
   const hooks = {};
@@ -99,7 +99,7 @@ async function lab(t, appOptions = {}, { second = false } = {}) {
       docker.onInspect?.(++docker.inspections);
       if (docker.failInspect) { response.writeHead(500); return response.end(); }
       return response.end(JSON.stringify({
-        Id: id, Image: 'image-id', Name: '/world',
+        Id: id, Image: docker.imageId, Name: '/world',
         State: { Status: docker.status, Running: docker.status === 'running', ExitCode: docker.exitCode, StartedAt: docker.startedAt, FinishedAt: docker.finishedAt ?? 'f' },
         Config: { Image: 'factoriotools/factorio:stable', Entrypoint: ['/docker-entrypoint.sh'], Cmd: null,
           Env: ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'SAVES=/factorio/saves', 'CONFIG=/factorio/config',
@@ -146,7 +146,7 @@ async function lab(t, appOptions = {}, { second = false } = {}) {
         return { response, body: await response.json() };
       },
       async finished() {
-        for (let i = 0; i < 100; i++) {
+        for (let i = 0; i < 600; i++) {
           const { operation } = await (await fetch(`${base}/api/servers/${id}/operation`)).json();
           if (operation && operation.status !== 'running') return operation;
           await sleep(25);
@@ -562,7 +562,7 @@ test('fails closed when a rejected request cannot restore the journal', skip, as
   assert.equal((await manager.server()).managementBlocked, false);
 });
 
-test('dashboard shows acknowledgement for every blocking operation result', async () => {
+test('dashboard shows acknowledgements and retained rollback actions', async () => {
   const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
   const script = /<script>([\s\S]*)<\/script>/.exec(html)[1];
   const element = () => {
@@ -579,6 +579,8 @@ test('dashboard shows acknowledgement for every blocking operation result', asyn
     const server = { id: 'a'.repeat(64), name: 'world', image: 'i', version: null, state: 'exited', health: null, exitCode: 0, restartPolicy: 'no',
       networkMode: 'bridge', ports: [], mounts: [], adopted: true, registrationStatus: 'adopted', managementBlockReason: 'blocked',
       lifecycle: { blockedReason: 'blocked', actions: {}, restartPolicyWarning: null }, operation: value };
+    server.ownership = { status: 'verified', conflicts: [], issues: [] };
+    server.drift = [];
     const sandbox = {
       document: { getElementById: (name) => { if (!elements.has(name)) elements.set(name, element()); return elements.get(name); },
         createElement: element },
@@ -588,14 +590,17 @@ test('dashboard shows acknowledgement for every blocking operation result', asyn
     vm.runInNewContext(script, sandbox);
     await sleep(20);
     const found = [];
-    const walk = (node) => { if (node.textContent?.includes('acknowledge')) found.push(node); node.children?.forEach(walk); };
+    const walk = (node) => { if (node.textContent) found.push(node.textContent); node.children?.forEach(walk); };
     walk(elements.get('servers'));
-    return found.length;
+    return found;
   };
   for (const status of ['failed', 'succeeded', 'uncertain', 'interrupted']) {
-    assert.equal(await buttons(operation({ status, needsAcknowledgement: true })), 1, status);
+    assert.equal((await buttons(operation({ status, needsAcknowledgement: true }))).filter((text) => text.includes('acknowledge')).length, 1, status);
   }
-  assert.equal(await buttons(operation({ status: 'succeeded', needsAcknowledgement: false })), 0);
+  assert.equal((await buttons(operation({ status: 'succeeded', needsAcknowledgement: false }))).filter((text) => text.includes('acknowledge')).length, 0);
+  assert.ok((await buttons(operation({
+    status: 'succeeded', needsAcknowledgement: false, rollbackRestoreIds: ['12345678-abcd'],
+  }))).includes('Preview rollback (12345678)'));
 });
 
 // ---- Offline backups ----
@@ -1047,6 +1052,556 @@ test('ZIP64 archives are rejected as unsupported and mod files are hashed withou
   const mod = backup.mods.files.find((file) => file.name === 'big-mod_1.0.0.zip');
   assert.equal(mod.sha256, createHash('sha256').update('not copied').digest('hex'));
   assert.match(JSON.stringify(backup.notes), /not self-contained/);
+});
+
+test('previews and confirms a staged restore, verifies upstream fixed-name loading, then rolls back explicitly', skip, async (t) => {
+  const { view, manager, docker } = await lab(t);
+  const world = await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  const originalSave = await readFile(join(world, 'saves', 'world.zip'));
+  const originalSettings = await readFile(join(world, 'config', 'server-settings.json'));
+  assert.equal((await manager.backup()).status, 202);
+  assert.equal((await manager.finished()).status, 'succeeded');
+  const [{ id: backupId }] = (await manager.backups()).backups;
+
+  await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['replacement']));
+  await writeFile(join(world, 'config', 'server-settings.json'), '{"name":"changed"}');
+  await writeFile(join(world, 'mods', 'mod-list.json'), '{"mods":[{"name":"base","enabled":true}]}');
+  const changedSave = await readFile(join(world, 'saves', 'world.zip'));
+  const changedSettings = await readFile(join(world, 'config', 'server-settings.json'));
+
+  const previewResponse = await fetch(`${manager.base}/api/servers/${id}/backups/${backupId}/restore-preview`);
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json();
+  assert.equal(preview.loadingMode.selection, 'fixed-save-name');
+  assert.equal(preview.target, 'world.zip');
+  assert.deepEqual(preview.requiredModFiles, ['big-mod_1.0.0.zip']);
+
+  const restore = await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId, confirm: true,
+  });
+  assert.equal(restore.status, 202);
+  const operation = await manager.finished();
+  assert.equal(operation.status, 'succeeded', operation.message);
+  assert.equal(operation.action, 'restore');
+  assert.ok(operation.recovery);
+  assert.equal(operation.preChangeBackupId, operation.backupId);
+  assert.equal(docker.status, 'exited');
+  assert.deepEqual(docker.calls, []);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), originalSave);
+  assert.deepEqual(await readFile(join(world, 'config', 'server-settings.json')), originalSettings);
+  const backups = (await manager.backups()).backups;
+  assert.equal(backups.find((backup) => backup.id === operation.preChangeBackupId).protected, true);
+
+  const rollbackPreviewResponse = await fetch(`${manager.base}/api/servers/${id}/operations/${operation.id}/rollback-preview`);
+  assert.equal(rollbackPreviewResponse.status, 200);
+  const rollbackPreview = await rollbackPreviewResponse.json();
+  const rollback = await manager.post('rollback', {
+    token: rollbackPreview.token, previewToken: rollbackPreview.fingerprint,
+    restoreOperationId: operation.id, confirm: true,
+  });
+  assert.equal(rollback.status, 202);
+  const rolledBack = await manager.finished();
+  assert.equal(rolledBack.status, 'succeeded', rolledBack.message);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), changedSave);
+  assert.deepEqual(await readFile(join(world, 'config', 'server-settings.json')), changedSettings);
+  assert.equal(docker.status, 'exited');
+  assert.deepEqual(docker.calls, []);
+});
+
+test('external start during final restore verification leaves recovery blocked as uncertain', skip, async (t) => {
+  const { view, manager, hooks, docker } = await lab(t);
+  await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  const preview = await (await fetch(
+    `${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`,
+  )).json();
+
+  hooks.afterInstalledDataVerification = () => { docker.status = 'running'; };
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId: backup.backupId, confirm: true,
+  })).status, 202);
+  const interrupted = await manager.finished();
+  hooks.afterInstalledDataVerification = null;
+  assert.equal(interrupted.status, 'uncertain');
+  assert.equal(interrupted.needsAcknowledgement, true);
+  assert.ok(interrupted.recovery);
+  assert.equal(docker.status, 'running');
+  assert.equal((await manager.server()).managementBlocked, true);
+});
+
+test('failed rollback preview closes each opened directory handle', skip, async (t) => {
+  const { view, manager, docker } = await lab(t);
+  await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  const preview = await (await fetch(
+    `${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`,
+  )).json();
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId: backup.backupId, confirm: true,
+  })).status, 202);
+  const restored = await manager.finished();
+  assert.equal(restored.status, 'succeeded', restored.message);
+
+  const restoreDirectory = join(view, '.manager', 'restores', id, restored.id);
+  const original = join(restoreDirectory, 'original');
+  const held = join(restoreDirectory, 'original-held');
+  await rename(original, held);
+  try {
+    const fdCount = async () => (await readdir('/proc/self/fd')).length;
+    const before = await fdCount();
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const response = await fetch(
+        `${manager.base}/api/servers/${id}/operations/${restored.id}/rollback-preview`,
+      );
+      assert.equal(response.status, 409);
+      await response.text();
+    }
+    await sleep(50);
+    assert.ok((await fdCount()) <= before + 2, 'repeated intermediate path failures must not leak descriptors');
+  } finally {
+    await rename(held, original);
+  }
+});
+
+test('keeps a successful restore rollback path after startup changes and manager restart', skip, async (t) => {
+  const { view, manager, launch } = await lab(t);
+  const world = await seedWorld(view);
+  const original = await readFile(join(world, 'saves', 'world.zip'));
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['replacement']));
+  const changed = await readFile(join(world, 'saves', 'world.zip'));
+
+  const previewResponse = await fetch(`${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`);
+  const preview = await previewResponse.json();
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId: backup.backupId, confirm: true,
+  })).status, 202);
+  const restored = await manager.finished();
+  assert.equal(restored.status, 'succeeded', restored.message);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), original);
+
+  assert.equal((await manager.run('start')).response.status, 202);
+  assert.equal((await manager.finished()).status, 'succeeded');
+  assert.equal((await manager.run('stop')).response.status, 202);
+  assert.equal((await manager.finished()).status, 'succeeded');
+  await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['post-start mutation']));
+  const postStart = await readFile(join(world, 'saves', 'world.zip'));
+  assert.deepEqual((await manager.server()).operation.rollbackRestoreIds, [restored.id]);
+
+  const restarted = await launch();
+  assert.deepEqual((await restarted.server()).operation.rollbackRestoreIds, [restored.id]);
+  const rollbackResponse = await fetch(`${restarted.base}/api/servers/${id}/operations/${restored.id}/rollback-preview`);
+  assert.equal(rollbackResponse.status, 200);
+  const rollbackPreview = await rollbackResponse.json();
+  assert.equal(rollbackPreview.currentState.find((entry) => entry.name === 'saves').changedSinceRestore, true);
+  assert.equal((await restarted.post('rollback', {
+    token: rollbackPreview.token, previewToken: rollbackPreview.fingerprint,
+    restoreOperationId: restored.id, confirm: true,
+  })).status, 202);
+  const rolledBack = await restarted.finished();
+  assert.equal(rolledBack.status, 'succeeded', rolledBack.message);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), changed);
+  assert.deepEqual(await readFile(join(view, '.manager', 'restores', id, restored.id, 'replaced',
+    rolledBack.id, 'saves', 'world.zip')), postStart);
+});
+
+test('refuses latest-save restoration when staging space is insufficient', skip, async (t) => {
+  let lowSpace = false;
+  const { view, manager } = await lab(t, {
+    statfsFn: async (path) => {
+      const current = await readStatfs(path);
+      return lowSpace ? { bavail: 0n, bsize: current.bsize } : current;
+    },
+  });
+  const world = await seedWorld(view);
+  await utimes(join(world, 'saves', '_autosave1.zip'), 1_700_000_000, 1_700_000_000);
+  await utimes(join(world, 'saves', 'world.zip'), 1_700_000_001, 1_700_000_001);
+  const original = await readFile(join(world, 'saves', 'world.zip'));
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  lowSpace = true;
+  const response = await fetch(`${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`);
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /Insufficient free space/);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), original);
+});
+
+test('refuses missing fixed-name saves and generation-on-start restore modes', skip, async (t) => {
+  const { view, manager, docker } = await lab(t);
+  const world = await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=missing'];
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  const base = `${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`;
+  const missing = await fetch(base);
+  assert.equal(missing.status, 409);
+  assert.match((await missing.json()).error, /fixed save "missing\.zip"/);
+
+  docker.extraEnv = ['GENERATE_NEW_SAVE=true'];
+  const generated = await fetch(base);
+  assert.equal(generated.status, 409);
+  assert.match((await generated.json()).error, /GENERATE_NEW_SAVE=true/);
+  assert.deepEqual(docker.calls, []);
+  assert.equal((await readdir(join(world, 'saves'))).includes('world.zip'), true);
+});
+
+test('rollback preserves changes made after restore but before confirmation', skip, async (t) => {
+  const { view, manager, docker } = await lab(t);
+  const world = await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  const original = await readFile(join(world, 'saves', 'world.zip'));
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  const preview = await (await fetch(
+    `${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`,
+  )).json();
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId: backup.backupId, confirm: true,
+  })).status, 202);
+  const restored = await manager.finished();
+  assert.equal(restored.status, 'succeeded', restored.message);
+
+  const external = zipBytes(['external change']);
+  await writeFile(join(world, 'saves', 'world.zip'), external);
+  const rollback = await fetch(`${manager.base}/api/servers/${id}/operations/${restored.id}/rollback-preview`);
+  assert.equal(rollback.status, 200);
+  const rollbackPreview = await rollback.json();
+  assert.equal(rollbackPreview.currentState.find((entry) => entry.name === 'saves').changedSinceRestore, true);
+  assert.equal((await manager.post('rollback', {
+    token: rollbackPreview.token, previewToken: rollbackPreview.fingerprint,
+    restoreOperationId: restored.id, confirm: true,
+  })).status, 202);
+  const rolledBack = await manager.finished();
+  assert.equal(rolledBack.status, 'succeeded', rolledBack.message);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), original);
+  assert.deepEqual(await readFile(join(view, '.manager', 'restores', id, restored.id, 'replaced',
+    rolledBack.id, 'saves', 'world.zip')), external);
+  assert.deepEqual(docker.calls, []);
+});
+
+test('rollback rejects changes after preview and fails closed on changes during replacement', skip, async (t) => {
+  const { view, manager, hooks, docker } = await lab(t);
+  const world = await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  const preview = await (await fetch(
+    `${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`,
+  )).json();
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId: backup.backupId, confirm: true,
+  })).status, 202);
+  const restored = await manager.finished();
+  assert.equal(restored.status, 'succeeded');
+  const originalSettings = await readFile(join(world, 'config', 'server-settings.json'));
+
+  const firstPreview = await (await fetch(
+    `${manager.base}/api/servers/${id}/operations/${restored.id}/rollback-preview`,
+  )).json();
+  const externalSave = zipBytes(['change after preview']);
+  await writeFile(join(world, 'saves', 'world.zip'), externalSave);
+  const staleRollback = await manager.post('rollback', {
+    token: firstPreview.token, previewToken: firstPreview.fingerprint,
+    restoreOperationId: restored.id, confirm: true,
+  });
+  assert.equal(staleRollback.status, 409);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), externalSave);
+
+  const confirmedPreview = await (await fetch(
+    `${manager.base}/api/servers/${id}/operations/${restored.id}/rollback-preview`,
+  )).json();
+  hooks.afterRollbackRename = (name, stage) => {
+    if (name === 'saves' && stage === 'current-preserved') {
+      writeFileSync(join(world, 'config', 'server-settings.json'), '{"name":"changed during rollback"}');
+    }
+  };
+  assert.equal((await manager.post('rollback', {
+    token: confirmedPreview.token, previewToken: confirmedPreview.fingerprint,
+    restoreOperationId: restored.id, confirm: true,
+  })).status, 202);
+  const interrupted = await manager.finished();
+  hooks.afterRollbackRename = null;
+  assert.equal(interrupted.status, 'uncertain');
+  assert.equal(interrupted.needsAcknowledgement, true);
+  assert.deepEqual(await readFile(join(world, 'config', 'server-settings.json')), Buffer.from('{"name":"changed during rollback"}'));
+  assert.deepEqual(await readFile(join(view, '.manager', 'restores', id, restored.id, 'replaced',
+    interrupted.id, 'saves', 'world.zip')), externalSave);
+  assert.deepEqual(await readFile(join(view, '.manager', 'restores', id, restored.id, 'original',
+    'config', 'server-settings.json')), originalSettings);
+  assert.equal(docker.status, 'exited');
+});
+
+test('caps restore and rollback previews together and releases the cap after errors', skip, async (t) => {
+  const { view, manager, hooks } = await lab(t);
+  const world = await seedWorld(view);
+  const backupResponse = await manager.backup();
+  assert.equal(backupResponse.status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  const preview = await (await fetch(
+    `${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`,
+  )).json();
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId: backup.backupId, confirm: true,
+  })).status, 202);
+  const restored = await manager.finished();
+  assert.equal(restored.status, 'succeeded');
+
+  let entered;
+  const scanStarted = new Promise((resolve) => { entered = resolve; });
+  let release;
+  const heldScan = new Promise((resolve) => { release = resolve; });
+  hooks.afterChunk = async () => {
+    entered();
+    await heldScan;
+  };
+  const restorePreview = fetch(`${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`);
+  await scanStarted;
+  const blocked = await fetch(`${manager.base}/api/servers/${id}/operations/${restored.id}/rollback-preview`);
+  assert.equal(blocked.status, 503);
+  assert.match((await blocked.json()).error, /already running/);
+  release();
+  assert.equal((await restorePreview).status, 200);
+
+  hooks.afterChunk = async () => { throw new Error('simulated preview read failure'); };
+  const failedPreview = await fetch(`${manager.base}/api/servers/${id}/operations/${restored.id}/rollback-preview`);
+  assert.notEqual(failedPreview.status, 503);
+  hooks.afterChunk = null;
+  const retriedPreview = await fetch(`${manager.base}/api/servers/${id}/operations/${restored.id}/rollback-preview`);
+  assert.equal(retriedPreview.status, 200);
+  assert.ok(await stat(join(world, 'saves', 'world.zip')));
+});
+
+test('a restore staging write failure leaves live data untouched and the server stopped', skip, async (t) => {
+  const { view, manager, hooks, docker } = await lab(t);
+  const world = await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  const selectedOriginal = await readFile(join(world, 'saves', 'world.zip'));
+  await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['changed']));
+  const unchangedLive = await readFile(join(world, 'saves', 'world.zip'));
+  let copies = 0;
+  hooks.afterChunk = async (name) => {
+    if (name === 'world.zip' && ++copies === 2) throw new Error('simulated staging EIO');
+  };
+  const preview = await (await fetch(
+    `${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`,
+  )).json();
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId: backup.backupId, confirm: true,
+  })).status, 202);
+  const failed = await manager.finished();
+  hooks.afterChunk = null;
+  assert.equal(failed.status, 'failed', failed.message);
+  assert.equal(failed.needsAcknowledgement, true);
+  assert.equal(docker.status, 'exited');
+  assert.deepEqual(docker.calls, []);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), unchangedLive);
+  assert.notDeepEqual(unchangedLive, selectedOriginal);
+});
+
+test('restore rejects stale previews and any changed required mod archive hash without modifying live data', skip, async (t) => {
+  const { view, manager, docker } = await lab(t);
+  const world = await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  assert.equal((await manager.backup()).status, 202);
+  assert.equal((await manager.finished()).status, 'succeeded');
+  const [{ id: backupId }] = (await manager.backups()).backups;
+
+  const previewResponse = await fetch(`${manager.base}/api/servers/${id}/backups/${backupId}/restore-preview`);
+  const preview = await previewResponse.json();
+  await writeFile(join(world, 'saves', 'unrelated.zip'), zipBytes());
+  const stale = await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId, confirm: true,
+  });
+  assert.equal(stale.status, 409);
+  assert.equal((await manager.server()).operation.action, 'backup');
+  assert.equal((await readdir(join(world, 'saves'))).includes('unrelated.zip'), true);
+
+  await writeFile(join(world, 'mods', 'big-mod_1.0.0.zip'), 'changed-mod');
+  const mismatch = await fetch(`${manager.base}/api/servers/${id}/backups/${backupId}/restore-preview`);
+  assert.equal(mismatch.status, 409);
+  assert.match((await mismatch.json()).error, /missing or changed|different hash/);
+  assert.deepEqual(docker.calls, []);
+});
+
+test('restore rejects unexpected live mod archives during preview', skip, async (t) => {
+  const { view, manager, docker } = await lab(t);
+  const world = await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  await writeFile(join(world, 'mods', 'unrecorded-mod_9.9.9.zip'), 'unrecorded archive');
+
+  const response = await fetch(`${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`);
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /files not recorded/);
+  assert.deepEqual(docker.calls, []);
+});
+
+test('restore requires an exact source image ID after container review and rechecks during replacement', skip, async (t) => {
+  const { view, manager, hooks, docker } = await lab(t);
+  const world = await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  const original = await readFile(join(world, 'saves', 'world.zip'));
+
+  docker.imageId = 'new-image-id';
+  const changedImage = await manager.server();
+  assert.ok(changedImage.reviewToken);
+  assert.equal((await fetch(`${manager.base}/api/servers/${id}/review/${changedImage.reviewToken}`, {
+    method: 'POST',
+  })).status, 200);
+  const mismatch = await fetch(`${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`);
+  assert.equal(mismatch.status, 409);
+  assert.match((await mismatch.json()).error, /different or unidentified Factorio image/);
+
+  docker.imageId = 'image-id';
+  const resetImage = await manager.server();
+  assert.ok(resetImage.reviewToken);
+  assert.equal((await fetch(`${manager.base}/api/servers/${id}/review/${resetImage.reviewToken}`, {
+    method: 'POST',
+  })).status, 200);
+  const preview = await (await fetch(
+    `${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`,
+  )).json();
+  hooks.afterRestoreRename = (name, stage) => {
+    if (name === 'saves' && stage === 'original-moved') docker.imageId = 'changed-during-restore';
+  };
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId: backup.backupId, confirm: true,
+  })).status, 202);
+  const interrupted = await manager.finished();
+  hooks.afterRestoreRename = null;
+  assert.equal(interrupted.status, 'uncertain');
+  assert.match(interrupted.message, /image|loading mode|container/i);
+  assert.deepEqual(await readFile(join(view, '.manager', 'restores', id, interrupted.id, 'original', 'saves', 'world.zip')), original);
+  assert.equal(await stat(join(world, 'saves')).then(() => true, () => false), false);
+  assert.equal(docker.status, 'exited');
+});
+
+test('latest-save restore refuses filesystem rounding that changes close timestamp order', skip, async (t) => {
+  const { view, manager, docker } = await lab(t, {
+    utimesFn: async (path, atime, mtime) => utimes(path, Math.floor(atime), Math.floor(mtime)),
+  });
+  const world = await seedWorld(view);
+  const saves = join(world, 'saves');
+  await writeFile(join(saves, 'world.zip'), zipBytes(['still-live']));
+  const unchanged = await readFile(join(saves, 'world.zip'));
+  await utimes(join(saves, '_autosave1.zip'), 1_700_000_000.1, 1_700_000_000.1);
+  await utimes(join(saves, 'world.zip'), 1_700_000_000.2, 1_700_000_000.2);
+  assert.equal((await manager.backup()).status, 202);
+  const backup = await manager.finished();
+  assert.equal(backup.status, 'succeeded');
+  const preview = await (await fetch(
+    `${manager.base}/api/servers/${id}/backups/${backup.backupId}/restore-preview`,
+  )).json();
+  assert.equal(preview.target, 'world.zip');
+
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId: backup.backupId, confirm: true,
+  })).status, 202);
+  const failed = await manager.finished();
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.message, /timestamp order|latest-save selection/);
+  assert.deepEqual(await readFile(join(saves, 'world.zip')), unchanged);
+  assert.equal(docker.status, 'exited');
+});
+
+test('preserves the inspected upstream latest-save order and fails closed on tied timestamps', skip, async (t) => {
+  const { view, manager, docker } = await lab(t);
+  const world = await seedWorld(view);
+  const saves = join(world, 'saves');
+  await utimes(join(saves, '_autosave1.zip'), 1_700_000_000, 1_700_000_000);
+  await utimes(join(saves, 'world.zip'), 1_700_000_100, 1_700_000_100);
+  assert.equal((await manager.backup()).status, 202);
+  assert.equal((await manager.finished()).status, 'succeeded');
+  const [{ id: backupId }] = (await manager.backups()).backups;
+  await writeFile(join(saves, 'world.zip'), zipBytes(['replacement']));
+  const previewResponse = await fetch(`${manager.base}/api/servers/${id}/backups/${backupId}/restore-preview`);
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json();
+  assert.equal(preview.loadingMode.selection, 'latest-save');
+  assert.equal(preview.loadingMode.loadLatestSave, true, 'upstream defaults LOAD_LATEST_SAVE to true');
+  assert.equal(preview.target, 'world.zip');
+
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId, confirm: true,
+  })).status, 202);
+  assert.equal((await manager.finished()).status, 'succeeded');
+  const restoredWorld = await stat(join(saves, 'world.zip'));
+  const restoredAutosave = await stat(join(saves, '_autosave1.zip'));
+  assert.ok(restoredWorld.mtimeMs > restoredAutosave.mtimeMs);
+
+  const latest = new Date('2024-01-01T00:00:00Z');
+  await utimes(join(saves, '_autosave1.zip'), latest, latest);
+  await utimes(join(saves, 'world.zip'), latest, latest);
+  assert.equal((await manager.backup()).status, 202);
+  const tiedBackup = await manager.finished();
+  assert.equal(tiedBackup.status, 'succeeded');
+  const tied = await fetch(`${manager.base}/api/servers/${id}/backups/${tiedBackup.backupId}/restore-preview`);
+  assert.equal(tied.status, 409);
+  assert.match((await tied.json()).error, /tied save timestamps/);
+  assert.deepEqual(docker.calls, []);
+});
+
+test('interrupted directory replacement remains stopped and can be explicitly rolled back', skip, async (t) => {
+  const { view, manager, hooks, docker } = await lab(t);
+  const world = await seedWorld(view);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  const original = await readFile(join(world, 'saves', 'world.zip'));
+  assert.equal((await manager.backup()).status, 202);
+  assert.equal((await manager.finished()).status, 'succeeded');
+  const [{ id: backupId }] = (await manager.backups()).backups;
+  await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['changed']));
+  const changed = await readFile(join(world, 'saves', 'world.zip'));
+
+  const preview = await (await fetch(`${manager.base}/api/servers/${id}/backups/${backupId}/restore-preview`)).json();
+  hooks.afterRestoreRename = (name, stage) => {
+    if (name === 'saves' && stage === 'replacement-installed') throw new Error('simulated interruption');
+  };
+  assert.equal((await manager.post('restore', {
+    token: preview.token, previewToken: preview.fingerprint, backupId, confirm: true,
+  })).status, 202);
+  const interrupted = await manager.finished();
+  hooks.afterRestoreRename = null;
+  assert.equal(interrupted.status, 'uncertain');
+  assert.equal(interrupted.needsAcknowledgement, true);
+  assert.equal(docker.status, 'exited');
+  assert.equal((await manager.attempt('start')).status, 409);
+
+  const rollbackPreviewResponse = await fetch(`${manager.base}/api/servers/${id}/operations/${interrupted.id}/rollback-preview`);
+  const rollbackPreviewText = await rollbackPreviewResponse.text();
+  assert.equal(rollbackPreviewResponse.status, 200, rollbackPreviewText);
+  const rollbackPreview = JSON.parse(rollbackPreviewText);
+  assert.equal((await manager.post('rollback', {
+    token: rollbackPreview.token, previewToken: rollbackPreview.fingerprint,
+    restoreOperationId: interrupted.id, confirm: true,
+  })).status, 202);
+  const rolledBack = await manager.finished();
+  assert.equal(rolledBack.status, 'succeeded', rolledBack.message);
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), changed);
+  assert.notDeepEqual(await readFile(join(world, 'saves', 'world.zip')), original);
+  assert.equal(docker.status, 'exited');
+  assert.deepEqual(docker.calls, []);
 });
 
 test('a second adopted server\'s successful or failed lifecycle operation never releases the backup lock', skip, async (t) => {

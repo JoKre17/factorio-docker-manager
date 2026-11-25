@@ -45,12 +45,12 @@
 - A non-root container image, normal and development Compose files, and
   GitHub Actions and GitLab CI image-build/test workflows provide the initial
   packaging.
-- Stopped, verified, undrifted servers can be backed up manually (offline
-  backup, feature 6; see below). Start/stop/restart and backup are the only
-  container or data operations.
-- No Factorio servers are created; there is no configuration editor, save
-  upload, selection, restore or authentication. Discovery and adoption are
-  separate operations.
+- Stopped, verified, undrifted servers can be backed up manually and restored
+  through the staged restore/explicit rollback workflow (features 6 and 7; see
+  below). Restore and rollback never start a server automatically.
+- The manager does not create Factorio servers; there is no configuration
+  editor, save upload or deterministic next-start selection. Discovery and
+  adoption are separate operations. Authentication is not implemented.
 - Single-instance assumption: the per-server locks, the global backup lock and
   the operation journal are in-process and assume exactly one active manager
   per state/data root. They are not cross-process locks; a second manager (or
@@ -217,7 +217,8 @@ to anything but a canonical `/factorio/config/<name>`, so active settings outsid
 the copied directory are never silently omitted. ZIP64 archives are rejected as
 unsupported. Mod archives are not copied but every mod file is sha256-hashed in
 the manifest, which records `selfContained: false`; a future restore must fail
-closed unless every listed mod file is available with an identical hash. Before
+closed unless every listed mod file is available with an identical hash (the
+feature 7 restore path enforces this). Before
 commit the data root, server directory, saves/config/mods (including optional
 absence) and the backup directory are reopened and compared with the pinned
 handles, and Docker is rechecked again after the rescan immediately before the
@@ -234,11 +235,73 @@ The Docker-in-Docker run preceded the final listing and concurrency tests.
 
 Known limitations: a valid archive structure does not prove Factorio can load
 it; read-back may be served from page cache; backups are on the same disk (no
-off-host copy); mod archives are not copied (hashes only, not self-contained); no retention
-(feature 11), restore (7) or listing re-hash; residual race window between
+off-host copy); mod archives are not copied (hashes only, not self-contained);
+no retention (feature 11) or listing re-hash; residual race window between
 final rescan, recheck and rename; a non-zero exit code only warns; Docker
-state is not game readiness; interrupted staging directories need manual removal; a
-journal with a `backup` action is unreadable by older managers (downgrade caveat).
+state is not game readiness; interrupted staging directories need manual
+removal; a journal with a `backup` action is unreadable by older managers
+(downgrade caveat).
+
+## Feature 7: staged restore and rollback
+
+Implemented in `src/backups.js`, `src/operations.js`, `src/docker.js`,
+`src/server.js` and the dashboard. Restore is available only for an adopted,
+verified, undrifted stopped server and a current preview. It validates the
+selected backup, checks that every hash-only mod archive still matches, checks
+space before staging and creates a separately verified protected pre-change
+backup before changing live data. It copies and hashes saves/config/mod
+settings into `.manager/restores/<server>/<operation>/stage`, validates the
+staged files, and rechecks server/mount state before each directory rename.
+
+The actual inspected upstream loading mode is reported rather than altered.
+Restore requires an exact match between the backup source image ID and the
+currently inspected Factorio image. Latest-save mode uses saved ZIP mtimes and
+refuses ties; staged timestamp changes are fsynced and the actual staged ZIP
+ordering is rechecked, failing if filesystem rounding could change the winner.
+Fixed mode requires the configured `SAVE_NAME` to be present;
+`GENERATE_NEW_SAVE=true` is refused. Unrecorded live mod-directory files are
+rejected so extra archives cannot affect restored mod selection.
+The manager never starts the server after restore/rollback. Original directory
+identities and each durable phase are preserved for explicit rollback. Rollback
+previews summarize the current live directories, bind confirmation to their
+state, and preserve/verify those directories under the restore's `replaced`
+recovery path before restoring originals. This permits rollback after normal
+post-restore server writes without discarding them; changes after confirmation
+or during rollback fail closed. Each rename is individually synchronized, but
+replacing `saves`, `config` and `mods` is **not atomic as a group**. Recovery
+records survive later start/stop operations and manager restarts. The UI offers
+explicit rollback previews for retained restore records. Both heavy preview
+routes share a one-request concurrency cap and return 503 when busy.
+
+Focused tests cover restore/rollback, interrupted replacement, retained
+rollback after start/stop and a manager restart, hash mismatch, stale preview,
+latest-save ordering/ties, insufficient staging space, missing fixed saves,
+generation-on-start refusal, image mismatch, extra mod archives, timestamp
+rounding, preview concurrency, post-start changes, stale rollback previews and
+changes during rollback. Regression tests also verify that an external start
+during final restore verification leaves recovery blocked as uncertain, and
+that repeated rollback-preview failures at an intermediate recovery path do
+not leak directory descriptors.
+
+Validation after the final review fixes: `npm test` passed with 78 tests and two
+skips (the opt-in real-Docker lifecycle test was not configured; device-node
+creation was unavailable). `sh e2e/factorio-restore.sh` built and tested the
+manager image inside disposable Docker-in-Docker; the image suite passed with
+the same 78 tests and two skips. The isolated Factorio 2.1.24 integration
+preserved and loaded the newer ZIP with a one-millisecond timestamp difference,
+then started/stopped the restored world, previewed rollback, preserved and
+verified post-start save/config data, restored the pre-restore world and
+confirmed that world loaded on startup. All test containers, data and the DIND
+daemon were removed; no existing Factorio resources were used. Syntax checks
+and `git diff --check` passed.
+
+Known limitations: same-disk recovery is not off-host backup; a valid
+structural ZIP check does not prove general loadability; upstream loading
+semantics are verified against the inspected supported profile, not arbitrary
+custom images or entrypoints; mod archives remain hash-only; external actors
+can race checks; multi-directory replacement is non-atomic; restore directories
+and protected backups are intentionally not auto-deleted. Retention and
+off-host copies remain future features.
 
 ## Next milestone
 
@@ -252,12 +315,15 @@ in the [feature roadmap](roadmap.md).
 2. Expand discovery; optional log streaming, search and filtering remain future work.
 3. Preserve the feature 5 listing's scoped semantics; later operations must
    independently establish the paths and behavior they rely on.
-4. Offline backups exist (feature 6); add staged restore (feature 7) using them.
+4. Offline backups, staged restore and explicit rollback are implemented
+   (features 6 and 7). The next roadmap item is bounded save upload and
+   deterministic next-start selection (feature 8).
 
 For integration tests, create **new isolated containers and new dedicated
 temporary directories for every save and configuration file**. Never reuse
 existing server paths or containers; clean up only explicitly identified
-test resources. Do not start a Factorio server merely to test this skeleton.
+test resources. The opt-in Factorio restore integration test follows these
+rules; no existing server or its data is used.
 
 The detailed intended behavior, open choices and later ideas are in
 [features](features.md), [decisions](decisions.md) and
