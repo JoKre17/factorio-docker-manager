@@ -19,9 +19,7 @@ log snapshots. Explicit
 adoption records a credential-free snapshot in a Compose-managed state volume;
 it does not modify, start or stop containers or touch Factorio data. The only
 mutating Docker requests for managed server containers are `POST /containers/{id}/start` and `stop?t=N` for one validated, adopted and verified container (see
-[lifecycle controls](#lifecycle-controls)); isolated world creation additionally creates, starts, waits on, reads tail logs from, and force-removes one disposable, network-isolated container per generation operation (see [isolated world creation](#isolated-world-creation)). No general Docker API is exposed. The
-default Compose setup does not mount the socket; an explicit override enables
-it.
+[lifecycle controls](#lifecycle-controls)); isolated world creation additionally creates, starts, waits on, reads tail logs from, and force-removes one disposable, network-isolated container per generation operation (see [isolated world creation](#isolated-world-creation)); and the opt-in server creation workflow (`POST /api/servers/create` in dedicated-data mode) creates a new stopped Factorio container (`POST /containers/create?name=...`, restart policy `no`, non-root `UID:GID`, loopback-only RCON, optional Traefik UDP labels) after verifying no directory, name, mount, or port conflicts exist. No general Docker API is exposed. The root `docker-compose.yml` is the single common Compose entrypoint for dedicated-data mode and mountable template configuration (`config/traefik-labels.template.json`).
 
 The upstream source inspected locally is `../factorio-docker` (outside this
 project); its public source is

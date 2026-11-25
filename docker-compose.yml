@@ -1,17 +1,43 @@
+# Factorio Docker Manager — single common Compose entrypoint.
+# Copy .env.example to .env, set DEDICATED_DATA_DIR and DOCKER_GID, then run:
+#   docker compose up --build -d
+#
+# Security note: Mounting /var/run/docker.sock grants effectively host-level
+# Docker privileges. Keep the dashboard on loopback (127.0.0.1) or behind a
+# TLS reverse proxy with operator authentication enabled (AUTH_REQUIRED=true).
 services:
   manager:
     build:
       context: .
       dockerfile: docker/Dockerfile
     image: factorio-docker-manager:local
+    user: "${MANAGER_UID:-1000}:${MANAGER_GID:-1000}"
+    group_add:
+      - "${DOCKER_GID:?Set DOCKER_GID in .env (run: stat -c '%g' /var/run/docker.sock)}"
     environment:
       HOST: "${HOST:-0.0.0.0}"
       PORT: "${PORT:-3000}"
-      STATE_FILE: /data/registrations.json
+      DEDICATED_DATA_ENABLED: "1"
+      STATE_FILE: /managed-data/.manager/registrations.json
+      TRAEFIK_TEMPLATE_FILE: /config/traefik-labels.template.json
+      # Optional operator authentication (recommended off-loopback):
+      # AUTH_REQUIRED: "${AUTH_REQUIRED:-false}"
+      # AUTH_PASSWORD_HASH: "${AUTH_PASSWORD_HASH:-}"
+      # COOKIE_SECURE: "${COOKIE_SECURE:-false}"
     ports:
       - "127.0.0.1:${MANAGER_PORT:-3000}:${PORT:-3000}"
     volumes:
-      - manager-state:/data
-
-volumes:
-  manager-state:
+      - type: bind
+        source: "${DEDICATED_DATA_DIR:?Set DEDICATED_DATA_DIR in .env to an existing absolute mode-0700 directory}"
+        target: /managed-data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MANAGER_CONFIG_DIR:-./config}"
+        target: /config
+        read_only: true
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false

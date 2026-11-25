@@ -135,6 +135,21 @@ off-host backups remain documented operational requirements. Read-only DNS SRV
 planning advisories without claiming external reachability. See
 [security-and-hostnames](security-and-hostnames.md).
 
+Server creation and Traefik UDP templating decisions (implemented): the manager
+provides an opt-in server creation workflow (`POST /api/servers/create`,
+`POST /api/servers/create-preview`, `GET/PUT /api/server-templates`) in
+dedicated-data mode (`DEDICATED_DATA_ENABLED=1`) alongside a standalone Compose
+template (`templates/factorio-server.compose.yml`) and CLI helper
+(`scripts/create-factorio-server.sh`). Created containers are always left
+stopped (`created`) with `RestartPolicy: no`, non-root manager `UID:GID`, a new
+mode-`0700` server directory (never overwriting existing directories), and
+loopback-only RCON (`127.0.0.1`). Mountable Traefik UDP label templates
+(`config/traefik-labels.template.json`) and persistent user defaults
+(`server-templates.json`, mode `0600`) generate Traefik **UDP** routers/services
+(explicitly noting that Traefik cannot route raw Factorio UDP by hostname alone
+so each server needs a dedicated UDP entrypoint and optional DNS SRV record).
+The root `docker-compose.yml` is the single common Compose entrypoint.
+
 These are intended design decisions, not claims that the features exist.
 Detailed design choices such as a future controller boundary, backup retention
 defaults and secret storage remain open.

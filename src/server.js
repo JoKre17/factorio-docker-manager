@@ -1,15 +1,33 @@
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { discoverInventory, inspectSaveFolderConfiguration, inspectUpstreamRestoreProfile, readContainerLogs } from './docker.js';
+import {
+  createManagedFactorioContainer,
+  discoverInventory,
+  DockerControlError,
+  inspectSaveFolderConfiguration,
+  inspectUpstreamRestoreProfile,
+  readContainerLogs,
+} from './docker.js';
 import { BackupError, BackupStore, backupLimits } from './backups.js';
 import { ConfigTemplateError, ConfigTemplateStore } from './config-templates.js';
 import { defaultRetentionPolicy, RetentionError, RetentionPolicyStore } from './retention.js';
 import { RegistrationError, RegistrationStore } from './registrations.js';
 import { LifecycleController, OperationError, lifecycleFor } from './operations.js';
 import { buildServerNetworking, missingServerNetworking } from './networking.js';
-import { dataDirectoryFor, driftFor, ownershipFor, reviewToken } from './safety.js';
+import { dataDirectoryFor, driftFor, hostDataRootFor, ownershipFor, reviewToken } from './safety.js';
 import { readSaveInventory, SaveInventoryError, verifySaveInventoryUnchanged } from './saves.js';
+import {
+  buildServerContainerPlan,
+  checkServerCreationConflicts,
+  cleanupServerDirectories,
+  createServerDirectories,
+  loadTraefikTemplate,
+  renderFactorioCompose,
+  ServerCreationError,
+  ServerTemplateStore,
+  validateCreateServerRequest,
+} from './server-creation.js';
 import {
   AuditLog,
   AuthManager,
@@ -136,6 +154,8 @@ export function createApp({
   operationsFilePath = join(dirname(stateFilePath), 'operations.json'),
   configTemplatesFilePath = join(dirname(stateFilePath), 'config-templates.json'),
   retentionFilePath = join(dirname(stateFilePath), 'retention-policies.json'),
+  serverTemplatesFilePath = join(dirname(stateFilePath), 'server-templates.json'),
+  traefikTemplateFilePath = process.env.TRAEFIK_TEMPLATE_FILE || null,
   auditFilePath = join(dirname(stateFilePath), 'audit.jsonl'),
   auth = null,
   nowFn = () => new Date(),
@@ -165,12 +185,14 @@ export function createApp({
   const registrations = new RegistrationStore(stateFilePath);
   const configTemplates = new ConfigTemplateStore(configTemplatesFilePath);
   const retentionPolicies = new RetentionPolicyStore(retentionFilePath);
+  const serverTemplates = new ServerTemplateStore(serverTemplatesFilePath);
   let activeLogs = 0;
   let activeSaves = 0;
   let activeBackupLists = 0;
   let activeRecoveryPreviews = 0;
   let activeUploads = 0;
   let activeUploadLists = 0;
+  let creatingServer = false;
   const backups = new BackupStore({
     limits: backupLimitOverrides,
     hooks: backupHooks,
@@ -468,6 +490,261 @@ export function createApp({
       } catch (error) {
         console.error('Audit log read failed:', error.message);
         json(response, 503, { error: 'Audit log could not be read.' });
+      }
+      return;
+    }
+
+    if (pathname === '/api/server-templates' || pathname === '/api/server-templates/defaults') {
+      if (!['GET', 'PUT'].includes(request.method)) {
+        response.writeHead(405, { Allow: 'GET, PUT', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (request.method === 'GET') {
+        try {
+          const [loaded, defaults] = await Promise.all([
+            loadTraefikTemplate(traefikTemplateFilePath),
+            serverTemplates.getDefaults(),
+          ]);
+          json(response, 200, {
+            templateSource: loaded.source,
+            traefikTemplate: loaded.template,
+            defaults,
+            dedicatedDataEnabled: Boolean(dataView),
+          });
+        } catch (error) {
+          const known = error instanceof ServerCreationError;
+          if (!known) console.error('Server template load failed:', error.message);
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'Server templates could not be loaded.',
+          });
+        }
+        return;
+      }
+      try {
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new ServerCreationError('Server template update requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 32 * 1024) throw new ServerCreationError('Server template request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ServerCreationError('Server template update requires a JSON object body.', 400);
+        }
+        const defaults = await serverTemplates.saveDefaults(body, nowFn());
+        json(response, 200, { defaults });
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof ServerCreationError;
+        if (!known) console.error('Server template save failed:', error.message);
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Server template defaults could not be saved.',
+        }, headers);
+      }
+      return;
+    }
+
+    if (pathname === '/api/servers/create-preview' || pathname === '/api/servers/create') {
+      const isCreate = pathname === '/api/servers/create';
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (isCreate && creatingServer) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        json(response, 503, { error: 'Another server creation is already in progress; retry shortly.' }, headers);
+        return;
+      }
+      if (isCreate) creatingServer = true;
+      let createdDir = null;
+      try {
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new ServerCreationError('Server creation requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 32 * 1024) throw new ServerCreationError('Server creation request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ServerCreationError('Server creation requires a JSON object body.', 400);
+        }
+
+        const [loaded, savedDefaults] = await Promise.all([
+          loadTraefikTemplate(traefikTemplateFilePath),
+          serverTemplates.getDefaults(),
+        ]);
+        const spec = validateCreateServerRequest(body, savedDefaults);
+
+        let inv = null;
+        let storedRegistrations = [];
+        const warnings = [];
+        try {
+          [inv, storedRegistrations] = await Promise.all([inventory(), registrations.list()]);
+        } catch (error) {
+          if (isCreate) {
+            throw new ServerCreationError(`Docker inventory or registration state is unavailable: ${error.message}`, 503);
+          }
+          warnings.push(`Live Docker conflict checks were skipped (${error.message}).`);
+        }
+
+        const hostRoot = inv?.ownershipContext ? hostDataRootFor(inv.ownershipContext) : null;
+        const uid = typeof process.geteuid === 'function' ? process.geteuid() : null;
+        const gid = typeof process.getegid === 'function' ? process.getegid() : null;
+        const plan = buildServerContainerPlan(spec, {
+          template: loaded.template,
+          hostRoot,
+          uid: uid && uid > 0 ? uid : null,
+          gid: gid !== null ? gid : null,
+        });
+
+        const conflicts = await checkServerCreationConflicts(plan, {
+          view: dataView,
+          hostRoot,
+          selfId: inv?.ownershipContext?.self?.Id ?? null,
+          containers: inv?.containers ?? [],
+          networkProfiles: inv?.networkProfiles ?? new Map(),
+          registrations: storedRegistrations,
+        });
+        const composeYaml = renderFactorioCompose(plan);
+
+        if (!isCreate) {
+          if (!dataView) {
+            warnings.push('Dedicated data mode (DEDICATED_DATA_ENABLED=1) is not active; you can use the generated Compose snippet directly, or enable dedicated data mode to create servers from the UI.');
+          } else if (!hostRoot) {
+            warnings.push('Host data root could not be verified from manager self-inspection; UI container creation will be blocked until verified.');
+          }
+          json(response, 200, {
+            valid: conflicts.length === 0,
+            canCreateDirectly: Boolean(dataView && hostRoot && uid && uid > 0 && conflicts.length === 0),
+            plan,
+            conflicts,
+            warnings,
+            composeYaml,
+          });
+          return;
+        }
+
+        if (!dataView) {
+          throw new ServerCreationError('Server creation requires dedicated data mode (DEDICATED_DATA_ENABLED=1).', 409);
+        }
+        if (!hostRoot) {
+          throw new ServerCreationError('Server creation requires a verified host data root from manager self-inspection.', 409);
+        }
+        if (!uid || uid === 0) {
+          throw new ServerCreationError('Server creation requires a non-root manager UID.', 409);
+        }
+        if (conflicts.length > 0) {
+          throw new ServerCreationError(`Cannot create server due to conflict(s): ${conflicts.join(' ')}`, 409);
+        }
+
+        createdDir = await createServerDirectories(dataView, plan.name);
+        let created;
+        try {
+          created = await createManagedFactorioContainer(dockerSocketPath, {
+            containerName: plan.containerName,
+            image: plan.image,
+            hostFactorioDir: `${hostRoot}/${plan.name}`,
+            user: `${uid}:${gid}`,
+            env: plan.env,
+            exposedPorts: plan.exposedPorts,
+            portBindings: plan.portBindings,
+            labels: plan.labels,
+            networkMode: plan.networkMode,
+          });
+        } catch (error) {
+          await cleanupServerDirectories(createdDir);
+          createdDir = null;
+          throw error;
+        }
+        createdDir = null;
+
+        if (spec.saveAsDefault) {
+          await serverTemplates.saveDefaults({
+            image: spec.image,
+            saveMode: spec.saveMode,
+            saveName: spec.saveName ?? savedDefaults.saveName ?? 'world',
+            generateNewSave: spec.generateNewSave,
+            rconEnabled: spec.rconEnabled,
+            networkMode: spec.networkMode,
+            traefikEnabled: spec.traefikEnabled,
+            autoAdopt: spec.autoAdopt,
+            traefik: {
+              domain: spec.traefik.domain,
+              network: spec.traefik.network,
+              udpEntrypointPrefix: spec.traefik.udpEntrypointPrefix,
+              routerNameTemplate: spec.traefik.routerNameTemplate,
+              serviceNameTemplate: spec.traefik.serviceNameTemplate,
+              extraLabels: spec.traefik.extraLabels,
+            },
+          }, nowFn());
+        }
+
+        let adopted = false;
+        let registration = null;
+        if (spec.autoAdopt) {
+          try {
+            const afterInv = await inventory();
+            const createdServer = afterInv.servers.find((item) => item.id === created.id);
+            if (createdServer) {
+              const ownership = await ownershipFor(createdServer, afterInv.containers, afterInv.ownershipContext);
+              const networking = buildServerNetworking(createdServer, afterInv.containers, afterInv.networkProfiles);
+              if (!ownership.conflicts.length && !networking.conflicts.length) {
+                registration = await registrations.adopt({
+                  ...createdServer,
+                  mappingFingerprint: ownership.mappingFingerprint,
+                });
+                adopted = true;
+              } else {
+                warnings.push('Container created stopped, but automatic adoption was skipped due to ownership or port conflicts.');
+              }
+            } else {
+              warnings.push('Container created stopped, but was not immediately returned by Docker discovery for auto-adoption.');
+            }
+          } catch (adoptError) {
+            warnings.push(`Container created stopped, but automatic adoption failed: ${adoptError.message}`);
+          }
+        }
+
+        json(response, 201, {
+          containerId: created.id,
+          name: plan.name,
+          containerName: plan.containerName,
+          state: 'created',
+          adopted,
+          registration,
+          plan,
+          composeYaml,
+          warnings,
+          message: 'Factorio server container created in stopped state. Review configuration or start it when ready.',
+        });
+      } catch (error) {
+        if (createdDir) await cleanupServerDirectories(createdDir);
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof ServerCreationError || error instanceof DockerControlError || error instanceof RegistrationError;
+        if (!known) console.error('Server creation failed:', error.message);
+        const statusCode = error instanceof ServerCreationError || error instanceof RegistrationError
+          ? error.statusCode
+          : (error instanceof DockerControlError && error.status >= 400 && error.status < 500 ? error.status : 503);
+        if (!response.destroyed) json(response, known ? statusCode : 503, {
+          error: known ? error.message : 'Server creation failed.',
+        }, headers);
+      } finally {
+        if (isCreate) creatingServer = false;
       }
       return;
     }

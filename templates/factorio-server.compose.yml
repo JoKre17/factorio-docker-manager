@@ -1,0 +1,42 @@
+# Standalone Factorio Server Compose Template
+# Compatible with factorio-docker-manager dedicated-data mode.
+#
+# Before starting:
+#   mkdir -p "${DEDICATED_DATA_DIR}/${SERVER_NAME}"/{saves,config,mods}
+#   chmod 700 "${DEDICATED_DATA_DIR}/${SERVER_NAME}"
+#
+# Note on Traefik UDP routing:
+#   Factorio game traffic is raw UDP (not HTTP/TLS), so Traefik cannot route by
+#   hostname alone. Each server needs its own unique host UDP port (or dedicated
+#   Traefik UDP entrypoint) and optional DNS SRV record:
+#     _factorio._udp.<hostname> 300 IN SRV 0 5 <GAME_PORT> <target-host>.
+
+services:
+  factorio:
+    image: "${FACTORIO_IMAGE:-factoriotools/factorio:stable}"
+    container_name: "factorio-${SERVER_NAME:?Set SERVER_NAME}"
+    restart: "no"
+    user: "${MANAGER_UID:-1000}:${MANAGER_GID:-1000}"
+    ports:
+      - "0.0.0.0:${GAME_PORT:-34197}:34197/udp"
+      # Optional loopback-only RCON (never publish RCON on 0.0.0.0):
+      # - "127.0.0.1:${RCON_PORT:-27015}:27015/tcp"
+    environment:
+      LOAD_LATEST_SAVE: "${LOAD_LATEST_SAVE:-false}"
+      SAVE_NAME: "${SAVE_NAME:-world}"
+      GENERATE_NEW_SAVE: "${GENERATE_NEW_SAVE:-false}"
+    volumes:
+      - "${DEDICATED_DATA_DIR:?Set DEDICATED_DATA_DIR}/${SERVER_NAME}:/factorio:rw"
+    # Optional Traefik UDP labels (uncomment and attach to your Traefik network):
+    # labels:
+    #   traefik.enable: "true"
+    #   traefik.udp.routers.factorio-${SERVER_NAME}.entrypoints: "factorio-${GAME_PORT:-34197}"
+    #   traefik.udp.routers.factorio-${SERVER_NAME}.service: "factorio-${SERVER_NAME}"
+    #   traefik.udp.services.factorio-${SERVER_NAME}.loadbalancer.server.port: "34197"
+    #   factorio-docker-manager.advertised-endpoint: "${SERVER_HOSTNAME:-world.example.com}:${GAME_PORT:-34197}"
+    # networks:
+    #   - traefik-public
+
+# networks:
+#   traefik-public:
+#     external: true

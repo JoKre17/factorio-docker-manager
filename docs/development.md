@@ -91,18 +91,20 @@ label or operator attestation overrides a failed check.
    does not bypass the root's 0700 mode.
 
 ```sh
-export DEDICATED_DATA_DIR=/absolute/path/to/new-dedicated-directory
-export MANAGER_UID=1000 MANAGER_GID=1000
-export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
-docker compose -f docker/docker-compose.ownership.yml up --build
+cp .env.example .env
+# Set DEDICATED_DATA_DIR=/absolute/path/to/new-dedicated-directory and DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
+docker compose up --build -d
 ```
 
-This standalone file mounts only the dedicated root at `/managed-data` and the
-socket, and stores registration state at `/managed-data/.manager/registrations.json`.
-It does not create the host directory, start Factorio, or migrate the regular
-Compose state volume. Back up and deliberately migrate state if needed; do not
-run two managers against the same state file. Use the same `-f` option for
-`down`. The default Docker hostname must remain the container ID prefix; do not
+The root `docker-compose.yml` is the single common entrypoint: it binds the
+dedicated data root at `/managed-data`, mounts `${MANAGER_CONFIG_DIR:-./config}`
+read-only at `/config` (providing `traefik-labels.template.json`), binds
+`/var/run/docker.sock`, and persists all manager state (`registrations.json`,
+`operations.json`, `config-templates.json`, `retention-policies.json`,
+`server-templates.json`, `audit.jsonl`) under `/managed-data/.manager/`.
+For local hot-reload development, layer `docker/docker-compose.yml`:
+`docker compose -f docker-compose.yml -f docker/docker-compose.yml up --build`.
+The default Docker hostname must remain the container ID prefix; do not
 override `hostname`, `HOSTNAME`, or the self-inspection environment. Docker
 socket access remains effectively host-root authority. Restrict dashboard access.
 

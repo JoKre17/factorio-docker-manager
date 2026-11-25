@@ -590,6 +590,36 @@ termination, restricted Docker socket proxies, image scanning/signing, and
 off-host backup replication remain external operational responsibilities (see
 [security-and-hostnames](security-and-hostnames.md)).
 
+## Server creation, Traefik UDP templates & unified Compose setup
+
+**Implemented** in `config/traefik-labels.template.json`, `src/server-creation.js`,
+`src/docker.js`, `src/security.js`, `src/server.js`, `public/index.html`,
+`docker-compose.yml`, `.env.example`, `templates/factorio-server.compose.yml`,
+`scripts/create-factorio-server.sh`, and `README.md`.
+
+- **Mountable Traefik UDP template & persistent defaults**: `config/traefik-labels.template.json`
+  (mounted at `/config/traefik-labels.template.json` via `TRAEFIK_TEMPLATE_FILE`)
+  defines Traefik **UDP** router/service labels (`traefik.enable`,
+  `traefik.udp.routers.<router>.entrypoints`, `traefik.udp.routers.<router>.service`,
+  `traefik.udp.services.<service>.loadbalancer.server.port`) plus optional
+  `factorio-docker-manager.advertised-endpoint` metadata. User-entered defaults
+  persist atomically in `server-templates.json` beside `STATE_FILE` (mode `0600`)
+  via `GET/PUT /api/server-templates`.
+- **Server creation & preview**: `POST /api/servers/create-preview` validates
+  inputs, checks directory/container-name/mount/port conflicts, and renders
+  resolved labels and a ready-to-use `docker-compose.yml` snippet without
+  mutating disk or Docker. `POST /api/servers/create` requires dedicated-data
+  mode and a verified host data root, fails closed on any conflict, creates
+  mode-`0700` server subdirectories, creates the Factorio container **stopped**
+  (`RestartPolicy: no`, non-root `UID:GID`, loopback-only RCON, optional Traefik
+  UDP labels/network), cleans up directories on Docker failure, optionally
+  auto-adopts, and records a credential-free `server.create` audit entry.
+- **Unified Compose & Getting Started**: Root `docker-compose.yml` + `.env.example`
+  serve as the single common entrypoint; redundant `docker/docker-compose.ownership.yml`
+  and `docker/docker-compose.socket.yml` were removed, `docker/docker-compose.yml`
+  remains the dev hot-reload override, and `README.md` was restructured around
+  purpose, feature overview, and step-by-step Getting Started.
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is

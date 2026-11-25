@@ -1,22 +1,9 @@
-# Development source build. Run from the project root:
-# docker compose -f docker/docker-compose.yml up --build
+# Development hot-reload override. Run from the project root:
+#   docker compose -f docker-compose.yml -f docker/docker-compose.yml up --build
 services:
   manager:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
     image: factorio-docker-manager:dev
-    environment:
-      HOST: "${HOST:-0.0.0.0}"
-      PORT: "${PORT:-3000}"
-      STATE_FILE: /data/registrations.json
-    ports:
-      - "127.0.0.1:${MANAGER_PORT:-3000}:${PORT:-3000}"
     volumes:
-      - manager-state-dev:/data
-      - ../src:/app/src:ro
-      - ../public:/app/public:ro
+      - ./src:/app/src:ro
+      - ./public:/app/public:ro
     command: ["node", "--watch", "src/index.js"]
-
-volumes:
-  manager-state-dev:

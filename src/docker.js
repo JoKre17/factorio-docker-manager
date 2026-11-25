@@ -519,3 +519,94 @@ export async function removeWorldGenContainer(socketPath, id, { timeoutMs = 1500
       { status, definitive: false });
   }
 }
+
+const managedCreateEnvKeys = new Set(['LOAD_LATEST_SAVE', 'SAVE_NAME', 'GENERATE_NEW_SAVE', 'PORT', 'RCON_PORT']);
+
+// Narrowly scoped Docker helper to create a new stopped Factorio server container.
+export async function createManagedFactorioContainer(socketPath, {
+  containerName,
+  image,
+  hostFactorioDir,
+  user,
+  env = [],
+  exposedPorts = {},
+  portBindings = {},
+  labels = {},
+  networkMode = 'bridge',
+  timeoutMs = 15000,
+}) {
+  if (typeof containerName !== 'string' || !/^[a-z0-9][a-z0-9_.-]{0,62}$/.test(containerName)) {
+    throw new TypeError('Invalid container name for managed Factorio server');
+  }
+  if (typeof image !== 'string' || !factorioImage.test(image) || /[\0\r\n]/.test(image)) {
+    throw new TypeError('Invalid Factorio image reference');
+  }
+  if (typeof hostFactorioDir !== 'string' || !hostFactorioDir.startsWith('/') || hostFactorioDir === '/'
+    || hostFactorioDir.includes('..') || /[\0\r\n]/.test(hostFactorioDir)) {
+    throw new TypeError('Invalid host data directory for managed Factorio server');
+  }
+  if (typeof user !== 'string' || !/^[1-9]\d*:\d+$/.test(user)) {
+    throw new TypeError('Managed Factorio server must run as a non-root numeric UID:GID');
+  }
+  if (!Array.isArray(env) || !env.every((item) => {
+    if (typeof item !== 'string' || /[\0\r\n]/.test(item)) return false;
+    const eq = item.indexOf('=');
+    return eq > 0 && managedCreateEnvKeys.has(item.slice(0, eq));
+  })) {
+    throw new TypeError('Invalid or disallowed environment variable for managed Factorio server');
+  }
+  if (typeof networkMode !== 'string' || !networkMode || /[\0\r\n]/.test(networkMode)) {
+    throw new TypeError('Invalid network mode for managed Factorio server');
+  }
+  if (!labels || typeof labels !== 'object' || Array.isArray(labels)
+    || !Object.entries(labels).every(([k, v]) => typeof k === 'string' && typeof v === 'string' && !/[\0\r\n]/.test(k) && !/[\0\r\n]/.test(v))) {
+    throw new TypeError('Invalid labels for managed Factorio server');
+  }
+
+  const hostConfig = {
+    Binds: [`${hostFactorioDir}:/factorio:rw`],
+    NetworkMode: networkMode,
+    RestartPolicy: { Name: 'no' },
+  };
+  if (networkMode !== 'host') {
+    hostConfig.PortBindings = portBindings;
+  }
+
+  const body = {
+    Image: image,
+    User: user,
+    Env: env,
+    Labels: labels,
+    HostConfig: hostConfig,
+  };
+  if (networkMode !== 'host' && exposedPorts && Object.keys(exposedPorts).length > 0) {
+    body.ExposedPorts = exposedPorts;
+  }
+  if (!['bridge', 'host', 'none'].includes(networkMode)) {
+    body.NetworkingConfig = { EndpointsConfig: { [networkMode]: {} } };
+  }
+
+  const { status, buffer } = await dockerRequest(socketPath, {
+    method: 'POST',
+    path: `/containers/create?name=${encodeURIComponent(containerName)}`,
+    body,
+    timeoutMs,
+  });
+  if (status !== 201) {
+    let detail = '';
+    try {
+      const parsed = JSON.parse(buffer.toString('utf8'));
+      if (typeof parsed?.message === 'string' && parsed.message) {
+        detail = ` (${parsed.message.slice(0, 200)})`;
+      }
+    } catch { /* ignore non-JSON error body */ }
+    throw new DockerControlError(`Docker rejected Factorio container creation (HTTP ${status})${detail}.`,
+      { status, definitive: status >= 400 && status < 500 });
+  }
+  let created;
+  try { created = JSON.parse(buffer.toString('utf8')); } catch { created = null; }
+  if (!created || typeof created.Id !== 'string' || !/^[a-f0-9]{64}$/.test(created.Id)) {
+    throw new DockerControlError('Docker returned an invalid container ID.');
+  }
+  return { id: created.Id };
+}

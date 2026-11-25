@@ -398,6 +398,9 @@ export function classifyAuditEvent(method, pathname) {
   if (/^\/api\/servers\/[a-f0-9]{64}\/backups\/[^/]+\/protection$/.test(pathname)) return 'server.backup_protection';
   if (pathname === '/api/config/templates' && method === 'POST') return 'config.template_import';
   if (/^\/api\/config\/templates\/[a-f0-9-]{36}$/.test(pathname) && method === 'DELETE') return 'config.template_delete';
+  if ((pathname === '/api/server-templates' || pathname === '/api/server-templates/defaults') && method === 'PUT') return 'server.template_update';
+  if (pathname === '/api/servers/create-preview' && method === 'POST') return 'server.create_preview';
+  if (pathname === '/api/servers/create' && method === 'POST') return 'server.create';
   return 'api.mutation';
 }
 

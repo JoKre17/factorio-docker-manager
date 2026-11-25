@@ -1,92 +1,168 @@
 # Factorio Docker Manager
 
-A separate, private management service for Factorio Docker servers. It can
-discover likely Factorio containers and explicitly register them when Docker
-access is enabled. It can also show bounded snapshots of recent Docker logs.
-Logs may contain credentials and are accessible to anyone who can reach the
-unauthenticated dashboard; keep it private. Registration is informational only: it does not change a
-container or Factorio data. For adopted containers with verified ownership, it
-can explicitly start, gracefully stop and restart the container (restart is a
-verified graceful stop followed by a rechecked start). With the opt-in
-dedicated-data deployment, it can also show a bounded, read-only listing of
-case-insensitive `.zip` files and metadata in `/factorio/saves`; it never reads
-or modifies save contents. The listing has strict configuration and folder-layout
-requirements and is not an authoritative inventory of saves used by Factorio.
-Manual offline backups of stopped, verified servers are available
-(see [development](docs/development.md#offline-backups)); staged restore and
-explicit rollback are available for the supported upstream loading modes
-(see [staged restore and rollback](docs/development.md#staged-restore-and-rollback)).
-Configuration editing and save upload/selection are not implemented.
+A private, dependency-free Node.js management service for running and administering one or more [Factorio Docker](https://github.com/factoriotools/factorio-docker) servers safely on a Linux Docker host.
 
-The project is independent of the third-party
-[Factorio Docker image](https://github.com/factoriotools/factorio-docker);
-it does not modify or include that image.
+It runs as an independent container alongside your Factorio server containers—never modifying the upstream Factorio image—and enforces strict fail-closed ownership, port-conflict, backup, and security safeguards.
 
-## Run with Docker
+---
 
-Requires Docker with the Compose plugin. From this directory:
+## Key Features
 
-```sh
-docker compose up --build
-```
+- **Server creation & Traefik UDP templating**: Provision new stopped Factorio servers directly from the Web UI (or CLI/Compose template) with private `0700` data directories, loopback-only RCON, restart policy `no`, optional auto-adoption, mountable Traefik UDP label templates (`config/traefik-labels.template.json`), persistent saved defaults (`server-templates.json`), and live `docker-compose.yml` snippet previews.
+- **Discovery, explicit adoption & drift tracking**: Discovers Factorio containers (running and stopped), stores credential-free snapshots, detects configuration/mount/port drift, and requires explicit operator adoption and review.
+- **Verified ownership & lifecycle controls**: Start, graceful stop (with configurable grace period and force-kill detection), and verified restart—blocked automatically on drift, mount conflicts, port conflicts, or unresolved operations.
+- **Read-only saves listing & staged uploads**: Bounded metadata listing of `/factorio/saves` (using pinned Linux descriptors) plus structural ZIP validation and deterministic fixed-name next-start activation with protected backups and rollback.
+- **Isolated world generation**: Generates new Factorio worlds in disposable, network-isolated (`NetworkMode: none`), non-root, resource-bounded containers without touching live server data.
+- **Configuration templates & per-server overrides**: Manage `server-settings.json`, `map-gen-settings.json`, and `map-settings.json` with version matching, redacted diff previews, secret preservation, and rollback.
+- **Offline backups, staged restore, rollback & retention**: Verified SHA-256 offline backups outside `/factorio/saves`, staged restore with pre-change protected backups, explicit rollback, and configurable time-based retention pruning with low-disk warnings.
+- **Multi-server networking & conflict detection**: Cross-container UDP/TCP host port conflict checks (including non-Factorio and stopped containers), separate configured/published/advertised endpoint reporting, RCON privacy warnings, and DNS SRV planning advisories.
+- **Security hardening & audit log**: Opt-in `scrypt` operator authentication (`AUTH_REQUIRED=true`), HttpOnly `SameSite=Strict` sessions, login rate limiting, per-session CSRF protection, strict HTTP security headers, and an append-only credential-free `audit.jsonl`.
 
-Open <http://127.0.0.1:3000>. Stop with `docker compose down`. The default
-publication is on the host's loopback interface only. To change the host port:
+---
 
-```sh
-MANAGER_PORT=8080 docker compose up --build
-```
+## Getting Started
 
-The container listens on `0.0.0.0:3000` by default; `HOST` and `PORT` configure
-that listener. Compose maps `MANAGER_PORT` on host loopback to `PORT` inside the
-container. Direct image use, for example:
+### Prerequisites
+
+- A **Linux host** with Docker and the Docker Compose plugin (`docker compose`)
+- A local `ext4`, `xfs`, or `btrfs` filesystem for the dedicated Factorio data directory
+- Rootful Linux Docker daemon without user-namespace remapping (required for verified ownership checks)
+
+### 1. Prepare `.env` and the dedicated data directory
+
+Create a dedicated, non-symlink directory owned by the non-root user that will run both the manager and your Factorio containers (mode `0700`):
 
 ```sh
-docker build -f docker/Dockerfile -t factorio-docker-manager .
-docker run --rm -p 127.0.0.1:3000:3000 factorio-docker-manager
+sudo mkdir -p /srv/factorio-data
+sudo chown 1000:1000 /srv/factorio-data
+sudo chmod 700 /srv/factorio-data
 ```
 
-Docker discovery is opt-in. On a Linux host using `/var/run/docker.sock`:
+Copy `.env.example` to `.env` and set `DEDICATED_DATA_DIR` and `DOCKER_GID`:
 
 ```sh
-export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
-docker compose -f docker-compose.yml -f docker/docker-compose.socket.yml up --build
+cp .env.example .env
+stat -c '%g' /var/run/docker.sock   # put this numeric group ID in DOCKER_GID
 ```
 
-The socket gives the manager effectively **host-level Docker privileges**, even
-when mounted read-only. Only enable it on a trusted host and network. The
-dashboard reports an error if Docker access is unavailable; the service's
-`/healthz` endpoint checks only that the HTTP server is responding.
+Edit `.env`:
 
-Registrations are stored in the Compose-managed `manager-state` volume at
-`/data/registrations.json`. They survive container recreation and contain
-container identity/configuration and mount metadata, but never container
-environment variables or credentials. The dashboard reports drift and known
-mount conflicts. An optional dedicated-directory deployment can verify mappings
-within a strict trusted-host model; it does not guarantee absolute exclusivity.
-Start, stop and restart are blocked unless ownership is verified, nothing has
-drifted and no earlier operation is unresolved; stop and restart require
-confirmation, and the manager never restarts a container automatically or
-changes its restart policy or save selection. See
-[development and operations](docs/development.md) for setup, limitations and
-state recovery.
+```dotenv
+DEDICATED_DATA_DIR=/srv/factorio-data
+DOCKER_GID=999
+MANAGER_UID=1000
+MANAGER_GID=1000
+MANAGER_PORT=3000
+```
 
-The image entrypoint executes the image command, which defaults to
-`node src/index.js`; a command passed to `docker run` replaces that default.
-See [development and operations](docs/development.md) for the development
-Compose file, parameters, Docker integration tests and CI requirements.
+> **Security note:** Mounting `/var/run/docker.sock` grants effectively host-level Docker privileges. Keep `MANAGER_PORT` bound to loopback (`127.0.0.1:3000`, the default), or place the manager behind a TLS reverse proxy with operator authentication enabled (see [Enabling Operator Authentication](#enabling-operator-authentication)).
 
-There is **no authentication or authorization**. Anyone who can reach the
-service will eventually be able to administer servers. Do not expose it to the
-internet or untrusted networks, including through a reverse proxy. The default
-Compose configuration mounts neither the Docker socket nor server data.
+### 2. Start the manager
+
+```sh
+docker compose up --build -d
+```
+
+Open <http://127.0.0.1:3000>. All manager state (`registrations.json`, `operations.json`, `config-templates.json`, `retention-policies.json`, `server-templates.json`, `audit.jsonl`) and backups are persisted automatically under `${DEDICATED_DATA_DIR}/.manager/`.
+
+To stop the manager:
+
+```sh
+docker compose down
+```
+
+### 3. Create one or more Factorio servers
+
+#### Option A: From the Web UI (recommended)
+
+1. Click **Create Factorio server** in the dashboard.
+2. Enter a server name (e.g. `world-a`), Factorio image (e.g. `factoriotools/factorio:stable`), and a unique UDP game port (`34197` for the first server, `34198` for the second, etc.).
+3. Choose **Fixed save name** (recommended for deterministic save selection and staged uploads) or **Load latest save**.
+4. Optionally enable **loopback RCON** (`127.0.0.1` only) and/or **Traefik UDP labels**.
+5. Check **Save Traefik & server settings as default template** (or click **Save defaults now**) so your domain, Traefik network, and image pre-fill automatically for every future server.
+6. Click **Preview (labels & Compose)** to check for port/name/directory conflicts and inspect the resolved Docker labels and `docker-compose.yml` snippet.
+7. Click **Create Server** to create `${DEDICATED_DATA_DIR}/<name>` (`0700`), create the stopped Factorio container (`restart: "no"`), and auto-adopt it.
+
+#### Option B: Via CLI script or Compose template
+
+Use the included helper script to scaffold a server directory and Compose file:
+
+```sh
+DEDICATED_DATA_DIR=/srv/factorio-data ./scripts/create-factorio-server.sh \
+  --name world-a \
+  --port 34197 \
+  --save-mode fixed \
+  --save-name world
+docker compose -f docker-compose.world-a.yml create
+```
+
+Or copy [templates/factorio-server.compose.yml](templates/factorio-server.compose.yml) and adopt the container from the dashboard.
+
+### 4. Optional: Traefik UDP Labels & DNS SRV Setup
+
+> **Important Traefik UDP constraint:** Factorio game traffic runs over raw **UDP** (`34197/udp`), not HTTP or TLS. Unlike HTTP (`Host` header) or TLS (`SNI`), raw UDP packets carry no DNS hostname—so **Traefik cannot multiplex multiple Factorio servers onto one UDP port by hostname alone**.
+
+Instead:
+1. Define one dedicated UDP entrypoint per Factorio server in your Traefik static configuration (e.g. `factorio-34197: ":34197/udp"`, `factorio-34198: ":34198/udp"`).
+2. Enable **Traefik UDP labels** in the Create Server panel (or customize the mountable [config/traefik-labels.template.json](config/traefik-labels.template.json) mounted at `/config/traefik-labels.template.json`). The manager renders:
+   - `traefik.enable=true`
+   - `traefik.udp.routers.<router>.entrypoints=<udp-entrypoint>`
+   - `traefik.udp.routers.<router>.service=<service>`
+   - `traefik.udp.services.<service>.loadbalancer.server.port=34197`
+   - `factorio-docker-manager.advertised-endpoint=<hostname>:<public-port>` (optional non-secret metadata used by the dashboard's endpoint & DNS SRV advisories)
+3. Optionally publish a DNS `SRV` record so players can connect by hostname without typing a port number:
+   ```dns
+   _factorio._udp.world-a.example.com. 300 IN SRV 0 5 34197 gamehost.example.com.
+   _factorio._udp.world-b.example.com. 300 IN SRV 0 5 34198 gamehost.example.com.
+   ```
+
+For exposing the **manager Web UI/API** itself over HTTPS, standard Traefik HTTP/HTTPS routers work normally—always enable operator authentication and `COOKIE_SECURE=true` before exposing it off-loopback.
+
+---
+
+## Day-to-Day Management
+
+- **Worlds & saves**: Open **View saves folder** on a verified server to list `.zip` saves, stage an uploaded save, or run **Isolated world creation** (disposable network-isolated container). Activate staged saves in fixed-name mode with a protected pre-change backup.
+- **Configuration templates**: Click **Configuration templates** to import complete version-matched JSON templates (`server-settings.json`, `map-gen-settings.json`, `map-settings.json`), then click **Configure** on any server to set per-server overrides, preview redacted diffs, and apply safely while stopped. Existing live secrets, `server-id.json`, `rconpw`, and player lists are preserved untouched.
+- **Backups, restore & retention**: Click **Create offline backup** on a stopped server, or **View backups** to preview/execute staged restores, explicit rollbacks, manual backup protection, and time-based retention pruning.
+- **Multi-server networking**: Each server's **Network / ports** cell shows configured bindings, live published ports, advertised endpoints, RCON privacy checks, DNS SRV examples, and cross-container port conflicts.
+
+### Enabling Operator Authentication
+
+Generate a `scrypt` password hash offline:
+
+```sh
+node -e "import('./src/security.js').then(m => console.log(m.hashPassword(process.argv[1])))" 'your-strong-password'
+```
+
+Set `AUTH_REQUIRED=true`, `AUTH_PASSWORD_HASH=<hash>` (or mount a mode-`0600` `AUTH_PASSWORD_FILE`), and `COOKIE_SECURE=true` (when behind HTTPS) in `.env` and uncomment the auth lines in [docker-compose.yml](docker-compose.yml). See [docs/security-and-hostnames.md](docs/security-and-hostnames.md) for the complete threat model and hardening checklist.
+
+---
+
+## Local Development
+
+Run directly with Node.js 18+ (no `npm install` needed):
+
+```sh
+npm start
+npm test
+```
+
+Or run with hot-reload in Docker:
+
+```sh
+docker compose -f docker-compose.yml -f docker/docker-compose.yml up --build
+```
+
+---
 
 ## Documentation
 
-- [Project progress and next steps](docs/progress.md)
-- [Feature roadmap and session handoffs](docs/roadmap.md)
-- [Decisions](docs/decisions.md)
-- [Planned features and safeguards](docs/features.md)
-- [Architecture and upstream integration](docs/architecture.md)
-- [Factorio configuration inventory](docs/factorio-configuration.md)
 - [Development and operations](docs/development.md)
+- [Security hardening, threat model, and hostname planning](docs/security-and-hostnames.md)
+- [Architecture and upstream integration](docs/architecture.md)
+- [Decisions](docs/decisions.md)
+- [Project progress and handoff](docs/progress.md)
+- [Feature roadmap](docs/roadmap.md)
+- [Planned features and safeguards](docs/features.md)
+- [Factorio configuration inventory](docs/factorio-configuration.md)

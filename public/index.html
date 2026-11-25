@@ -14,6 +14,11 @@
     .notice { background: #fff8e1; border: 1px solid #d4a017; padding: .6rem .9rem; margin: .75rem 0; }
     .auth-bar { background: #eef6ff; border: 1px solid #7aa7d9; padding: .5rem .9rem; margin: .75rem 0; display: flex; align-items: center; gap: 1rem; }
     .login-box { border: 1px solid #bbb; padding: 1rem; max-width: 32rem; margin: 1rem 0; background: #fafafa; }
+    .panel-box { border: 1px solid #bbb; padding: 1rem; margin: 1rem 0; background: #fafafa; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: .6rem 1rem; margin: .6rem 0; }
+    .form-grid label { display: flex; flex-direction: column; gap: .2rem; font-size: .95rem; }
+    .form-row { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; margin: .6rem 0; }
+    fieldset { border: 1px solid #ccc; padding: .75rem 1rem; margin: .75rem 0; }
     ul { margin: 0; padding-left: 1.2rem; }
     pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30rem; overflow: auto; background: #eee; padding: 1rem; }
   </style>
@@ -48,9 +53,86 @@
     <p>Only containers configured with the official Factorio image name are shown.
       An image name alone does not establish compatibility or ownership.</p>
     <button id="refresh" type="button">Refresh</button>
+    <button id="toggle-create-server" type="button">Create Factorio server</button>
     <button id="toggle-templates" type="button">Configuration templates</button>
     <button id="toggle-audit" type="button">Audit log</button>
     <p id="status" role="status" aria-live="polite">Checking session...</p>
+    <section id="create-server-panel" class="panel-box" hidden>
+      <h2>Create Factorio server</h2>
+      <p>Provision a new stopped Factorio container and its private <code>/factorio</code> data directory (mode <code>0700</code>, restart policy <code>no</code>, loopback-only RCON). You can also preview the resolved Traefik UDP labels and a ready-to-use <code>docker-compose.yml</code> snippet without mutating anything.</p>
+      <div class="form-grid">
+        <label>Server name (<code>a-z0-9_-</code>):
+          <input id="cs-name" type="text" placeholder="world-a">
+        </label>
+        <label>Factorio image:
+          <input id="cs-image" type="text" value="factoriotools/factorio:stable">
+        </label>
+        <label>UDP game port:
+          <input id="cs-game-port" type="number" min="1" max="65535" value="34197">
+        </label>
+        <label>Save mode:
+          <select id="cs-save-mode">
+            <option value="fixed">Fixed save name (recommended)</option>
+            <option value="latest">Load latest save</option>
+          </select>
+        </label>
+        <label id="cs-save-name-wrap">Fixed save name (no .zip):
+          <input id="cs-save-name" type="text" value="world">
+        </label>
+        <label>Network mode / Docker network:
+          <input id="cs-network-mode" type="text" value="bridge" placeholder="bridge, host, or network name">
+        </label>
+      </div>
+      <div class="form-row">
+        <label><input id="cs-rcon-enabled" type="checkbox"> Enable loopback RCON (<code>127.0.0.1</code> only)</label>
+        <label id="cs-rcon-port-wrap" hidden>RCON port:
+          <input id="cs-rcon-port" type="number" min="1" max="65535" value="27015">
+        </label>
+        <label><input id="cs-generate-new-save" type="checkbox"> Generate new save on first start</label>
+        <label><input id="cs-auto-adopt" type="checkbox" checked> Auto-adopt after creation</label>
+      </div>
+      <div class="form-row">
+        <label><input id="cs-traefik-enabled" type="checkbox"> <strong>Enable Traefik UDP labels</strong></label>
+      </div>
+      <fieldset id="cs-traefik-fields" hidden>
+        <legend>Traefik UDP labels &amp; hostname metadata</legend>
+        <p class="notice"><strong>Traefik UDP note:</strong> Factorio game traffic is raw UDP (not HTTP/TLS), so Traefik cannot route by DNS hostname alone. Each Factorio server needs its own dedicated Traefik UDP entrypoint (e.g. <code>factorio-34197</code>) and optional DNS SRV record (<code>_factorio._udp.&lt;hostname&gt;</code>) for hostname-to-port discovery.</p>
+        <div class="form-grid">
+          <label>Domain (optional):
+            <input id="cs-traefik-domain" type="text" placeholder="example.com">
+          </label>
+          <label>Hostname / subdomain (optional):
+            <input id="cs-traefik-hostname" type="text" placeholder="world-a or world-a.example.com">
+          </label>
+          <label>Traefik UDP entrypoint:
+            <input id="cs-traefik-entrypoint" type="text" placeholder="factorio-34197">
+          </label>
+          <label>Traefik Docker network:
+            <input id="cs-traefik-network" type="text" value="traefik-public">
+          </label>
+          <label>Router name (optional):
+            <input id="cs-traefik-router" type="text" placeholder="factorio-world-a">
+          </label>
+          <label>Service name (optional):
+            <input id="cs-traefik-service" type="text" placeholder="factorio-world-a">
+          </label>
+        </div>
+        <div>
+          <label>Extra Docker labels (optional JSON object, non-secret only):<br>
+            <textarea id="cs-traefik-extra" rows="3" cols="72">{}</textarea>
+          </label>
+        </div>
+      </fieldset>
+      <div class="form-row">
+        <label><input id="cs-save-default" type="checkbox"> Save Traefik &amp; server settings as default template</label>
+        <button id="cs-save-defaults-btn" type="button">Save defaults now</button>
+        <button id="cs-preview-btn" type="button">Preview (labels &amp; Compose)</button>
+        <button id="cs-create-btn" type="button">Create Server</button>
+        <button id="cs-close-btn" type="button">Close</button>
+      </div>
+      <p id="cs-status" role="status" aria-live="polite"></p>
+      <pre id="cs-preview-output" hidden></pre>
+    </section>
     <div class="table-container">
       <table>
         <thead>
@@ -300,6 +382,251 @@
     document.getElementById('audit-close').addEventListener('click', () => {
       auditPanel.hidden = true;
       auditOutput.textContent = '';
+    });
+
+    const createServerPanel = document.getElementById('create-server-panel');
+    const csName = document.getElementById('cs-name');
+    const csImage = document.getElementById('cs-image');
+    const csGamePort = document.getElementById('cs-game-port');
+    const csSaveMode = document.getElementById('cs-save-mode');
+    const csSaveNameWrap = document.getElementById('cs-save-name-wrap');
+    const csSaveName = document.getElementById('cs-save-name');
+    const csNetworkMode = document.getElementById('cs-network-mode');
+    const csRconEnabled = document.getElementById('cs-rcon-enabled');
+    const csRconPortWrap = document.getElementById('cs-rcon-port-wrap');
+    const csRconPort = document.getElementById('cs-rcon-port');
+    const csGenerateNewSave = document.getElementById('cs-generate-new-save');
+    const csAutoAdopt = document.getElementById('cs-auto-adopt');
+    const csTraefikEnabled = document.getElementById('cs-traefik-enabled');
+    const csTraefikFields = document.getElementById('cs-traefik-fields');
+    const csTraefikDomain = document.getElementById('cs-traefik-domain');
+    const csTraefikHostname = document.getElementById('cs-traefik-hostname');
+    const csTraefikEntrypoint = document.getElementById('cs-traefik-entrypoint');
+    const csTraefikNetwork = document.getElementById('cs-traefik-network');
+    const csTraefikRouter = document.getElementById('cs-traefik-router');
+    const csTraefikService = document.getElementById('cs-traefik-service');
+    const csTraefikExtra = document.getElementById('cs-traefik-extra');
+    const csSaveDefault = document.getElementById('cs-save-default');
+    const csStatus = document.getElementById('cs-status');
+    const csPreviewOutput = document.getElementById('cs-preview-output');
+    let serverTemplatesLoaded = false;
+    let savedServerTemplateDefaults = null;
+
+    function syncCreateFormVisibility() {
+      csSaveNameWrap.hidden = csSaveMode.value !== 'fixed';
+      csRconPortWrap.hidden = !csRconEnabled.checked;
+      csTraefikFields.hidden = !csTraefikEnabled.checked;
+    }
+
+    csSaveMode.addEventListener('change', syncCreateFormVisibility);
+    csRconEnabled.addEventListener('change', syncCreateFormVisibility);
+    csTraefikEnabled.addEventListener('change', syncCreateFormVisibility);
+
+    async function loadServerTemplates(force = false) {
+      if (serverTemplatesLoaded && !force) return;
+      csStatus.className = '';
+      csStatus.textContent = 'Loading saved server & Traefik defaults...';
+      try {
+        const res = await apiFetch('/api/server-templates', { cache: 'no-store' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        savedServerTemplateDefaults = data.defaults;
+        const d = data.defaults;
+        csImage.value = d.image || 'factoriotools/factorio:stable';
+        csSaveMode.value = d.saveMode || 'fixed';
+        csSaveName.value = d.saveName || 'world';
+        csGenerateNewSave.checked = Boolean(d.generateNewSave);
+        csRconEnabled.checked = Boolean(d.rconEnabled);
+        csNetworkMode.value = d.networkMode || 'bridge';
+        csAutoAdopt.checked = d.autoAdopt !== false;
+        csTraefikEnabled.checked = Boolean(d.traefikEnabled);
+        csTraefikDomain.value = d.traefik?.domain || '';
+        csTraefikNetwork.value = d.traefik?.network || 'traefik-public';
+        csTraefikExtra.value = JSON.stringify(d.traefik?.extraLabels || {}, null, 2);
+        syncCreateFormVisibility();
+        serverTemplatesLoaded = true;
+        csStatus.textContent = d.updatedAt
+          ? `Loaded saved defaults (updated ${d.updatedAt}; Traefik template: ${data.templateSource}).`
+          : `Using built-in defaults (Traefik template: ${data.templateSource}).`;
+      } catch (error) {
+        csStatus.className = 'error';
+        csStatus.textContent = `Unable to load server defaults: ${error.message}`;
+      }
+    }
+
+    function collectCreateServerPayload() {
+      let extraLabels = {};
+      const extraText = csTraefikExtra.value.trim();
+      if (extraText) {
+        extraLabels = JSON.parse(extraText);
+      }
+      return {
+        name: csName.value.trim(),
+        image: csImage.value.trim(),
+        gamePort: Number(csGamePort.value),
+        rconEnabled: csRconEnabled.checked,
+        ...(csRconEnabled.checked ? { rconPort: Number(csRconPort.value) } : {}),
+        saveMode: csSaveMode.value,
+        saveName: csSaveName.value.trim(),
+        generateNewSave: csGenerateNewSave.checked,
+        networkMode: csNetworkMode.value.trim() || 'bridge',
+        traefikEnabled: csTraefikEnabled.checked,
+        autoAdopt: csAutoAdopt.checked,
+        saveAsDefault: csSaveDefault.checked,
+        traefik: {
+          domain: csTraefikDomain.value.trim(),
+          hostname: csTraefikHostname.value.trim(),
+          udpEntrypoint: csTraefikEntrypoint.value.trim(),
+          network: csTraefikNetwork.value.trim(),
+          routerName: csTraefikRouter.value.trim(),
+          serviceName: csTraefikService.value.trim(),
+          extraLabels,
+        },
+      };
+    }
+
+    document.getElementById('toggle-create-server').addEventListener('click', () => {
+      createServerPanel.hidden = !createServerPanel.hidden;
+      if (!createServerPanel.hidden) loadServerTemplates();
+    });
+    document.getElementById('cs-close-btn').addEventListener('click', () => {
+      createServerPanel.hidden = true;
+    });
+
+    document.getElementById('cs-save-defaults-btn').addEventListener('click', async () => {
+      let extraLabels = {};
+      try {
+        const extraText = csTraefikExtra.value.trim();
+        if (extraText) extraLabels = JSON.parse(extraText);
+      } catch (error) {
+        csStatus.className = 'error';
+        csStatus.textContent = `Invalid extra labels JSON: ${error.message}`;
+        return;
+      }
+      csStatus.className = '';
+      csStatus.textContent = 'Saving server & Traefik defaults...';
+      try {
+        const res = await apiFetch('/api/server-templates', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            image: csImage.value.trim(),
+            saveMode: csSaveMode.value,
+            saveName: csSaveName.value.trim(),
+            generateNewSave: csGenerateNewSave.checked,
+            rconEnabled: csRconEnabled.checked,
+            networkMode: csNetworkMode.value.trim() || 'bridge',
+            traefikEnabled: csTraefikEnabled.checked,
+            autoAdopt: csAutoAdopt.checked,
+            traefik: {
+              domain: csTraefikDomain.value.trim(),
+              network: csTraefikNetwork.value.trim(),
+              udpEntrypointPrefix: savedServerTemplateDefaults?.traefik?.udpEntrypointPrefix || 'factorio-',
+              routerNameTemplate: savedServerTemplateDefaults?.traefik?.routerNameTemplate || 'factorio-{{SERVER_NAME}}',
+              serviceNameTemplate: savedServerTemplateDefaults?.traefik?.serviceNameTemplate || 'factorio-{{SERVER_NAME}}',
+              extraLabels,
+            },
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        savedServerTemplateDefaults = data.defaults;
+        csStatus.className = '';
+        csStatus.textContent = `Saved defaults to disk (updated ${data.defaults.updatedAt}). They will pre-fill next time.`;
+      } catch (error) {
+        csStatus.className = 'error';
+        csStatus.textContent = `Save defaults failed: ${error.message}`;
+      }
+    });
+
+    document.getElementById('cs-preview-btn').addEventListener('click', async () => {
+      let payload;
+      try {
+        payload = collectCreateServerPayload();
+      } catch (error) {
+        csStatus.className = 'error';
+        csStatus.textContent = `Invalid input: ${error.message}`;
+        return;
+      }
+      csStatus.className = '';
+      csStatus.textContent = 'Validating configuration, checking conflicts, and rendering labels + Compose...';
+      csPreviewOutput.hidden = true;
+      csPreviewOutput.textContent = '';
+      try {
+        const res = await apiFetch('/api/servers/create-preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        const lines = [
+          `Server: ${data.plan.name} (container: ${data.plan.containerName})`,
+          `Image: ${data.plan.image}`,
+          `Network: ${data.plan.networkMode}`,
+          `Ports: ${data.plan.portsSummary.join(', ')}`,
+          `Environment: ${data.plan.env.join(', ')}`,
+          `DNS SRV example: ${data.plan.dnsSrvExample}`,
+        ];
+        if (data.conflicts?.length) {
+          lines.push('', 'CONFLICTS (creation blocked):', ...data.conflicts.map((c) => `  ! ${c}`));
+        }
+        if (data.warnings?.length) {
+          lines.push('', 'Warnings:', ...data.warnings.map((w) => `  - ${w}`));
+        }
+        const labelEntries = Object.entries(data.plan.labels || {});
+        lines.push('', `Resolved Docker labels (${labelEntries.length}):`);
+        if (labelEntries.length) {
+          for (const [k, v] of labelEntries) lines.push(`  ${k}=${v}`);
+        } else {
+          lines.push('  (none)');
+        }
+        lines.push('', '--- docker-compose.yml snippet ---', data.composeYaml);
+        csPreviewOutput.textContent = lines.join('\n');
+        csPreviewOutput.hidden = false;
+        csStatus.className = data.conflicts?.length ? 'error' : '';
+        csStatus.textContent = data.conflicts?.length
+          ? `Preview complete with ${data.conflicts.length} conflict(s); resolve before creating.`
+          : 'Preview ready (no conflicts detected).';
+      } catch (error) {
+        csStatus.className = 'error';
+        csStatus.textContent = `Preview failed: ${error.message}`;
+      }
+    });
+
+    document.getElementById('cs-create-btn').addEventListener('click', async () => {
+      let payload;
+      try {
+        payload = collectCreateServerPayload();
+      } catch (error) {
+        csStatus.className = 'error';
+        csStatus.textContent = `Invalid input: ${error.message}`;
+        return;
+      }
+      if (!confirm(`Create new stopped Factorio server "${payload.name}" on UDP port ${payload.gamePort}?`)) return;
+      csStatus.className = '';
+      csStatus.textContent = 'Creating server data directory and stopped Factorio container...';
+      try {
+        const res = await apiFetch('/api/servers/create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        csStatus.className = '';
+        csStatus.textContent = `Created ${data.containerName} (${data.containerId.slice(0, 12)}, stopped)${data.adopted ? ' and adopted it.' : '.'}`
+          + (data.warnings?.length ? ` Warnings: ${data.warnings.join(' ')}` : '');
+        csPreviewOutput.textContent = `--- Created server docker-compose.yml reference ---\n${data.composeYaml}`;
+        csPreviewOutput.hidden = false;
+        if (payload.saveAsDefault) {
+          serverTemplatesLoaded = false;
+        }
+        await loadServers();
+      } catch (error) {
+        csStatus.className = 'error';
+        csStatus.textContent = `Create server failed: ${error.message}`;
+      }
     });
 
     const status = document.getElementById('status');

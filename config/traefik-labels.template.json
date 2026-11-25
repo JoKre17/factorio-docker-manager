@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "description": "Default Traefik UDP label template for Factorio servers created or previewed by factorio-docker-manager.",
+  "note": "Factorio game traffic is raw UDP (not HTTP/TLS), so Traefik cannot route by DNS hostname alone. Each Factorio server requires its own dedicated Traefik UDP entrypoint (and optional DNS SRV _factorio._udp.<hostname> record for hostname-to-port discovery).",
+  "defaults": {
+    "domain": "",
+    "network": "traefik-public",
+    "udpEntrypointPrefix": "factorio-",
+    "routerNameTemplate": "factorio-{{SERVER_NAME}}",
+    "serviceNameTemplate": "factorio-{{SERVER_NAME}}",
+    "internalPort": 34197,
+    "includeAdvertisedEndpoint": true
+  },
+  "labels": {
+    "traefik.enable": "true",
+    "traefik.udp.routers.{{ROUTER_NAME}}.entrypoints": "{{UDP_ENTRYPOINT}}",
+    "traefik.udp.routers.{{ROUTER_NAME}}.service": "{{SERVICE_NAME}}",
+    "traefik.udp.services.{{SERVICE_NAME}}.loadbalancer.server.port": "{{INTERNAL_PORT}}"
+  },
+  "advertisedEndpointLabel": {
+    "key": "factorio-docker-manager.advertised-endpoint",
+    "value": "{{HOSTNAME}}:{{PUBLIC_PORT}}"
+  }
+}
