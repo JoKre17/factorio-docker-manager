@@ -69,6 +69,15 @@ restore and explicit rollback are implemented; restore keeps the server stopped
 and never claims multi-directory atomicity. Retention, off-host copies and mod
 archive copying remain open.
 
+Isolated world creation decisions (implemented): world generation runs in a
+disposable, network-isolated, non-root, resource-bounded container pinned to
+the target server's exact `imageId`, mounting only a private staging directory
+under `.manager/worldgen/<server-id>/<operation-id>/factorio` (never live
+server directories or live config secrets). Verified `mods/` files are copied
+into staging rather than bind-mounted live. Validated generated archives are
+staged into `.manager/uploads/<server-id>/<uuid>/` so activation stays a
+separate confirmed feature 8 operation with protected backup and rollback.
+
 These are intended design decisions, not claims that the features exist.
 Detailed design choices such as a future controller boundary, backup retention
 defaults and secret storage remain open.

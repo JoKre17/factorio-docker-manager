@@ -350,6 +350,59 @@ preserve additional saves and autosaves without relying on timestamps, or use a
 separately provisioned and verified wrapper) and direct selection of an
 existing server-side save.
 
+## Feature 9: isolated world creation
+
+**Implemented** in `src/worldgen.js`, `src/docker.js`, `src/operations.js`,
+`src/safety.js`, `src/server.js` and `public/index.html`. Available for an
+explicitly adopted, ownership-verified, undrifted stopped (`exited`) server in
+the supported upstream profile, serialized with backups, restores, rollbacks
+and selections.
+
+`POST /api/servers/{id}/operations/generate` validates the save filename,
+optional `preset`, optional `seed` (`0`–`4294967295`), and optional
+`mapGenSettings` / `mapSettings` JSON objects (<= 256 KiB each; Factorio
+requires a complete `map-settings.json` when `mapSettings` is supplied). It
+prepares a private staging tree under
+`.manager/worldgen/<server-id>/<operation-id>/factorio/`, copies only verified
+regular files from live `mods/` (pinned descriptors, mount-ID and symlink
+checks, bounded total size; never live saves or config secrets), and runs a
+disposable Docker container pinned to the target server's exact `imageId` as
+the non-root manager `UID:GID` with `NetworkMode: "none"`, `Privileged: false`,
+`CapDrop: ["ALL"]`, `SecurityOpt: ["no-new-privileges:true"]`,
+`ReadonlyRootfs: true`, a 64 MiB `/tmp` tmpfs, and bounded memory/CPU/PIDs/timeout.
+Disposable containers are labeled `factorio-docker-manager.role=worldgen` so
+discovery ignores them, and are force-removed by tracked ID along with the
+staging directory on both success and failure.
+
+On exit code 0, the generated archive is read from a pinned descriptor and
+staged through `stageUpload()` (full structural ZIP validation and SHA-256
+read-back) into `.manager/uploads/<server-id>/<uuid>/`. Live server data is
+never modified during generation; activation remains a separate confirmed
+feature 8 operation (`selection-preview` + `select`) with protected backup and
+explicit rollback.
+
+Validation: `node --check` passed on all modified/added JS/MJS modules;
+`git diff --check` passed; `npm test` passed with 92 passing tests, 0 failures,
+and 2 skips (opt-in real-Docker lifecycle test not configured; device-node
+creation unavailable), covering input validation, isolated staging and container
+flags, discovery exclusion, non-zero exit/corrupt ZIP/create failure/timeout
+cleanup, disk-space and mod-symlink refusals, manager restart interruption, and
+end-to-end feature 8 activation and rollback. `sh e2e/factorio-worldgen.sh`
+passed on a disposable `docker:dind` daemon with `factoriotools/factorio:2.1.24`,
+verifying real Factorio failure isolation (invalid preset), real world
+generation (`preset`, `seed`, `mapGenSettings`, `mapSettings`), untouched live
+data, feature 8 confirmed activation with protected backup, live server startup
+loading the generated world, and zero leftover containers or temp directories.
+
+Known limitations: requires Docker socket permission to create/run/remove
+disposable containers and sufficient disk space on the dedicated data volume;
+assumes the upstream `/opt/factorio/bin/x64/factorio` (or `/bin/box64`) and
+`/opt/factorio/data` layout; structural ZIP validation does not prove general
+loadability across changed mods or versions; bundled Space Age DLC mods remain
+subject to feature 7/8's mod-file restrictions on activation; an interrupted
+manager restart during generation requires manual inspection of any leftover
+`worldgen` container or `.manager/worldgen` directory before acknowledging.
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is

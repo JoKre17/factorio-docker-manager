@@ -59,6 +59,19 @@
       <button id="refresh-uploads" type="button">Refresh staged uploads</button>
       <p id="upload-status" role="status" aria-live="polite"></p>
       <ul id="upload-list"></ul>
+      <h3>Isolated world creation</h3>
+      <p>Generates a new world in a disposable, network-isolated container using this server's verified Factorio image and a copy of its mods. Live server data is never modified. On success, the validated archive appears in Staged Uploads above for separate confirmed activation.</p>
+      <div>
+        <label>Save filename (.zip): <input id="worldgen-name" type="text" placeholder="new-world.zip"></label>
+        <label>Preset (optional): <input id="worldgen-preset" type="text" placeholder="rail-world"></label>
+        <label>Seed (optional, 0-4294967295): <input id="worldgen-seed" type="text" placeholder=""></label>
+      </div>
+      <div>
+        <label>map-gen-settings.json (optional JSON object):<br><textarea id="worldgen-map-gen" rows="4" cols="60"></textarea></label>
+        <label>map-settings.json (optional JSON object):<br><textarea id="worldgen-map-settings" rows="4" cols="60"></textarea></label>
+      </div>
+      <button id="worldgen-start" type="button">Generate world in isolated staging</button>
+      <p id="worldgen-status" role="status" aria-live="polite"></p>
     </section>
     <section id="backup-list" hidden>
       <h2 id="backups-title"></h2>
@@ -147,6 +160,43 @@
       } catch (error) { uploadStatus.textContent = `Upload failed: ${error.message}`; }
     });
     document.getElementById('refresh-uploads').addEventListener('click', loadUploads);
+    const worldgenStatus = document.getElementById('worldgen-status');
+    document.getElementById('worldgen-start').addEventListener('click', async () => {
+      const server = selectedSaveServer;
+      if (!server) return;
+      if (!server.lifecycle?.generate?.available) {
+        worldgenStatus.className = 'error';
+        worldgenStatus.textContent = server.lifecycle?.generate?.reason || 'Isolated world generation is currently unavailable; refresh and ensure the server is stopped.';
+        return;
+      }
+      const name = document.getElementById('worldgen-name').value.trim();
+      const preset = document.getElementById('worldgen-preset').value.trim();
+      const seedText = document.getElementById('worldgen-seed').value.trim();
+      const mapGenText = document.getElementById('worldgen-map-gen').value.trim();
+      const mapSettingsText = document.getElementById('worldgen-map-settings').value.trim();
+      const body = { token: server.lifecycle.generate.token, name };
+      if (preset) body.preset = preset;
+      if (seedText) {
+        if (!/^\d+$/.test(seedText)) {
+          worldgenStatus.className = 'error';
+          worldgenStatus.textContent = 'Seed must be a non-negative integer.';
+          return;
+        }
+        body.seed = Number(seedText);
+      }
+      try {
+        if (mapGenText) body.mapGenSettings = JSON.parse(mapGenText);
+        if (mapSettingsText) body.mapSettings = JSON.parse(mapSettingsText);
+      } catch (error) {
+        worldgenStatus.className = 'error';
+        worldgenStatus.textContent = `Invalid settings JSON: ${error.message}`;
+        return;
+      }
+      worldgenStatus.className = '';
+      worldgenStatus.textContent = 'Starting isolated world generation; live server data will not be modified...';
+      await lifecycleRequest(server, 'generate', body);
+      worldgenStatus.textContent = 'Isolated world generation requested; check operation progress in the server table, then refresh staged uploads when complete.';
+    });
 
     async function loadLogs() {
       if (!selectedServer) return;
@@ -225,6 +275,7 @@
       selectedSaveServer = null;
       uploadList.replaceChildren();
       uploadStatus.textContent = '';
+      worldgenStatus.textContent = '';
       savesList.replaceChildren();
       savesStatus.textContent = '';
       savesTitle.textContent = '';
@@ -360,6 +411,7 @@
     const actionText = {
       start: 'Start', stop: 'Stop gracefully', restart: 'Restart', backup: 'Create offline backup',
       restore: 'Restore backup', rollback: 'Roll back restore', select: 'Activate uploaded save',
+      generate: 'Generate world',
     };
 
     async function lifecycleRequest(server, action, body) {
@@ -540,6 +592,7 @@
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         table.replaceChildren();
         for (const server of data.servers) {
+          if (selectedSaveServer && server.id === selectedSaveServer.id) selectedSaveServer = server;
           const row = table.insertRow();
           cell(row, `${server.name} (${server.id.slice(0, 12)})`);
           registrationCell(row, server);

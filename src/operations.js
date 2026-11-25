@@ -3,10 +3,11 @@ import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { controlContainer } from './docker.js';
 import { BackupError, newBackupId, rollbackSnapshotSymbol } from './backups.js';
-import { controlToken, dataDirectoryFor } from './safety.js';
+import { controlToken, dataDirectoryFor, hostDataRootFor } from './safety.js';
+import { generateIsolatedWorld, validateWorldGenRequest, WorldGenError, worldGenLimits } from './worldgen.js';
 
 const actions = ['start', 'stop', 'restart'];
-const journalActions = [...actions, 'backup', 'restore', 'rollback', 'select'];
+const journalActions = [...actions, 'backup', 'restore', 'rollback', 'select', 'generate'];
 const disruptive = new Set(['stop', 'restart', 'restore', 'rollback', 'select']);
 const statuses = ['running', 'succeeded', 'failed', 'uncertain', 'interrupted'];
 const configFields = ['id', 'name', 'image', 'imageId', 'version', 'restartPolicy', 'restartRetries', 'networkMode',
@@ -136,6 +137,8 @@ export function lifecycleFor(evaluation, record, journalError = null) {
   }
   const backupReason = blockedReason
     ?? (server.state === 'exited' ? null : `A backup needs a confirmed stopped container; it is ${server.state}.`);
+  const generateReason = blockedReason
+    ?? (server.state === 'exited' ? null : `Isolated world generation needs a confirmed stopped container; it is ${server.state}.`);
   return {
     blockedReason,
     actions: result,
@@ -144,6 +147,12 @@ export function lifecycleFor(evaluation, record, journalError = null) {
       reason: backupReason,
       requiresConfirmation: false,
       token: backupReason === null ? controlToken(server, evaluation.registration, ownership, 'backup') : null,
+    },
+    generate: {
+      available: generateReason === null,
+      reason: generateReason,
+      requiresConfirmation: false,
+      token: generateReason === null ? controlToken(server, evaluation.registration, ownership, 'generate') : null,
     },
     restartPolicyWarning: server.restartPolicy === 'no' ? null
       : `Docker restart policy "${server.restartPolicy ?? 'unknown'}" can restart this container without the manager (for example after a Docker daemon or host restart). The manager does not change it.`,
@@ -162,13 +171,20 @@ export class LifecycleController {
   #backups;
   #configuration;
   #restoreProfile;
+  #worldGenLimits;
+  #worldGenHooks;
+  #statfsFn;
   #dataMutationId = null;
 
   constructor({ socketPath, journalPath, evaluate, stopTimeoutSeconds = 60, requestMarginMs = 30000, settleMs = 2000,
-    backups = null, configuration = async () => null, restoreProfile = async () => null }) {
+    backups = null, configuration = async () => null, restoreProfile = async () => null,
+    worldGenLimits: wgLimits = worldGenLimits, worldGenHooks = null, statfsFn } = {}) {
     this.#backups = backups;
     this.#configuration = configuration;
     this.#restoreProfile = restoreProfile;
+    this.#worldGenLimits = { ...worldGenLimits, ...wgLimits };
+    this.#worldGenHooks = worldGenHooks;
+    this.#statfsFn = statfsFn;
     this.#socketPath = socketPath;
     this.#journal = new Journal(journalPath);
     this.#evaluate = evaluate;
@@ -183,9 +199,11 @@ export class LifecycleController {
       return { ...record, status: 'interrupted', phase: 'interrupted',
         message: record.action === 'backup'
           ? `The manager stopped or restarted during this backup. No recovery point was replaced, but an incomplete staging directory (incomplete-${record.backupId}) may remain and is not a usable backup. The server was not started.`
-          : ['restore', 'rollback', 'select'].includes(record.action)
-            ? 'The manager stopped during staged restore or rollback. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original directories are available.'
-            : 'The manager stopped or restarted during this operation, so its Docker outcome is unknown.' };
+          : record.action === 'generate'
+            ? 'The manager stopped or restarted during isolated world generation. No live server data was modified, but a disposable generation container or staging directory under .manager/worldgen may remain; inspect Docker and staging, then acknowledge.'
+            : ['restore', 'rollback', 'select'].includes(record.action)
+              ? 'The manager stopped during staged restore or rollback. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original directories are available.'
+              : 'The manager stopped or restarted during this operation, so its Docker outcome is unknown.' };
     }
     return record;
   }
@@ -253,9 +271,9 @@ export class LifecycleController {
       throw new OperationError(`Confirm the ${action} explicitly; it interrupts connected players.`, 400);
     }
     if (this.#active.has(id)) throw new OperationError('Another operation is already running for this server.', 409);
-    const mutatesData = ['backup', 'restore', 'rollback', 'select'].includes(action);
+    const mutatesData = ['backup', 'restore', 'rollback', 'select', 'generate'].includes(action);
     if (mutatesData && this.#dataMutationId) {
-      throw new OperationError('Another backup is already running; restore and rollback are serialized with backups.', 409);
+      throw new OperationError('Another backup is already running; restore, rollback, selection and world generation are serialized with backups.', 409);
     }
     const lockOwner = mutatesData ? randomUUID() : null;
     if (lockOwner) this.#dataMutationId = lockOwner;
@@ -295,6 +313,11 @@ export class LifecycleController {
       }
       if (Object.keys(recoveryHistory).length) record.recoveryHistory = recoveryHistory;
       if (action === 'backup') record.backupId = newBackupId();
+      let worldGenParams = null;
+      if (action === 'generate') {
+        worldGenParams = validateWorldGenRequest(requestBody);
+        record.worldName = worldGenParams.name;
+      }
       if (action === 'select') {
         if (typeof requestBody.uploadId !== 'string' || typeof requestBody.previewToken !== 'string') {
           throw new OperationError('A current selection preview and upload ID are required.', 400);
@@ -337,6 +360,12 @@ export class LifecycleController {
           if (entry.token !== token) throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
           context = await this.#backupContext(evaluation);
           record.message = 'Reinspected the stopped container; preparing the backup.';
+        } else if (action === 'generate') {
+          const entry = lifecycle.generate;
+          if (!entry.available) throw new OperationError(entry.reason, 409);
+          if (entry.token !== token) throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
+          context = await this.#generateContext(evaluation, worldGenParams);
+          record.message = 'Reinspected the stopped container; preparing isolated world generation.';
         } else if (action === 'select') {
           context = await this.#selectionContext(evaluation, requestBody.uploadId);
           const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
@@ -501,6 +530,7 @@ export class LifecycleController {
     let outcome;
     try {
       if (action === 'backup') outcome = await this.#backup(id, record, before, context);
+      else if (action === 'generate') outcome = await this.#generate(id, record, before, context);
       else if (action === 'select') outcome = await this.#select(id, record, before, context);
       else if (action === 'restore') outcome = await this.#restore(id, record, before, context);
       else if (action === 'rollback') outcome = await this.#rollback(id, record, before, context);
@@ -515,6 +545,7 @@ export class LifecycleController {
     }
     const final = { ...record, status: outcome.status, phase: 'finished', message: outcome.message,
       finishedAt: new Date().toISOString() };
+    if (outcome.upload) final.generatedUpload = outcome.upload;
     if (outcome.status === 'succeeded' && action === 'restore' && final.selection) {
       final.selection = { ...final.selection, invalidated: true };
       final.message += ' The previous selection needs explicit review before another start.';
@@ -524,7 +555,7 @@ export class LifecycleController {
       else delete final.selection;
       final.message += ' The selection state was returned to its pre-operation state.';
     }
-    if (outcome.forced || (['backup', 'restore', 'rollback', 'select'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
+    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
     try {
       await this.#journal.update((current) => ({ ...current, [id]: final }));
     } catch (error) {
@@ -553,6 +584,80 @@ export class LifecycleController {
       throw new OperationError('The inspected save configuration is missing, ambiguous or unsupported; no backup was started.', 409);
     }
     return { location, configuration };
+  }
+
+  async #generateContext(evaluation, params) {
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    const hostRoot = hostDataRootFor(evaluation.ownershipContext);
+    if (!location || !hostRoot) {
+      throw new OperationError('The verified server data mapping or host root is unavailable; no world generation was started.', 409);
+    }
+    if (typeof evaluation.server.imageId !== 'string' || !evaluation.server.imageId) {
+      throw new OperationError('The Factorio image identity is unavailable; world generation was blocked.', 409);
+    }
+    const configuration = await this.#configuration(evaluation.server);
+    if (!configuration) {
+      throw new OperationError('The inspected save configuration is missing, ambiguous or unsupported; no world generation was started.', 409);
+    }
+    return { location, hostRoot, configuration, params };
+  }
+
+  async #generate(id, record, before, context) {
+    const unchanged = (value, other, fields) => fields.every((field) => same(value[field], other[field]));
+    const recheck = async () => {
+      let evaluation;
+      let configuration;
+      try {
+        evaluation = await this.#evaluate(id);
+        if (evaluation.server) configuration = await this.#configuration(evaluation.server);
+      } catch {
+        throw new WorldGenError('The container could not be reinspected during world generation; no live data was modified.', 'uncertain');
+      }
+      if (!evaluation.registration || !evaluation.server) {
+        throw new WorldGenError('The container is no longer present; generated world was discarded and no live data was modified.');
+      }
+      const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+      const hostRoot = hostDataRootFor(evaluation.ownershipContext);
+      const entry = lifecycleFor(evaluation, null).generate;
+      if (!entry.available || !location || location.view !== context.location.view || location.child !== context.location.child
+        || hostRoot !== context.hostRoot || configuration !== context.configuration
+        || !same(evaluation.registration, before.registration)
+        || evaluation.ownership.mappingFingerprint !== before.ownership.mappingFingerprint
+        || !unchanged(evaluation.server, before.server, [...configFields, 'state', 'startedAt', 'finishedAt', 'exitCode'])) {
+        throw new WorldGenError('The container, registration, ownership or configuration changed during world generation; no live data was modified.');
+      }
+    };
+    try {
+      const { upload, modSummary } = await generateIsolatedWorld({
+        socketPath: this.#socketPath,
+        view: context.location.view,
+        hostRoot: context.hostRoot,
+        child: context.location.child,
+        serverId: id,
+        operationId: record.id,
+        imageId: before.server.imageId,
+        params: context.params,
+        limits: this.#worldGenLimits,
+        recheck,
+        ...(this.#statfsFn ? { statfsFn: this.#statfsFn } : {}),
+        hooks: this.#worldGenHooks,
+        onPhase: (phase, message) => {
+          if (phase === 'cleanup-warning') record.warnings.push(message);
+          else { record.phase = phase; record.message = message; }
+        },
+      });
+      return {
+        status: 'succeeded',
+        upload,
+        message: `Generated ${upload.name} (${upload.size} bytes, SHA-256 ${upload.sha256.slice(0, 12)}…) in isolated staging using ${modSummary.count} copied mod file(s) and staged it as upload ${upload.id}. Live server data was not modified; use feature 8 selection preview and confirmation to activate it.`,
+      };
+    } catch (error) {
+      if (!(error instanceof WorldGenError)) {
+        console.error('Isolated world generation failed unexpectedly:', error.message);
+        return { status: 'uncertain', message: 'Isolated world generation could not be verified; no live server data was modified.' };
+      }
+      return { status: error.outcome, message: `${error.message} No live server data was modified.` };
+    }
   }
 
   async #restoreContext(evaluation, backupId) {

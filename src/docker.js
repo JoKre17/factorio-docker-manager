@@ -58,6 +58,7 @@ export async function discoverInventory(socketPath, { selfId } = {}) {
 
   const candidates = containers.filter((container) => (
     typeof container.Image === 'string' && factorioImage.test(container.Image)
+    && container.Labels?.['factorio-docker-manager.role'] !== 'worldgen'
   ));
   const servers = await Promise.all(candidates.map(async (container) => {
     const details = await dockerGet(socketPath, `/containers/${container.Id}/json`);
@@ -304,7 +305,7 @@ export class DockerControlError extends Error {
   }
 }
 
-// The only mutating Docker requests the manager can send; the path is fixed to
+// The only mutating Docker requests for managed server containers; the path is fixed to
 // start or stop of one validated container ID.
 export function controlContainer(socketPath, id, action, { graceSeconds, timeoutMs }) {
   if (!lifecycleActions.has(action) || !/^[a-f0-9]{64}$/.test(id)) {
@@ -331,4 +332,167 @@ export function controlContainer(socketPath, id, action, { graceSeconds, timeout
       : new DockerControlError('Docker connection failed.')));
     req.end();
   });
+}
+
+function dockerRequest(socketPath, { method, path, body = null, timeoutMs = 15000, maxBytes = 1024 * 1024 }) {
+  return new Promise((resolve, reject) => {
+    const payload = body === null ? null : Buffer.from(JSON.stringify(body), 'utf8');
+    const headers = payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {};
+    const req = request({ socketPath, path, method, headers }, (response) => {
+      const chunks = [];
+      let size = 0;
+      response.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > maxBytes) {
+          response.destroy(new DockerControlError(`Docker API response exceeded ${maxBytes} bytes.`));
+        } else {
+          chunks.push(chunk);
+        }
+      });
+      response.on('error', (error) => reject(error instanceof DockerControlError ? error
+        : new DockerControlError('Docker connection failed.')));
+      response.on('aborted', () => reject(new DockerControlError('Docker connection was interrupted.')));
+      response.on('end', () => resolve({ status: response.statusCode, buffer: Buffer.concat(chunks, size) }));
+    });
+    const timer = setTimeout(() => req.destroy(new DockerControlError(`Docker request timed out after ${Math.round(timeoutMs / 1000)} s.`)), timeoutMs);
+    req.on('close', () => clearTimeout(timer));
+    req.on('error', (error) => reject(error instanceof DockerControlError ? error
+      : new DockerControlError('Docker connection failed.')));
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function demuxDockerLogs(raw) {
+  let offset = 0;
+  const parts = [];
+  while (offset < raw.length) {
+    if (raw.length - offset < 8 || ![1, 2].includes(raw[offset])
+      || raw[offset + 1] !== 0 || raw[offset + 2] !== 0 || raw[offset + 3] !== 0) {
+      return raw.toString('utf8');
+    }
+    const size = raw.readUInt32BE(offset + 4);
+    offset += 8;
+    if (size > raw.length - offset) return raw.toString('utf8');
+    parts.push(raw.subarray(offset, offset + size));
+    offset += size;
+  }
+  return Buffer.concat(parts).toString('utf8');
+}
+
+// Narrowly scoped Docker helpers for disposable, network-isolated world-generation containers.
+export async function createWorldGenContainer(socketPath, {
+  imageId, hostFactorioDir, args, user, serverId, operationId,
+  memoryBytes, nanoCpus, pidsLimit, timeoutMs = 15000,
+}) {
+  if (typeof imageId !== 'string' || !imageId || /[\0\r\n]/.test(imageId)) {
+    throw new TypeError('Invalid Factorio image ID for world generation');
+  }
+  if (typeof hostFactorioDir !== 'string' || !hostFactorioDir.startsWith('/')
+    || !hostFactorioDir.includes('/.manager/worldgen/') || hostFactorioDir.includes('..') || hostFactorioDir.includes('\0')) {
+    throw new TypeError('Invalid staging mount path for world generation');
+  }
+  if (typeof user !== 'string' || !/^[1-9]\d*:\d+$/.test(user)) {
+    throw new TypeError('World generation container must run as a non-root numeric UID:GID');
+  }
+  if (!Array.isArray(args) || !args.every((arg) => typeof arg === 'string' && !arg.includes('\0'))) {
+    throw new TypeError('Invalid arguments for world generation');
+  }
+  if (!/^[a-f0-9]{64}$/.test(serverId) || !/^[a-f0-9-]{36}$/.test(operationId)) {
+    throw new TypeError('Invalid identifiers for world generation');
+  }
+  const spec = {
+    Image: imageId,
+    User: user,
+    Entrypoint: [
+      '/bin/sh', '-ec',
+      'if [ -x /bin/box64 ]; then exec /bin/box64 /opt/factorio/bin/x64/factorio "$@"; else exec /opt/factorio/bin/x64/factorio "$@"; fi',
+    ],
+    Cmd: ['--', ...args],
+    Env: ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'],
+    Labels: {
+      'factorio-docker-manager.role': 'worldgen',
+      'factorio-docker-manager.server-id': serverId,
+      'factorio-docker-manager.operation-id': operationId,
+    },
+    HostConfig: {
+      Binds: [`${hostFactorioDir}:/factorio:rw`],
+      NetworkMode: 'none',
+      RestartPolicy: { Name: 'no' },
+      Privileged: false,
+      CapDrop: ['ALL'],
+      SecurityOpt: ['no-new-privileges:true'],
+      ReadonlyRootfs: true,
+      Tmpfs: { '/tmp': 'rw,noexec,nosuid,size=64m' },
+      Memory: memoryBytes,
+      NanoCpus: nanoCpus,
+      PidsLimit: pidsLimit,
+    },
+  };
+  const { status, buffer } = await dockerRequest(socketPath, {
+    method: 'POST', path: '/containers/create', body: spec, timeoutMs,
+  });
+  if (status !== 201) {
+    throw new DockerControlError(`Docker rejected disposable world-generation container creation (HTTP ${status}).`,
+      { status, definitive: status >= 400 && status < 500 });
+  }
+  let created;
+  try { created = JSON.parse(buffer.toString('utf8')); } catch { created = null; }
+  if (!created || typeof created.Id !== 'string' || !/^[a-f0-9]{64}$/.test(created.Id)) {
+    throw new DockerControlError('Docker returned an invalid container ID for world generation.');
+  }
+  return { id: created.Id };
+}
+
+export async function startWorldGenContainer(socketPath, id, { timeoutMs = 15000 } = {}) {
+  if (!/^[a-f0-9]{64}$/.test(id)) throw new TypeError('Invalid world-generation container ID');
+  const { status } = await dockerRequest(socketPath, {
+    method: 'POST', path: `/containers/${id}/start`, timeoutMs,
+  });
+  if (status !== 204) {
+    throw new DockerControlError(`Docker rejected starting the world-generation container (HTTP ${status}).`,
+      { status, definitive: status >= 400 && status < 500 });
+  }
+}
+
+export async function waitWorldGenContainer(socketPath, id, { timeoutMs = 120000 } = {}) {
+  if (!/^[a-f0-9]{64}$/.test(id)) throw new TypeError('Invalid world-generation container ID');
+  const { status, buffer } = await dockerRequest(socketPath, {
+    method: 'POST', path: `/containers/${id}/wait`, timeoutMs,
+  });
+  if (status !== 200) {
+    throw new DockerControlError(`Docker wait for world-generation container failed (HTTP ${status}).`,
+      { status, definitive: status >= 400 && status < 500 });
+  }
+  let result;
+  try { result = JSON.parse(buffer.toString('utf8')); } catch { result = null; }
+  if (!result || !Number.isInteger(result.StatusCode)) {
+    throw new DockerControlError('Docker returned an invalid wait response for world generation.');
+  }
+  return { statusCode: result.StatusCode, error: result.Error?.Message ?? null };
+}
+
+export async function readWorldGenLogs(socketPath, id, { timeoutMs = 5000 } = {}) {
+  if (!/^[a-f0-9]{64}$/.test(id)) return '';
+  try {
+    const { status, buffer } = await dockerRequest(socketPath, {
+      method: 'GET', path: `/containers/${id}/logs?stdout=1&stderr=1&tail=60`, timeoutMs, maxBytes: 128 * 1024,
+    });
+    if (status !== 200) return '';
+    const text = demuxDockerLogs(buffer);
+    return text.length > 4096 ? text.slice(-4096) : text;
+  } catch {
+    return '';
+  }
+}
+
+export async function removeWorldGenContainer(socketPath, id, { timeoutMs = 15000 } = {}) {
+  if (!/^[a-f0-9]{64}$/.test(id)) throw new TypeError('Invalid world-generation container ID');
+  const { status } = await dockerRequest(socketPath, {
+    method: 'DELETE', path: `/containers/${id}?force=1&v=1`, timeoutMs,
+  });
+  if (status !== 204 && status !== 404) {
+    throw new DockerControlError(`Docker failed to remove disposable world-generation container (HTTP ${status}).`,
+      { status, definitive: false });
+  }
 }

@@ -214,6 +214,11 @@ Test invalid uploads, restart and interrupted switching.
 
 **Prerequisites:** 5, 6 and 8.
 
+**Status: implemented** (isolated disposable container staging handing off to
+feature 8 confirmed activation; see
+[progress](progress.md#feature-9-isolated-world-creation) and
+[development](development.md#isolated-world-creation)).
+
 Generate a world in isolated staging using the target Factorio version, mods
 and map-generation settings; do not overwrite existing live data. Make
 activation a separate confirmed operation through feature 8.

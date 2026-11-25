@@ -72,15 +72,19 @@ function effectiveSource(mount, volumes, issues) {
   return options.device;
 }
 
+export function hostDataRootFor(context) {
+  const selfMounts = Array.isArray(context?.self?.Mounts) ? context.self.Mounts : [];
+  const selfMount = selfMounts.filter((item) => item?.Destination === context?.view);
+  if (selfMount.length !== 1 || selfMount[0].Type !== 'bind' || !cleanAbsolute(selfMount[0].Source)) return null;
+  return selfMount[0].Source;
+}
+
 export function dataDirectoryFor(server, context) {
   const mount = server.mounts?.length === 1 ? server.mounts[0] : null;
-  const selfMounts = Array.isArray(context?.self?.Mounts) ? context.self.Mounts : [];
-  const selfMount = selfMounts.filter((item) => item?.Destination === context.view);
-  if (!mount || mount.destination !== '/factorio' || mount.readWrite !== true || selfMount.length !== 1
-    || selfMount[0].Type !== 'bind' || !cleanAbsolute(selfMount[0].Source)) return null;
+  const root = hostDataRootFor(context);
+  if (!mount || mount.destination !== '/factorio' || mount.readWrite !== true || !root) return null;
   const issues = new Set();
   const source = effectiveSource(mount, context.volumes, issues);
-  const root = selfMount[0].Source;
   if (issues.size || !source?.startsWith(`${root}/`)) return null;
   const child = source.slice(root.length + 1);
   return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(child) ? { view: context.view, child } : null;

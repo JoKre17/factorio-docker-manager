@@ -511,6 +511,60 @@ Exactly one manager is supported. Image names and entrypoint inspection do
 not prove writable-layer or runtime integrity. See
 [architecture](architecture.md#uploaded-saves-and-fixed-name-selection).
 
+## Isolated world creation
+
+`POST /api/servers/{id}/operations/generate` accepts a JSON body (up to 544 KiB)
+with a fresh `lifecycle.generate.token`, a simple ASCII `name` ending in `.zip`,
+and optional `preset` (<= 64 bytes), `seed` (`0`–`4294967295`),
+`mapGenSettings` (JSON object <= 256 KiB), and `mapSettings` (complete Factorio
+`map-settings.json` JSON object <= 256 KiB; Factorio rejects partial
+`map-settings.json` objects). It requires an adopted, ownership-verified,
+undrifted stopped (`exited`) server in the supported upstream profile and is
+serialized with backups, restores, rollbacks and selections.
+
+Generation runs a disposable container from the target server's exact inspected
+`imageId` with `NetworkMode: "none"`, non-root manager `UID:GID`, dropped
+capabilities, `no-new-privileges`, read-only rootfs, and resource bounds
+configured via:
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `WORLDGEN_TIMEOUT_SECONDS` | `120` | Generation timeout in seconds (10–600). |
+| `WORLDGEN_MEMORY_BYTES` | `2147483648` (2 GiB) | Disposable container memory limit (>= 256 MiB). |
+| `WORLDGEN_NANO_CPUS` | `2000000000` (2 CPUs) | Disposable container CPU limit in nanocpus (>= 0.1 CPU). |
+| `WORLDGEN_PIDS_LIMIT` | `256` | Disposable container PIDs limit (32–4096). |
+| `WORLDGEN_MAX_MOD_BYTES` | `1073741824` (1 GiB) | Maximum total size of live `mods/` files copied into staging (>= 1 MiB). |
+
+Live server data is never mounted into the generation container or modified. On
+success, the produced archive is structurally validated via the feature 8 upload
+validator and committed under `.manager/uploads/<server-id>/<uuid>/`; activate
+it separately through feature 8 (`selection-preview` and confirmed `select`).
+Disposable containers and staging directories under `.manager/worldgen/` are
+cleaned up automatically; if a manager restart interrupts generation, inspect
+Docker for containers labeled `factorio-docker-manager.role=worldgen` and
+`.manager/worldgen/` before acknowledging.
+
+Requirements and limitations: requires Docker socket permission to create,
+start, wait on, read logs from, and remove disposable containers, plus
+sufficient free disk space on the dedicated data volume for copied mods,
+generated archive (<= 256 MiB), and reserve. Assumes the target image provides
+`/opt/factorio/bin/x64/factorio` (or `/bin/box64` on emulated ARM64) and
+`/opt/factorio/data`; custom or non-standard image layouts fail closed.
+Structural ZIP validation does not prove Factorio can load the save under
+changed mods or future image versions. Bundled Space Age DLC mods remain
+subject to feature 7/8's mod-file restrictions during activation.
+
+The isolated real-Factorio end-to-end check is:
+
+```sh
+sh e2e/factorio-worldgen.sh
+```
+
+It uses a disposable `docker:dind` daemon and newly created temporary
+directories/containers only, verifies failure isolation, generates a real
+`factoriotools/factorio:2.1.24` world, activates it via feature 8, and confirms
+real Factorio loads the activated world.
+
 ## Container integration tests
 
 ```sh

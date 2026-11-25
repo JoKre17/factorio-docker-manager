@@ -18,8 +18,8 @@ The manager uses Docker GET requests for discovery, reinspection and bounded
 log snapshots. Explicit
 adoption records a credential-free snapshot in a Compose-managed state volume;
 it does not modify, start or stop containers or touch Factorio data. The only
-mutating Docker requests are `POST /containers/{id}/start` and `stop?t=N` for one validated, adopted and verified container (see
-[lifecycle controls](#lifecycle-controls)); no general Docker API is exposed. The
+mutating Docker requests for managed server containers are `POST /containers/{id}/start` and `stop?t=N` for one validated, adopted and verified container (see
+[lifecycle controls](#lifecycle-controls)); isolated world creation additionally creates, starts, waits on, reads tail logs from, and force-removes one disposable, network-isolated container per generation operation (see [isolated world creation](#isolated-world-creation)). No general Docker API is exposed. The
 default Compose setup does not mount the socket; an explicit override enables
 it.
 
@@ -297,6 +297,43 @@ would require separately provisioned, verifiable image/entrypoint support; the
 current adoption profile neither installs nor verifies such a wrapper. Neither
 approach is implemented, and changing a Docker environment file cannot change
 an existing container's configuration.
+
+## Isolated world creation
+
+`src/worldgen.js` generates a new Factorio world in isolated staging without
+modifying any live server data, then hands off the validated archive to feature
+8's staged uploads store for separate confirmed activation.
+
+World generation is available only for an explicitly adopted, ownership-verified,
+undrifted stopped (`exited`) server in the supported upstream profile, serialized
+under the per-server and global data-operation locks. The manager creates a
+private staging tree under `.manager/worldgen/<server-id>/<operation-id>/factorio/`
+(mode `0700`), copies only verified regular files from the server's live `mods/`
+directory (pinned descriptors, mount-ID checks, symlink/subdirectory/special-file
+refusal, bounded total size; never live saves or config secrets), writes a
+minimal `config.ini` pointing `write-data` at `/factorio`, and optionally writes
+validated `map-gen-settings.json` and `map-settings.json` (each <= 256 KiB JSON
+object) along with optional validated `preset` and `seed` (`0`–`4294967295`).
+
+The manager creates a disposable Docker container using the target server's
+exact inspected `imageId` (never a mutable tag), running as the non-root manager
+`UID:GID`, with `NetworkMode: "none"`, `RestartPolicy: "no"`, `Privileged: false`,
+`CapDrop: ["ALL"]`, `SecurityOpt: ["no-new-privileges:true"]`, `ReadonlyRootfs: true`,
+a 64 MiB `noexec,nosuid` tmpfs at `/tmp`, bounded memory/CPU/PIDs, and a single
+bind mount of the staging `factorio/` directory at `/factorio:rw`. The container
+runs `/opt/factorio/bin/x64/factorio` (via `/bin/box64` if present) with
+`--create /factorio/saves/generated.zip` and `--mod-directory /factorio/mods`,
+and is labeled `factorio-docker-manager.role=worldgen` so discovery ignores it.
+
+After the container exits with code 0, the manager removes the disposable
+container, rechecks server/ownership/configuration state, and streams
+`generated.zip` from a pinned descriptor through `stageUpload()` (full structural
+ZIP validation, 256 MiB archive cap, 2 GiB expanded cap, SHA-256 read-back).
+Docker exit code 0 alone is never treated as proof of validity or loadability.
+On any failure or timeout, the explicitly tracked disposable container is
+force-removed and the staging directory is cleaned up; live server directories
+are never modified. Activation remains a separate confirmed feature 8 operation
+(`selection-preview` + `select`) with protected backup and rollback.
 
 ## Networking
 

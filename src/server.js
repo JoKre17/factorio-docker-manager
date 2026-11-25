@@ -8,15 +8,21 @@ import { LifecycleController, OperationError, lifecycleFor } from './operations.
 import { dataDirectoryFor, driftFor, ownershipFor, reviewToken } from './safety.js';
 import { readSaveInventory, SaveInventoryError, verifySaveInventoryUnchanged } from './saves.js';
 import { listUploads, stageUpload, uploadMaxBytes, UploadError, validUploadName } from './uploads.js';
+import { WorldGenError, worldGenLimits } from './worldgen.js';
 
 const page = await readFile(new URL('../public/index.html', import.meta.url));
 
-function configuredStopTimeout() {
-  const text = process.env.STOP_TIMEOUT_SECONDS ?? '60';
-  if (!/^\d+$/.test(text) || Number(text) < 1 || Number(text) > 600) {
-    throw new Error('STOP_TIMEOUT_SECONDS must be an integer between 1 and 600');
+function configuredInteger(name, fallback, minimum, maximum) {
+  const text = process.env[name];
+  if (text === undefined) return fallback;
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text)) || Number(text) < minimum || Number(text) > maximum) {
+    throw new Error(`${name} must be an integer between ${minimum} and ${maximum}`);
   }
   return Number(text);
+}
+
+function configuredStopTimeout() {
+  return configuredInteger('STOP_TIMEOUT_SECONDS', 60, 1, 600);
 }
 
 function configuredBytes(name, fallback, minimum) {
@@ -119,7 +125,16 @@ export function createApp({
     maxBytes: configuredBytes('BACKUP_MAX_BYTES', backupLimits.maxBytes, 1),
     reserveBytes: configuredBytes('BACKUP_RESERVE_BYTES', backupLimits.reserveBytes, 0),
   },
+  worldGenLimitOverrides = {
+    timeoutSeconds: configuredInteger('WORLDGEN_TIMEOUT_SECONDS', worldGenLimits.timeoutSeconds, 10, 600),
+    memoryBytes: configuredBytes('WORLDGEN_MEMORY_BYTES', worldGenLimits.memoryBytes, 256 * 1024 * 1024),
+    nanoCpus: configuredBytes('WORLDGEN_NANO_CPUS', worldGenLimits.nanoCpus, 100_000_000),
+    pidsLimit: configuredInteger('WORLDGEN_PIDS_LIMIT', worldGenLimits.pidsLimit, 32, 4096),
+    maxModBytes: configuredBytes('WORLDGEN_MAX_MOD_BYTES', worldGenLimits.maxModBytes, 1024 * 1024),
+    reserveBytes: configuredBytes('BACKUP_RESERVE_BYTES', worldGenLimits.reserveBytes, 0),
+  },
   backupHooks = null,
+  worldGenHooks = null,
   statfsFn,
   utimesFn,
 } = {}) {
@@ -156,6 +171,7 @@ export function createApp({
     socketPath: dockerSocketPath, journalPath: operationsFilePath, evaluate, stopTimeoutSeconds, requestMarginMs, settleMs,
     backups, configuration: (server) => inspectSaveFolderConfiguration(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
     restoreProfile: (server) => inspectUpstreamRestoreProfile(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
+    worldGenLimits: worldGenLimitOverrides, worldGenHooks, statfsFn,
   });
   return createServer(async (request, response) => {
     const selectionPreview = /^\/api\/servers\/([a-f0-9]{64})\/uploads\/([a-f0-9-]{36})\/selection-preview$/.exec(request.url ?? '');
@@ -352,7 +368,7 @@ export function createApp({
       return;
     }
 
-    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|acknowledge)$/.exec(request.url ?? '');
+    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|acknowledge)$/.exec(request.url ?? '');
     if (operation) {
       if (request.method !== 'POST') {
         response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
@@ -367,11 +383,12 @@ export function createApp({
         if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
           throw new OperationError('Lifecycle requests must be JSON.', 400);
         }
+        const bodyLimit = operation[2] === 'generate' ? 544 * 1024 : 2048;
         const chunks = [];
         let size = 0;
         for await (const chunk of request) {
           size += chunk.length;
-          if (size > 2048) throw new OperationError('Lifecycle request body is too large.', 413);
+          if (size > bodyLimit) throw new OperationError('Lifecycle request body is too large.', 413);
           chunks.push(chunk);
         }
         let body;
@@ -385,11 +402,14 @@ export function createApp({
           json(response, 202, { operation: await lifecycle.request(operation[1], operation[2], body) });
         }
       } catch (error) {
-        const known = error instanceof OperationError || error instanceof RegistrationError || error instanceof BackupError;
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof OperationError || error instanceof RegistrationError
+          || error instanceof BackupError || error instanceof WorldGenError;
         if (!known) console.error('Lifecycle request failed:', error.message);
-        json(response, known ? error.statusCode : 503, {
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, {
           error: known ? error.message : 'Docker inspection failed; no operation was started.',
-        });
+        }, headers);
       }
       return;
     }
