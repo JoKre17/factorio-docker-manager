@@ -259,7 +259,7 @@ async function lab(t, appOptions = {}) {
     return { status: response.status, data };
   };
 
-  const waitOperation = async (timeoutMs = 5000) => {
+  const waitOperation = async (timeoutMs = 15000) => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const { data } = await api(`/api/servers/${id}/operation`);

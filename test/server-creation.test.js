@@ -50,9 +50,19 @@ function requestHttp(port, { method = 'GET', path = '/', headers = {}, body = nu
   });
 }
 
-function createFakeDocker({ selfId, hostRoot, view, initialContainers = [], failCreateStatus = null } = {}) {
+function createFakeDocker({
+  selfId,
+  hostRoot,
+  view,
+  initialContainers = [],
+  failCreateStatus = null,
+  failCreateMessage = 'Simulated Docker create error',
+  onCreateContainer = null,
+  onPullImage = null,
+} = {}) {
   const containers = [...initialContainers];
   const createdRequests = [];
+  const pullRequests = [];
   let createCounter = 1;
 
   const selfContainer = {
@@ -98,6 +108,21 @@ function createFakeDocker({ selfId, hostRoot, view, initialContainers = [], fail
       }))));
       return;
     }
+    if (req.method === 'POST' && url.startsWith('/images/create')) {
+      const parsedUrl = new URL(`http://localhost${url}`);
+      const fromImage = parsedUrl.searchParams.get('fromImage');
+      pullRequests.push(fromImage);
+      if (onPullImage) {
+        await onPullImage({ fromImage, req, res });
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        `${JSON.stringify({ status: `Pulling from ${fromImage}` })}\n`
+        + `${JSON.stringify({ status: 'Pull complete' })}\n`,
+      );
+      return;
+    }
     if (req.method === 'POST' && url.startsWith('/containers/create')) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -106,9 +131,14 @@ function createFakeDocker({ selfId, hostRoot, view, initialContainers = [], fail
       const nameParam = parsedUrl.searchParams.get('name');
       createdRequests.push({ name: nameParam, body });
 
+      if (onCreateContainer) {
+        const handled = await onCreateContainer({ name: nameParam, body, attempt: createdRequests.length, res });
+        if (handled) return;
+      }
+
       if (failCreateStatus) {
         res.writeHead(failCreateStatus, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ message: 'Simulated Docker create error' }));
+        res.end(JSON.stringify({ message: failCreateMessage }));
         return;
       }
 
@@ -152,7 +182,7 @@ function createFakeDocker({ selfId, hostRoot, view, initialContainers = [], fail
     res.end();
   });
 
-  return { server, createdRequests, containers };
+  return { server, createdRequests, pullRequests, containers };
 }
 
 test('server creation validation, RCON loopback enforcement, and Traefik UDP label rendering', async () => {
@@ -515,5 +545,133 @@ test('POST /api/servers/create creates 0700 dirs, stopped container, auto-adopts
     if (app2) await closeServer(app2);
     await closeServer(fakeDockerFail.server);
     await rm(dir2, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/servers/create auto-pulls missing Factorio image and fails closed on pull or network 404', async () => {
+  const selfId = 'a'.repeat(64);
+
+  // 1. Missing image triggers pull and retry, resulting in 201 + imagePulled: true and auto-adoption.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'fdm-autopull-ok-'));
+    const view = join(dir, 'data');
+    await mkdir(view, { mode: 0o700 });
+    const socketPath = join(dir, 'docker.sock');
+    const stateFilePath = join(view, '.manager', 'registrations.json');
+    const readMountInfo = async () => `10 1 8:1 / ${view} rw - ext4 /dev/sda1 rw\n`;
+    const fakeDocker = createFakeDocker({
+      selfId,
+      hostRoot: view,
+      view,
+      onCreateContainer: ({ attempt, res }) => {
+        if (attempt === 1) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'No such image: factoriotools/factorio:stable' }));
+          return true;
+        }
+        return false;
+      },
+    });
+    let app;
+    try {
+      await listenServer(fakeDocker.server, socketPath);
+      app = createApp({ dockerSocketPath: socketPath, stateFilePath, dataView: view, selfId, readMountInfo });
+      const port = await listenServer(app);
+      const res = await requestHttp(port, {
+        method: 'POST',
+        path: '/api/servers/create',
+        headers: { 'Content-Type': 'application/json' },
+        body: { name: 'autopull', image: 'factoriotools/factorio:stable', gamePort: 34201, autoAdopt: true },
+      });
+      assert.equal(res.status, 201);
+      assert.equal(res.json.imagePulled, true);
+      assert.equal(res.json.adopted, true);
+      assert.deepEqual(fakeDocker.pullRequests, ['factoriotools/factorio:stable']);
+      assert.equal(fakeDocker.createdRequests.length, 2);
+    } finally {
+      if (app) await closeServer(app);
+      await closeServer(fakeDocker.server);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. NDJSON stream error during pull fails cleanly and removes created directories.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'fdm-autopull-err-'));
+    const view = join(dir, 'data');
+    await mkdir(view, { mode: 0o700 });
+    const socketPath = join(dir, 'docker.sock');
+    const stateFilePath = join(view, '.manager', 'registrations.json');
+    const readMountInfo = async () => `10 1 8:1 / ${view} rw - ext4 /dev/sda1 rw\n`;
+    const fakeDocker = createFakeDocker({
+      selfId,
+      hostRoot: view,
+      view,
+      failCreateStatus: 404,
+      failCreateMessage: 'No such image: factoriotools/factorio:nonexistent',
+      onPullImage: ({ res }) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(`${JSON.stringify({ errorDetail: { message: 'manifest for factoriotools/factorio:nonexistent not found' } })}\n`);
+      },
+    });
+    let app;
+    try {
+      await listenServer(fakeDocker.server, socketPath);
+      app = createApp({ dockerSocketPath: socketPath, stateFilePath, dataView: view, selfId, readMountInfo });
+      const port = await listenServer(app);
+      const res = await requestHttp(port, {
+        method: 'POST',
+        path: '/api/servers/create',
+        headers: { 'Content-Type': 'application/json' },
+        body: { name: 'badimg', image: 'factoriotools/factorio:nonexistent', gamePort: 34202 },
+      });
+      assert.equal(res.status, 503);
+      assert.match(res.json.error, /manifest for factoriotools\/factorio:nonexistent not found/);
+      assert.deepEqual(fakeDocker.pullRequests, ['factoriotools/factorio:nonexistent']);
+      assert.equal(fakeDocker.createdRequests.length, 1);
+      await assert.rejects(() => lstat(join(view, 'badimg')), { code: 'ENOENT' });
+    } finally {
+      if (app) await closeServer(app);
+      await closeServer(fakeDocker.server);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Non-image 404 (missing Docker network) does NOT trigger an image pull and cleans up directories.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'fdm-autopull-net-'));
+    const view = join(dir, 'data');
+    await mkdir(view, { mode: 0o700 });
+    const socketPath = join(dir, 'docker.sock');
+    const stateFilePath = join(view, '.manager', 'registrations.json');
+    const readMountInfo = async () => `10 1 8:1 / ${view} rw - ext4 /dev/sda1 rw\n`;
+    const fakeDocker = createFakeDocker({
+      selfId,
+      hostRoot: view,
+      view,
+      failCreateStatus: 404,
+      failCreateMessage: 'network traefik-public not found',
+    });
+    let app;
+    try {
+      await listenServer(fakeDocker.server, socketPath);
+      app = createApp({ dockerSocketPath: socketPath, stateFilePath, dataView: view, selfId, readMountInfo });
+      const port = await listenServer(app);
+      const res = await requestHttp(port, {
+        method: 'POST',
+        path: '/api/servers/create',
+        headers: { 'Content-Type': 'application/json' },
+        body: { name: 'badnet', image: 'factoriotools/factorio:stable', gamePort: 34203, networkMode: 'traefik-public' },
+      });
+      assert.equal(res.status, 404);
+      assert.match(res.json.error, /network traefik-public not found/);
+      assert.deepEqual(fakeDocker.pullRequests, []);
+      assert.equal(fakeDocker.createdRequests.length, 1);
+      await assert.rejects(() => lstat(join(view, 'badnet')), { code: 'ENOENT' });
+    } finally {
+      if (app) await closeServer(app);
+      await closeServer(fakeDocker.server);
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 });

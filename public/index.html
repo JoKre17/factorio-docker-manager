@@ -605,7 +605,7 @@
       }
       if (!confirm(`Create new stopped Factorio server "${payload.name}" on UDP port ${payload.gamePort}?`)) return;
       csStatus.className = '';
-      csStatus.textContent = 'Creating server data directory and stopped Factorio container...';
+      csStatus.textContent = 'Creating server data directory and stopped Factorio container (pulling image automatically if not present locally)...';
       try {
         const res = await apiFetch('/api/servers/create', {
           method: 'POST',
@@ -615,7 +615,7 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         csStatus.className = '';
-        csStatus.textContent = `Created ${data.containerName} (${data.containerId.slice(0, 12)}, stopped)${data.adopted ? ' and adopted it.' : '.'}`
+        csStatus.textContent = `Created ${data.containerName} (${data.containerId.slice(0, 12)}, stopped${data.imagePulled ? ', pulled image' : ''})${data.adopted ? ' and adopted it.' : '.'}`
           + (data.warnings?.length ? ` Warnings: ${data.warnings.join(' ')}` : '');
         csPreviewOutput.textContent = `--- Created server docker-compose.yml reference ---\n${data.composeYaml}`;
         csPreviewOutput.hidden = false;

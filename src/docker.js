@@ -522,6 +522,91 @@ export async function removeWorldGenContainer(socketPath, id, { timeoutMs = 1500
 
 const managedCreateEnvKeys = new Set(['LOAD_LATEST_SAVE', 'SAVE_NAME', 'GENERATE_NEW_SAVE', 'PORT', 'RCON_PORT']);
 
+function parseDockerErrorMessage(buffer) {
+  try {
+    const parsed = JSON.parse(buffer.toString('utf8'));
+    if (typeof parsed?.message === 'string' && parsed.message) return parsed.message;
+  } catch { /* ignore non-JSON error body */ }
+  return '';
+}
+
+export function pullFactorioImage(socketPath, image, { timeoutMs = 300000 } = {}) {
+  if (typeof image !== 'string' || !factorioImage.test(image) || /[\0\r\n]/.test(image)) {
+    throw new TypeError('Invalid Factorio image reference');
+  }
+  const maxLineBytes = 64 * 1024;
+  return new Promise((resolve, reject) => {
+    const req = request({
+      socketPath,
+      path: `/images/create?fromImage=${encodeURIComponent(image)}`,
+      method: 'POST',
+    }, (response) => {
+      const status = response.statusCode ?? 0;
+      let lineBuf = '';
+      let streamError = '';
+      let settled = false;
+      const fail = (error) => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      };
+      const processLine = (rawLine) => {
+        const line = rawLine.trim();
+        if (!line) return;
+        let parsed = null;
+        try { parsed = JSON.parse(line); } catch { /* ignore non-JSON status line */ }
+        if (parsed && typeof parsed === 'object') {
+          const errMsg = parsed.errorDetail?.message || parsed.error;
+          if (typeof errMsg === 'string' && errMsg) {
+            streamError = errMsg;
+          } else if (typeof parsed.message === 'string' && parsed.message && status !== 200) {
+            streamError = parsed.message;
+          }
+        }
+      };
+
+      response.on('data', (chunk) => {
+        lineBuf += chunk.toString('utf8');
+        let newlineIdx;
+        while ((newlineIdx = lineBuf.indexOf('\n')) !== -1) {
+          const line = lineBuf.slice(0, newlineIdx);
+          lineBuf = lineBuf.slice(newlineIdx + 1);
+          if (Buffer.byteLength(line, 'utf8') > maxLineBytes) {
+            response.destroy(new DockerControlError(`Docker image pull response line exceeded ${maxLineBytes} bytes.`));
+            return;
+          }
+          processLine(line);
+        }
+        if (Buffer.byteLength(lineBuf, 'utf8') > maxLineBytes) {
+          response.destroy(new DockerControlError(`Docker image pull response line exceeded ${maxLineBytes} bytes.`));
+        }
+      });
+      response.on('error', (error) => fail(error instanceof DockerControlError ? error
+        : new DockerControlError('Docker connection failed while pulling Factorio image.')));
+      response.on('aborted', () => fail(new DockerControlError('Docker image pull connection was interrupted.')));
+      response.on('end', () => {
+        if (settled) return;
+        if (lineBuf) processLine(lineBuf);
+        if (status !== 200 || streamError) {
+          const detail = streamError ? ` (${streamError.slice(0, 200)})` : '';
+          fail(new DockerControlError(`Docker failed to pull Factorio image (HTTP ${status})${detail}.`,
+            { status, definitive: status >= 400 && status < 500 }));
+          return;
+        }
+        settled = true;
+        resolve();
+      });
+    });
+    const timer = setTimeout(() => {
+      req.destroy(new DockerControlError(`Docker image pull timed out after ${Math.round(timeoutMs / 1000)} s.`));
+    }, timeoutMs);
+    req.on('close', () => clearTimeout(timer));
+    req.on('error', (error) => reject(error instanceof DockerControlError ? error
+      : new DockerControlError('Docker connection failed while pulling Factorio image.')));
+    req.end();
+  });
+}
+
 // Narrowly scoped Docker helper to create a new stopped Factorio server container.
 export async function createManagedFactorioContainer(socketPath, {
   containerName,
@@ -534,6 +619,8 @@ export async function createManagedFactorioContainer(socketPath, {
   labels = {},
   networkMode = 'bridge',
   timeoutMs = 15000,
+  pullMissing = true,
+  pullTimeoutMs = 300000,
 }) {
   if (typeof containerName !== 'string' || !/^[a-z0-9][a-z0-9_.-]{0,62}$/.test(containerName)) {
     throw new TypeError('Invalid container name for managed Factorio server');
@@ -586,20 +673,23 @@ export async function createManagedFactorioContainer(socketPath, {
     body.NetworkingConfig = { EndpointsConfig: { [networkMode]: {} } };
   }
 
-  const { status, buffer } = await dockerRequest(socketPath, {
+  const createOnce = () => dockerRequest(socketPath, {
     method: 'POST',
     path: `/containers/create?name=${encodeURIComponent(containerName)}`,
     body,
     timeoutMs,
   });
+
+  let imagePulled = false;
+  let { status, buffer } = await createOnce();
+  if (status === 404 && pullMissing && /no such image/i.test(parseDockerErrorMessage(buffer))) {
+    await pullFactorioImage(socketPath, image, { timeoutMs: pullTimeoutMs });
+    imagePulled = true;
+    ({ status, buffer } = await createOnce());
+  }
   if (status !== 201) {
-    let detail = '';
-    try {
-      const parsed = JSON.parse(buffer.toString('utf8'));
-      if (typeof parsed?.message === 'string' && parsed.message) {
-        detail = ` (${parsed.message.slice(0, 200)})`;
-      }
-    } catch { /* ignore non-JSON error body */ }
+    const errorMessage = parseDockerErrorMessage(buffer);
+    const detail = errorMessage ? ` (${errorMessage.slice(0, 200)})` : '';
     throw new DockerControlError(`Docker rejected Factorio container creation (HTTP ${status})${detail}.`,
       { status, definitive: status >= 400 && status < 500 });
   }
@@ -608,5 +698,5 @@ export async function createManagedFactorioContainer(socketPath, {
   if (!created || typeof created.Id !== 'string' || !/^[a-f0-9]{64}$/.test(created.Id)) {
     throw new DockerControlError('Docker returned an invalid container ID.');
   }
-  return { id: created.Id };
+  return { id: created.Id, imagePulled };
 }

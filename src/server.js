@@ -724,6 +724,7 @@ export function createApp({
           name: plan.name,
           containerName: plan.containerName,
           state: 'created',
+          imagePulled: Boolean(created.imagePulled),
           adopted,
           registration,
           plan,
