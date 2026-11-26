@@ -467,6 +467,16 @@ test('POST /api/servers/create creates 0700 dirs, stopped container, auto-adopts
     assert.equal(created.json.adopted, true);
     assert.equal(created.json.registration.name, 'factorio-alpha');
 
+    // Newly created (state: 'created') adopted server is verified and ready to start, generate, and back up.
+    const listed = await requestHttp(port, { path: '/api/servers', headers: { Cookie: cookie } });
+    assert.equal(listed.status, 200);
+    const createdEntry = listed.json.servers.find((s) => s.id === created.json.containerId);
+    assert.equal(createdEntry.state, 'created');
+    assert.equal(createdEntry.ownership.status, 'verified');
+    assert.equal(createdEntry.lifecycle.actions.start.available, true);
+    assert.equal(createdEntry.lifecycle.generate.available, true);
+    assert.equal(createdEntry.lifecycle.backup.available, true);
+
     // Verify 0700 directories created.
     for (const sub of ['alpha', 'alpha/saves', 'alpha/config', 'alpha/mods']) {
       const s = await stat(join(view, sub));

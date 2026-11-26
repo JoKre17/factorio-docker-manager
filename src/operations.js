@@ -17,6 +17,7 @@ const configFields = ['id', 'name', 'image', 'imageId', 'version', 'restartPolic
   'mounts', 'portBindings', 'mappingFingerprint'];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const startableStates = ['exited', 'created'];
+const stoppedStates = new Set(startableStates);
 const restoreToken = (server, registration, ownership, action, target, fingerprint) =>
   createHash('sha256').update(JSON.stringify({
     base: controlToken(server, registration, ownership, action), action, target, fingerprint,
@@ -145,9 +146,9 @@ export function lifecycleFor(evaluation, record, journalError = null) {
     };
   }
   const backupReason = blockedReason
-    ?? (server.state === 'exited' ? null : `A backup needs a confirmed stopped container; it is ${server.state}.`);
+    ?? (stoppedStates.has(server.state) ? null : `A backup needs a confirmed stopped container; it is ${server.state}.`);
   const generateReason = blockedReason
-    ?? (server.state === 'exited' ? null : `Isolated world generation needs a confirmed stopped container; it is ${server.state}.`);
+    ?? (stoppedStates.has(server.state) ? null : `Isolated world generation needs a confirmed stopped container; it is ${server.state}.`);
   return {
     blockedReason,
     portConflictReason,
@@ -898,8 +899,8 @@ export class LifecycleController {
   async #configApplyContext(evaluation, body) {
     const lifecycle = lifecycleFor(evaluation, null);
     if (lifecycle.blockedReason) throw new OperationError(lifecycle.blockedReason, 409);
-    if (evaluation.server.state !== 'exited') {
-      throw new OperationError('Applying configuration requires a confirmed stopped (exited) server.', 409);
+    if (!stoppedStates.has(evaluation.server.state)) {
+      throw new OperationError('Applying configuration requires a confirmed stopped container.', 409);
     }
     const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
     if (!this.#backups || !this.#configTemplates || !location) {
@@ -988,8 +989,8 @@ export class LifecycleController {
   async #restoreContext(evaluation, backupId) {
     const lifecycle = lifecycleFor(evaluation, null);
     if (lifecycle.blockedReason) throw new OperationError(lifecycle.blockedReason, 409);
-    if (evaluation.server.state !== 'exited') {
-      throw new OperationError('Restore requires a confirmed stopped (exited) server.', 409);
+    if (!stoppedStates.has(evaluation.server.state)) {
+      throw new OperationError('Restore requires a confirmed stopped container.', 409);
     }
     const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
     if (!this.#backups || !location) throw new OperationError('The verified server data mapping is unavailable.', 409);
@@ -1008,7 +1009,7 @@ export class LifecycleController {
   async #selectionContext(evaluation, uploadId) {
     const lifecycle = lifecycleFor(evaluation, null);
     if (lifecycle.blockedReason) throw new OperationError(lifecycle.blockedReason, 409);
-    if (evaluation.server.state !== 'exited') throw new OperationError('Selection requires a confirmed stopped server.', 409);
+    if (!stoppedStates.has(evaluation.server.state)) throw new OperationError('Selection requires a confirmed stopped server.', 409);
     if (evaluation.server.restartPolicy !== 'no') {
       throw new OperationError('Selection requires Docker restart policy "no"; automatic Docker starts bypass selection checks.', 409);
     }
@@ -1033,7 +1034,7 @@ export class LifecycleController {
     if (ownership.status !== 'verified' || ownership.conflicts.length || drift.length) {
       throw new OperationError('Rollback requires verified ownership and an undrifted container.', 409);
     }
-    if (server.state !== 'exited') throw new OperationError('Rollback requires a stopped (exited) server.', 409);
+    if (!stoppedStates.has(server.state)) throw new OperationError('Rollback requires a stopped container.', 409);
     const location = dataDirectoryFor(server, evaluation.ownershipContext);
     if (!this.#backups || !location) throw new OperationError('The verified server data mapping is unavailable.', 409);
     const preview = await this.#backups.previewRollback({
@@ -1100,7 +1101,7 @@ export class LifecycleController {
     }
     const location = evaluation.server && dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
     if (!evaluation.registration || !evaluation.server || !profile
-      || evaluation.server.state !== 'exited' || profile.fingerprint !== context.profile.fingerprint
+      || !stoppedStates.has(evaluation.server.state) || profile.fingerprint !== context.profile.fingerprint
       || !location || location.view !== context.location.view || location.child !== context.location.child
       || !same(evaluation.registration, before.registration)
       || evaluation.ownership.status !== 'verified' || evaluation.ownership.conflicts.length
@@ -1212,7 +1213,7 @@ export class LifecycleController {
     const recheck = async () => {
       const evaluation = await this.#evaluate(id);
       const location = evaluation.server && dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
-      if (!evaluation.registration || !evaluation.server || evaluation.server.state !== 'exited'
+      if (!evaluation.registration || !evaluation.server || !stoppedStates.has(evaluation.server.state)
         || !location || location.view !== context.location.view || location.child !== context.location.child
         || evaluation.ownership.status !== 'verified' || evaluation.ownership.conflicts.length
         || evaluation.ownership.mappingFingerprint !== before.ownership.mappingFingerprint

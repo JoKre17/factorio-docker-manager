@@ -281,6 +281,17 @@ export async function ownershipFor(server, containers, context = null) {
           }
         } catch { /* Treat inaccessible sockets as unknown mounts. */ }
       }
+      if (container.Id === self?.Id && other.type === 'bind' && other.readWrite === false && other.destination === '/config') {
+        try {
+          const configStat = await lstat(context?.configDir ?? '/config');
+          if (cleanAbsolute(other.source) && configStat.isDirectory() && !configStat.isSymbolicLink()) {
+            if (own.some((mount) => cleanAbsolute(mount.effective) && overlaps(mount.effective, other.source))) {
+              conflicts.add('The manager config mount overlaps server data.');
+            }
+            continue;
+          }
+        } catch { /* Treat inaccessible config mounts as unknown mounts. */ }
+      }
       if (other.type === 'tmpfs') continue;
       const source = effectiveSource(other, context?.volumes, issues);
       const canonical = await mappedPath(source, root, view, issues);

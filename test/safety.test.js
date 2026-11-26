@@ -181,3 +181,21 @@ test('inspects local bind-backed volumes and detects unknown or shared mappings'
   context.volumes.set('world', null);
   assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
 });
+
+test('exempts manager read-only /config bind mount while rejecting writable or overlapping /config mounts', { skip: process.getuid() === 0 }, async (t) => {
+  const { server, containers, context } = await fixture(t);
+  const configDir = await mkdtemp(join(tmpdir(), 'factorio-config-mount-'));
+  t.after(() => rm(configDir, { recursive: true, force: true }));
+  context.configDir = configDir;
+  const configMount = { Type: 'bind', Source: '/opt/manager-config', Destination: '/config', RW: false };
+  context.self.Mounts.push(configMount);
+  containers[1].Mounts.push(configMount);
+  assert.equal((await ownershipFor(server, containers, context)).status, 'verified');
+
+  configMount.RW = true;
+  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+
+  configMount.RW = false;
+  configMount.Source = '/host-data/world';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+});
