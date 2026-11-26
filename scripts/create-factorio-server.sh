@@ -80,13 +80,14 @@ fi
   echo "    image: \"${IMAGE}\""
   echo "    container_name: \"factorio-${NAME}\""
   echo "    restart: \"no\""
-  echo "    user: \"${UID_VAL}:${GID_VAL}\""
   echo "    ports:"
   echo "      - \"0.0.0.0:${GAME_PORT}:34197/udp\""
   if [ -n "$RCON_PORT" ]; then
     echo "      - \"127.0.0.1:${RCON_PORT}:27015/tcp\""
   fi
   echo "    environment:"
+  echo "      PUID: \"${UID_VAL}\""
+  echo "      PGID: \"${GID_VAL}\""
   echo "      LOAD_LATEST_SAVE: \"${LOAD_LATEST}\""
   if [ "$SAVE_MODE" = "fixed" ]; then
     echo "      SAVE_NAME: \"${SAVE_NAME}\""

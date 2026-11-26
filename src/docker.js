@@ -520,7 +520,7 @@ export async function removeWorldGenContainer(socketPath, id, { timeoutMs = 1500
   }
 }
 
-const managedCreateEnvKeys = new Set(['LOAD_LATEST_SAVE', 'SAVE_NAME', 'GENERATE_NEW_SAVE', 'PORT', 'RCON_PORT']);
+const managedCreateEnvKeys = new Set(['PUID', 'PGID', 'LOAD_LATEST_SAVE', 'SAVE_NAME', 'GENERATE_NEW_SAVE', 'PORT', 'RCON_PORT']);
 
 function parseDockerErrorMessage(buffer) {
   try {
@@ -650,6 +650,11 @@ export async function createManagedFactorioContainer(socketPath, {
     throw new TypeError('Invalid labels for managed Factorio server');
   }
 
+  const [puid, pgid] = user.split(':');
+  const resolvedEnv = [...env];
+  if (!resolvedEnv.some((item) => item.startsWith('PUID='))) resolvedEnv.push(`PUID=${puid}`);
+  if (!resolvedEnv.some((item) => item.startsWith('PGID='))) resolvedEnv.push(`PGID=${pgid}`);
+
   const hostConfig = {
     Binds: [`${hostFactorioDir}:/factorio:rw`],
     NetworkMode: networkMode,
@@ -659,10 +664,11 @@ export async function createManagedFactorioContainer(socketPath, {
     hostConfig.PortBindings = portBindings;
   }
 
+  // Upstream factoriotools/factorio must start as root so /docker-entrypoint.sh
+  // can update /opt/factorio/config/config.ini and step down to PUID:PGID.
   const body = {
     Image: image,
-    User: user,
-    Env: env,
+    Env: resolvedEnv,
     Labels: labels,
     HostConfig: hostConfig,
   };

@@ -580,7 +580,11 @@ export function buildServerContainerPlan(spec, { template, hostRoot = null, uid 
   }
 
   // Non-secret Factorio environment variables only.
+  const effectiveUid = Number.isInteger(uid) && uid > 0 ? uid : 1000;
+  const effectiveGid = Number.isInteger(gid) && gid >= 0 ? gid : 1000;
   const env = [
+    `PUID=${effectiveUid}`,
+    `PGID=${effectiveGid}`,
     `LOAD_LATEST_SAVE=${spec.saveMode === 'latest' ? 'true' : 'false'}`,
     `GENERATE_NEW_SAVE=${spec.generateNewSave ? 'true' : 'false'}`,
   ];
@@ -655,7 +659,6 @@ export function renderFactorioCompose(plan) {
     `    image: ${yamlQuote(plan.image)}`,
     `    container_name: ${yamlQuote(plan.containerName)}`,
     '    restart: "no"',
-    `    user: ${yamlQuote(plan.user)}`,
   ];
 
   if (plan.networkMode === 'host') {

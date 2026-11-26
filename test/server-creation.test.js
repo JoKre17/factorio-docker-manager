@@ -244,6 +244,9 @@ test('server creation validation, RCON loopback enforcement, and Traefik UDP lab
   assert.deepEqual(plan.portBindings['27015/tcp'], [{ HostIp: '127.0.0.1', HostPort: '27016' }]);
   const yaml = renderFactorioCompose(plan);
   assert.match(yaml, /restart: "no"/);
+  assert.doesNotMatch(yaml, /^\s*user:/m);
+  assert.match(yaml, /PUID: "1000"/);
+  assert.match(yaml, /PGID: "1000"/);
   assert.match(yaml, /127\.0\.0\.1:27016:27015\/tcp/);
   assert.match(yaml, /traefik\.udp\.routers\.factorio-world-a\.entrypoints/);
   assert.match(yaml, /traefik-public:/);
@@ -489,7 +492,9 @@ test('POST /api/servers/create creates 0700 dirs, stopped container, auto-adopts
     assert.equal(dockerReq.name, 'factorio-alpha');
     assert.deepEqual(dockerReq.body.HostConfig.Binds, [`${view}/alpha:/factorio:rw`]);
     assert.deepEqual(dockerReq.body.HostConfig.RestartPolicy, { Name: 'no' });
-    assert.match(dockerReq.body.User, /^[1-9]\d*:\d+$/);
+    assert.equal(dockerReq.body.User, undefined);
+    assert.ok(dockerReq.body.Env.some((e) => /^PUID=[1-9]\d*$/.test(e)));
+    assert.ok(dockerReq.body.Env.some((e) => /^PGID=\d+$/.test(e)));
     assert.deepEqual(dockerReq.body.HostConfig.PortBindings['34197/udp'], [{ HostIp: '0.0.0.0', HostPort: '34197' }]);
     assert.deepEqual(dockerReq.body.HostConfig.PortBindings['27015/tcp'], [{ HostIp: '127.0.0.1', HostPort: '27015' }]);
     assert.equal(dockerReq.body.HostConfig.NetworkMode, 'traefik-public');
