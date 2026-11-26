@@ -18,6 +18,7 @@ services:
       HOST: "${HOST:-0.0.0.0}"
       PORT: "${PORT:-3000}"
       DEDICATED_DATA_ENABLED: "1"
+      RCON_ENABLED: "${RCON_ENABLED:-1}"
       STATE_FILE: /managed-data/.manager/registrations.json
       TRAEFIK_TEMPLATE_FILE: /config/traefik-labels.template.json
       # Optional operator authentication (recommended off-loopback):

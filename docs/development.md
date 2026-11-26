@@ -698,6 +698,31 @@ operator authentication (`AUTH_PASSWORD_HASH`, `AUTH_PASSWORD_FILE`,
 credential-free `audit.jsonl` log (`GET /api/audit`), the full threat model,
 and DNS SRV / Traefik UDP planning constraints.
 
+## Guided save flows, downloads & local RCON awareness
+
+- **Downloads**:
+  - `GET /api/servers/{id}/saves/{name}/download` streams a validated live
+    `.zip` save from `/factorio/saves/{name}` for an adopted,
+    ownership-verified, undrifted server.
+  - `GET /api/servers/{id}/backups/{backupId}/saves/{name}/download` streams a
+    validated `.zip` save from `.manager/backups/{serverId}/{backupId}/saves/{name}`.
+- **Stage existing save**:
+  - `POST /api/servers/{id}/saves/{name}/stage` validates an existing live
+    `.zip` (such as `_autosave2.zip`) through `stageUpload()` while stopped and
+    returns `{ upload }` for Feature 8 `selection-preview` + `select`.
+- **Opt-in local RCON (`RCON_ENABLED=1`, default enabled in `docker-compose.yml`)**:
+  - `GET /api/servers/{id}/rcon/status` returns
+    `{ available: true, onlineCount, players, uptimeText, checkedAt }` when
+    running and reachable over loopback or an internal Docker bridge IP, or
+    `{ available: false, reason }` cleanly when stopped/unavailable/disabled.
+  - `POST /api/servers/{id}/rcon/save` runs `/server-save` (CSRF-protected,
+    audited as `server.rcon_save`).
+  - `POST /api/servers/{id}/rcon/announce` broadcasts a single-line message
+    (`<= 200` chars, no control chars or leading `/`, prefixed `[Manager] `;
+    CSRF-protected, audited as `server.rcon_announce`).
+  - RCON passwords are read from `/factorio/config/rconpw` via pinned
+    descriptors and are never sent to browsers, API responses, or logs.
+
 ## Container integration tests
 
 ```sh

@@ -20,7 +20,7 @@ export class UploadError extends Error {
 
 export function validUploadName(name) {
   return typeof name === 'string' && Buffer.byteLength(name) <= 200
-    && /^[A-Za-z0-9][A-Za-z0-9._ -]*\.zip$/i.test(name)
+    && /^[A-Za-z0-9_][A-Za-z0-9._ -]*\.zip$/i.test(name)
     && !name.includes('..');
 }
 

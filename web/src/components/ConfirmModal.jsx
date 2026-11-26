@@ -6,6 +6,7 @@ export function ConfirmModal({
   title,
   message,
   details = null,
+  banner = null,
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
   tone = 'amber',
@@ -70,6 +71,7 @@ export function ConfirmModal({
 
         <div className="space-y-3 px-5 py-4 text-sm text-slate-300">
           <p className="whitespace-pre-line leading-relaxed">{message}</p>
+          {banner}
           {details && (
             <pre className="max-h-60 overflow-auto rounded-lg border border-[#2a3441] bg-[#0f1419] p-3 font-mono text-xs text-slate-300 whitespace-pre-wrap break-words">
               {details}

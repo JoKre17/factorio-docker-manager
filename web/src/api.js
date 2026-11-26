@@ -84,3 +84,47 @@ export async function uploadSaveZip(serverId, file) {
     body: file,
   });
 }
+
+export function liveSaveDownloadUrl(serverId, name) {
+  return `/api/servers/${serverId}/saves/${encodeURIComponent(name)}/download`;
+}
+
+export function backupSaveDownloadUrl(serverId, backupId, name) {
+  return `/api/servers/${serverId}/backups/${encodeURIComponent(backupId)}/saves/${encodeURIComponent(name)}/download`;
+}
+
+export async function stageExistingSave(serverId, name) {
+  return apiPostJson(`/api/servers/${serverId}/saves/${encodeURIComponent(name)}/stage`, {});
+}
+
+export async function fetchRconStatus(serverId, options = {}) {
+  return apiJson(`/api/servers/${serverId}/rcon/status`, options);
+}
+
+export async function rconSaveNow(serverId) {
+  return apiPostJson(`/api/servers/${serverId}/rcon/save`, {});
+}
+
+export async function rconAnnounce(serverId, message) {
+  return apiPostJson(`/api/servers/${serverId}/rcon/announce`, { message });
+}
+
+export async function waitForServerOperation(
+  serverId,
+  operationId,
+  { timeoutMs = 180000, intervalMs = 600 } = {},
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const data = await apiJson(`/api/servers/${serverId}/operation`);
+    const op = data?.operation;
+    if (op && op.id === operationId && op.status !== 'running') {
+      if (op.status !== 'succeeded') {
+        throw new Error(op.message || `Operation ${op.action} ended with status ${op.status}.`);
+      }
+      return op;
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error('Timed out waiting for the operation to complete.');
+}

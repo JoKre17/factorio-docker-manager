@@ -13,7 +13,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import { OperationBanner, OwnershipBadge, StateBadge } from './StatusBadges.jsx';
+import { OnlinePlayersPill, useRconStatus } from './RconStatus.jsx';
 import { canOfferBackup, isServerStopped } from '../utils/format.js';
+
+function ServerRconPill({ server }) {
+  const { rcon } = useRconStatus(server);
+  return <OnlinePlayersPill rcon={rcon} />;
+}
 
 export function ServersOverview({
   servers,
@@ -136,6 +142,7 @@ export function ServersOverview({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <StateBadge state={server.state} />
                       <OwnershipBadge server={server} />
+                      <ServerRconPill server={server} />
                     </div>
                   </div>
 

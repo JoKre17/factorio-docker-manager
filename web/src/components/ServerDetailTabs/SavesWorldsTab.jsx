@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, FileArchive, Play, RefreshCw, Sparkles, Upload } from 'lucide-react';
-import { apiJson, uploadSaveZip } from '../../api.js';
+import { ChevronDown, ChevronRight, Download, FileArchive, Play, RefreshCw, Sparkles, Upload } from 'lucide-react';
+import { apiJson, liveSaveDownloadUrl, uploadSaveZip } from '../../api.js';
 import { ConfirmModal } from '../ConfirmModal.jsx';
+import { GuidedSaveModal } from '../GuidedSaveModal.jsx';
+import { RconControlsCard } from '../RconStatus.jsx';
 import { useToast } from '../Toast.jsx';
 import { WORLDGEN_PRESETS, formatBytes, formatLocalTime } from '../../utils/format.js';
 
@@ -24,6 +26,7 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
 
   const [activateModal, setActivateModal] = useState(null);
   const [activating, setActivating] = useState(false);
+  const [guidedModal, setGuidedModal] = useState(null);
 
   const [worldName, setWorldName] = useState('');
   const [preset, setPreset] = useState('');
@@ -113,24 +116,18 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
     }
   }
 
-  async function handleGenerateWorld(event) {
-    event.preventDefault();
-    const entry = server.lifecycle?.generate;
-    if (!entry?.available) {
-      pushToast(entry?.reason || 'Server must be stopped and verified to generate a world.', { tone: 'error' });
-      return;
-    }
+  function buildWorldGenPayload() {
     const cleanName = worldName.trim();
     if (!cleanName) {
       pushToast('Enter a save filename ending in .zip.', { tone: 'warning' });
-      return;
+      return null;
     }
-    const body = { token: entry.token, name: cleanName };
+    const body = { name: cleanName };
     if (preset) body.preset = preset;
     if (seed.trim()) {
       if (!/^\d+$/.test(seed.trim())) {
         pushToast('Seed must be a non-negative integer (0-4294967295).', { tone: 'error' });
-        return;
+        return null;
       }
       body.seed = Number(seed.trim());
     }
@@ -139,17 +136,56 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
       if (mapSettingsText.trim()) body.mapSettings = JSON.parse(mapSettingsText.trim());
     } catch (err) {
       pushToast(`Invalid settings JSON: ${err.message}`, { tone: 'error' });
+      return null;
+    }
+    return body;
+  }
+
+  async function handleGenerateWorld(event) {
+    event.preventDefault();
+    const entry = server.lifecycle?.generate;
+    if (!entry?.available) {
+      pushToast(entry?.reason || 'Server must be stopped and verified to generate a world.', { tone: 'error' });
       return;
     }
+    const payload = buildWorldGenPayload();
+    if (!payload) return;
 
     setGenerating(true);
     try {
-      await actions.runOperation(server, 'generate', body);
+      await actions.runOperation(server, 'generate', { ...payload, token: entry.token });
       pushToast('Isolated world generation started; refresh Staged Uploads when complete.', { tone: 'info' });
       await onRefreshServers?.();
     } finally {
       setGenerating(false);
     }
+  }
+
+  function handleOpenCreateAndLoad() {
+    const entry = server.lifecycle?.generate;
+    if (!entry?.available) {
+      pushToast(entry?.reason || 'Server must be stopped and verified to generate a world.', { tone: 'error' });
+      return;
+    }
+    const payload = buildWorldGenPayload();
+    if (!payload) return;
+    setGuidedModal({
+      mode: 'create',
+      targetName: payload.name,
+      worldGenBody: payload,
+    });
+  }
+
+  function handleOpenUploadAndLoad() {
+    if (!selectedFile) {
+      pushToast('Choose a .zip save file first.', { tone: 'warning' });
+      return;
+    }
+    setGuidedModal({
+      mode: 'upload',
+      targetName: selectedFile.name,
+      file: selectedFile,
+    });
   }
 
   const eligible = server.adopted && server.ownership?.status === 'verified' && !(server.drift?.length);
@@ -161,8 +197,16 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
     );
   }
 
+  const activeTarget = server.operation?.selection?.target || null;
+  const canGuidedStopOrBackup = Boolean(
+    server.lifecycle?.backup?.available
+    || (server.state === 'running' && server.lifecycle?.actions?.stop?.available),
+  );
+
   return (
     <div className="space-y-6">
+      <RconControlsCard server={server} compact />
+
       {server.operation?.selection && (
         <div className="card flex flex-wrap items-center justify-between gap-3 border-sky-500/40 bg-sky-500/10 p-4 text-xs text-sky-100">
           <div>
@@ -210,18 +254,45 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
           <div className="p-6 text-center text-xs text-slate-400">No .zip saves found in /factorio/saves.</div>
         ) : (
           <div className="divide-y divide-[#2a3441]">
-            {saves.map((save) => (
-              <div key={save.name} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs hover:bg-[#1e2631]/40">
-                <div className="flex items-center gap-2.5">
-                  <FileArchive className="h-4 w-4 text-amber-400" />
-                  <span className="font-mono font-medium text-slate-100">{save.name}</span>
+            {saves.map((save) => {
+              const isActiveTarget = activeTarget === save.name;
+              return (
+                <div key={save.name} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs hover:bg-[#1e2631]/40">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <FileArchive className="h-4 w-4 text-amber-400" />
+                    <span className="font-mono font-medium text-slate-100">{save.name}</span>
+                    {isActiveTarget && (
+                      <span className="rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+                        Active target
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-slate-400">
+                    <span>{formatBytes(save.size)}</span>
+                    <span>Modified {formatLocalTime(save.modifiedAt)}</span>
+                    <a
+                      href={liveSaveDownloadUrl(server.id, save.name)}
+                      download={save.name}
+                      className="btn-secondary btn-sm"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download
+                    </a>
+                    {!isActiveTarget && (
+                      <button
+                        type="button"
+                        disabled={busyAction || !canGuidedStopOrBackup}
+                        onClick={() => setGuidedModal({ mode: 'existing', targetName: save.name })}
+                        className="btn-primary btn-sm"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        Load this save
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="flex items-center gap-4 text-slate-400">
-                  <span>{formatBytes(save.size)}</span>
-                  <span>Modified {formatLocalTime(save.modifiedAt)}</span>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -265,17 +336,32 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
             />
           </div>
 
-          <button
-            type="button"
-            disabled={uploading || !selectedFile || !server.lifecycle?.backup?.available}
-            onClick={handleUpload}
-            className="btn-primary w-full"
-          >
-            <Upload className="h-4 w-4" />
-            {uploading ? 'Staging upload...' : 'Stage Upload'}
-          </button>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              disabled={uploading || !selectedFile || !server.lifecycle?.backup?.available}
+              onClick={handleUpload}
+              className="btn-secondary w-full"
+            >
+              <Upload className="h-4 w-4" />
+              {uploading ? 'Staging upload...' : 'Stage Only'}
+            </button>
+            <button
+              type="button"
+              disabled={uploading || busyAction || !selectedFile || !canGuidedStopOrBackup}
+              onClick={handleOpenUploadAndLoad}
+              className="btn-primary w-full"
+            >
+              <Play className="h-4 w-4" />
+              Upload &amp; Load...
+            </button>
+          </div>
           {!server.lifecycle?.backup?.available && (
-            <p className="text-xs text-amber-300/90">{server.lifecycle?.backup?.reason}</p>
+            <p className="text-xs text-amber-300/90">
+              {server.state === 'running'
+                ? 'Server is running: "Upload & Load..." will guide you through stopping safely first. "Stage Only" requires a stopped server.'
+                : server.lifecycle?.backup?.reason}
+            </p>
           )}
         </div>
 
@@ -420,16 +506,46 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
           <span className="text-xs text-amber-300/90">
             {!server.lifecycle?.generate?.available ? server.lifecycle?.generate?.reason : ''}
           </span>
-          <button
-            type="submit"
-            disabled={generating || busyAction || !server.lifecycle?.generate?.available}
-            className="btn-primary"
-          >
-            <Sparkles className="h-4 w-4" />
-            {generating ? 'Requesting generation...' : 'Generate World in Isolated Staging'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="submit"
+              disabled={generating || busyAction || !server.lifecycle?.generate?.available}
+              className="btn-secondary"
+            >
+              <Sparkles className="h-4 w-4" />
+              {generating ? 'Requesting generation...' : 'Generate World in Isolated Staging'}
+            </button>
+            <button
+              type="button"
+              disabled={generating || busyAction || !server.lifecycle?.generate?.available}
+              onClick={handleOpenCreateAndLoad}
+              className="btn-primary"
+            >
+              <Play className="h-4 w-4" />
+              Create &amp; Load...
+            </button>
+          </div>
         </div>
       </form>
+
+      <GuidedSaveModal
+        open={Boolean(guidedModal)}
+        mode={guidedModal?.mode || 'existing'}
+        server={server}
+        targetName={guidedModal?.targetName || ''}
+        file={guidedModal?.file || null}
+        worldGenBody={guidedModal?.worldGenBody || null}
+        onClose={() => {
+          setGuidedModal(null);
+        }}
+        onFinished={async () => {
+          if (guidedModal?.mode === 'upload') {
+            setSelectedFile(null);
+            if (fileInputRef.current) fileInputRef.current.value = '';
+          }
+          await Promise.all([onRefreshServers?.(), loadSaves(), loadUploads()]);
+        }}
+      />
 
       <ConfirmModal
         open={Boolean(activateModal)}

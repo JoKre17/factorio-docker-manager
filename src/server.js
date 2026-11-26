@@ -7,11 +7,18 @@ import {
   createManagedFactorioContainer,
   discoverInventory,
   DockerControlError,
+  inspectContainerRconTargets,
   inspectSaveFolderConfiguration,
   inspectUpstreamRestoreProfile,
   readContainerLogs,
   removeStoppedFactorioContainer,
 } from './docker.js';
+import {
+  RconError,
+  runRconCommand,
+  runRconStatus,
+  sanitizeRconAnnouncement,
+} from './rcon.js';
 import { BackupError, BackupStore, backupLimits } from './backups.js';
 import { ConfigTemplateError, ConfigTemplateStore } from './config-templates.js';
 import { defaultRetentionPolicy, RetentionError, RetentionPolicyStore } from './retention.js';
@@ -129,6 +136,23 @@ function configuredBytes(name, fallback, minimum) {
   return Number(text);
 }
 
+function parseOptionalBoolean(name, value, fallback = false) {
+  if (value === undefined || value === '') return fallback;
+  if (value === true || value === 'true' || value === '1') return true;
+  if (value === false || value === 'false' || value === '0') return false;
+  throw new Error(`${name} must be true, false, 1, or 0.`);
+}
+
+function decodeSavePathSegment(rawSegment) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawSegment);
+  } catch {
+    return null;
+  }
+  return validUploadName(decoded) ? decoded : null;
+}
+
 function json(response, status, value, headers = {}) {
   response.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -244,7 +268,10 @@ export function createApp({
   statfsFn,
   utimesFn,
   staticDir = null,
+  rconEnabled = parseOptionalBoolean('RCON_ENABLED', process.env.RCON_ENABLED, false),
+  rconTimeoutMs = 5000,
 } = {}) {
+  const rconIsEnabled = Boolean(rconEnabled);
   const resolvedStaticDir = resolveStaticRoot(staticDir);
   const authConfig = resolveAuthConfig(process.env, auth);
   const authManager = new AuthManager(authConfig, { nowFn });
@@ -255,10 +282,12 @@ export function createApp({
   const serverTemplates = new ServerTemplateStore(serverTemplatesFilePath);
   let activeLogs = 0;
   let activeSaves = 0;
+  let activeDownloads = 0;
   let activeBackupLists = 0;
   let activeRecoveryPreviews = 0;
   let activeUploads = 0;
   let activeUploadLists = 0;
+  let activeRconRequests = 0;
   let creatingServer = false;
   const backups = new BackupStore({
     limits: backupLimitOverrides,
@@ -1615,6 +1644,393 @@ export function createApp({
         });
       } finally {
         activeSaves--;
+      }
+      return;
+    }
+
+    const liveSaveDownload = /^\/api\/servers\/([a-f0-9]{64})\/saves\/([^/]+)\/download$/.exec(pathname);
+    if (liveSaveDownload) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeDownloads >= 4) {
+        json(response, 503, { error: 'Too many save downloads in progress; retry shortly.' });
+        return;
+      }
+      const saveName = decodeSavePathSegment(liveSaveDownload[2]);
+      if (!saveName) {
+        json(response, 400, { error: 'Save filename must be a simple .zip filename.' });
+        return;
+      }
+      activeDownloads++;
+      let file = null;
+      try {
+        const before = await evaluate(liveSaveDownload[1]);
+        if (!before.registration) throw new BackupError('Only explicitly adopted servers support save downloads.', 'failed', 404);
+        if (!before.server) throw new BackupError('The adopted container is missing.', 'failed', 404);
+        if (before.ownership.status !== 'verified' || before.ownership.conflicts.length || before.drift.length) {
+          throw new BackupError('Save download is blocked because ownership, mount mapping or registration is not verified.', 'failed', 409);
+        }
+        const location = dataDirectoryFor(before.server, before.ownershipContext);
+        if (!location) throw new BackupError('The verified server data mapping is unavailable.', 'failed', 409);
+        file = await backups.openLiveSaveForDownload({ view: location.view, child: location.child, name: saveName });
+        response.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="${file.name}"`,
+          'Content-Length': String(file.size),
+          'Cache-Control': 'no-store',
+        });
+        await new Promise((resolveStream) => {
+          const done = () => {
+            file.close().finally(resolveStream);
+          };
+          response.once('close', done);
+          response.once('finish', done);
+          file.stream.once('error', () => {
+            if (!response.destroyed) response.destroy();
+            done();
+          });
+          file.stream.pipe(response);
+        });
+      } catch (error) {
+        await file?.close().catch(() => {});
+        const known = error instanceof BackupError || error instanceof SaveInventoryError;
+        if (!known) console.error('Live save download failed:', error.message);
+        if (!response.headersSent && !response.destroyed) {
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'Save download failed; the data directory could not be verified.',
+          });
+        }
+      } finally {
+        activeDownloads--;
+      }
+      return;
+    }
+
+    const backupSaveDownload = /^\/api\/servers\/([a-f0-9]{64})\/backups\/([0-9]{8}T[0-9]{6}Z-[a-f0-9]{16})\/saves\/([^/]+)\/download$/.exec(pathname);
+    if (backupSaveDownload) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeDownloads >= 4) {
+        json(response, 503, { error: 'Too many save downloads in progress; retry shortly.' });
+        return;
+      }
+      const saveName = decodeSavePathSegment(backupSaveDownload[3]);
+      if (!saveName) {
+        json(response, 400, { error: 'Save filename must be a simple .zip filename.' });
+        return;
+      }
+      activeDownloads++;
+      let file = null;
+      try {
+        if (!dataView) throw new BackupError('The dedicated data directory is not configured.', 'failed', 409);
+        const stored = await registrations.list();
+        if (!stored.some((item) => item.id === backupSaveDownload[1])) {
+          throw new BackupError('Only explicitly adopted servers have backups.', 'failed', 404);
+        }
+        file = await backups.openBackupSaveForDownload({
+          view: dataView,
+          serverId: backupSaveDownload[1],
+          backupId: backupSaveDownload[2],
+          name: saveName,
+        });
+        response.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="${file.name}"`,
+          'Content-Length': String(file.size),
+          'Cache-Control': 'no-store',
+        });
+        await new Promise((resolveStream) => {
+          const done = () => {
+            file.close().finally(resolveStream);
+          };
+          response.once('close', done);
+          response.once('finish', done);
+          file.stream.once('error', () => {
+            if (!response.destroyed) response.destroy();
+            done();
+          });
+          file.stream.pipe(response);
+        });
+      } catch (error) {
+        await file?.close().catch(() => {});
+        const known = error instanceof BackupError || error instanceof RegistrationError;
+        if (!known) console.error('Backup save download failed:', error.message);
+        if (!response.headersSent && !response.destroyed) {
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'Backup save download failed.',
+          });
+        }
+      } finally {
+        activeDownloads--;
+      }
+      return;
+    }
+
+    const stageExistingSave = /^\/api\/servers\/([a-f0-9]{64})\/saves\/([^/]+)\/stage$/.exec(pathname);
+    if (stageExistingSave) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeUploads) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        json(response, 503, { error: 'Another upload or save staging operation is in progress; retry shortly.' }, headers);
+        return;
+      }
+      const saveName = decodeSavePathSegment(stageExistingSave[2]);
+      if (!saveName) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        json(response, 400, { error: 'Save filename must be a simple .zip filename.' }, headers);
+        return;
+      }
+      activeUploads++;
+      let file = null;
+      try {
+        const chunks = [];
+        let bodySize = 0;
+        for await (const chunk of request) {
+          bodySize += chunk.length;
+          if (bodySize > 2048) throw new UploadError('Stage request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        const rawBody = Buffer.concat(chunks).toString('utf8').trim();
+        if (rawBody.length > 0) {
+          let parsed;
+          try { parsed = JSON.parse(rawBody); } catch { parsed = null; }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new UploadError('Stage request body must be empty or a JSON object.', 400);
+          }
+        }
+        const before = await evaluate(stageExistingSave[1]);
+        if (!before.registration || !before.server) throw new UploadError('The adopted container is missing.', 404);
+        const records = await lifecycle.records();
+        const available = lifecycleFor(before, records.get(stageExistingSave[1]), records.error).backup;
+        if (!available.available) throw new UploadError(available.reason, 409);
+        const location = dataDirectoryFor(before.server, before.ownershipContext);
+        const configuration = await inspectSaveFolderConfiguration(dockerSocketPath, before.server, { requireDefaultConfigFiles: true });
+        if (!location || !configuration) throw new UploadError('The data mapping or upstream configuration is unsupported.', 409);
+        file = await backups.openLiveSaveForDownload({ view: location.view, child: location.child, name: saveName });
+        if (file.size > uploadMaxBytes) {
+          throw new UploadError(`Save archive exceeds the ${uploadMaxBytes}-byte staging limit.`, 413);
+        }
+        const recheck = async () => {
+          await file.verifyUnchanged();
+          const after = await evaluate(stageExistingSave[1]);
+          const latest = await lifecycle.records();
+          const afterLocation = after.server && dataDirectoryFor(after.server, after.ownershipContext);
+          if (!after.registration || !after.server || !lifecycleFor(after, latest.get(stageExistingSave[1]), latest.error).backup.available
+            || JSON.stringify(after.server) !== JSON.stringify(before.server)
+            || JSON.stringify(after.registration) !== JSON.stringify(before.registration)
+            || !afterLocation || afterLocation.view !== location.view || afterLocation.child !== location.child
+            || await inspectSaveFolderConfiguration(dockerSocketPath, after.server, { requireDefaultConfigFiles: true }) !== configuration) {
+            throw new UploadError('The stopped server, ownership or configuration changed during save staging.');
+          }
+        };
+        const result = await stageUpload({
+          view: location.view,
+          serverId: stageExistingSave[1],
+          name: saveName,
+          stream: file.stream,
+          recheck,
+        });
+        json(response, 201, {
+          upload: result,
+          message: `Staged existing save "${saveName}" for preview and activation; no live save was changed.`,
+        });
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof UploadError || error instanceof BackupError;
+        if (!known) console.error('Existing save staging failed:', error.message);
+        if (!response.destroyed) {
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'Save staging failed; no live save was changed.',
+          }, headers);
+        }
+      } finally {
+        await file?.close().catch(() => {});
+        activeUploads--;
+      }
+      return;
+    }
+
+    const rconStatusRoute = /^\/api\/servers\/([a-f0-9]{64})\/rcon\/status$/.exec(pathname);
+    if (rconStatusRoute) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (!rconIsEnabled) {
+        json(response, 200, {
+          available: false,
+          reason: 'Local RCON awareness is disabled (set RCON_ENABLED=1 to enable).',
+        });
+        return;
+      }
+      if (activeRconRequests >= 4) {
+        json(response, 503, { error: 'Too many RCON requests in progress; retry shortly.' });
+        return;
+      }
+      activeRconRequests++;
+      try {
+        const before = await evaluate(rconStatusRoute[1]);
+        if (!before.registration) {
+          json(response, 404, { error: 'Only explicitly adopted servers support RCON status.' });
+          return;
+        }
+        if (!before.server) {
+          json(response, 200, { available: false, reason: 'The registered container is missing.' });
+          return;
+        }
+        if (before.ownership.status !== 'verified' || before.ownership.conflicts.length || before.drift.length) {
+          json(response, 200, { available: false, reason: 'Container ownership is unverified or has unreviewed drift.' });
+          return;
+        }
+        if (before.server.state !== 'running') {
+          json(response, 200, { available: false, reason: `Container is ${before.server.state}.` });
+          return;
+        }
+        const location = dataDirectoryFor(before.server, before.ownershipContext);
+        if (!location) {
+          json(response, 200, { available: false, reason: 'Dedicated data mapping is unavailable to read rconpw.' });
+          return;
+        }
+        const [password, targetInfo] = await Promise.all([
+          backups.readRconPassword({ view: location.view, child: location.child }),
+          inspectContainerRconTargets(dockerSocketPath, rconStatusRoute[1]),
+        ]);
+        if (!targetInfo.running) {
+          json(response, 200, { available: false, reason: `Container is ${targetInfo.state}.` });
+          return;
+        }
+        if (targetInfo.targets.length === 0) {
+          json(response, 200, { available: false, reason: 'No private loopback or Docker bridge RCON endpoint is available.' });
+          return;
+        }
+        const statusResult = await runRconStatus({
+          targets: targetInfo.targets,
+          password,
+          timeoutMs: rconTimeoutMs,
+        });
+        json(response, 200, {
+          available: true,
+          ...statusResult,
+          checkedAt: nowFn().toISOString(),
+        });
+      } catch (error) {
+        const known = error instanceof RconError || error instanceof BackupError;
+        json(response, 200, {
+          available: false,
+          reason: known ? error.message : 'Local RCON endpoint is unavailable.',
+        });
+      } finally {
+        activeRconRequests--;
+      }
+      return;
+    }
+
+    const rconActionRoute = /^\/api\/servers\/([a-f0-9]{64})\/rcon\/(save|announce)$/.exec(pathname);
+    if (rconActionRoute) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeRconRequests >= 4) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        json(response, 503, { error: 'Too many RCON requests in progress; retry shortly.' }, headers);
+        return;
+      }
+      activeRconRequests++;
+      const actionType = rconActionRoute[2];
+      try {
+        if (!rconIsEnabled) {
+          throw new RconError('Local RCON is disabled (set RCON_ENABLED=1 to enable).', 409);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 4096) throw new RconError('RCON request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        const rawText = Buffer.concat(chunks).toString('utf8').trim();
+        let body = {};
+        if (rawText.length > 0) {
+          if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+            throw new RconError('RCON requests must be JSON.', 400);
+          }
+          try { body = JSON.parse(rawText); } catch { body = null; }
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new RconError('RCON request body must be a JSON object.', 400);
+          }
+        }
+        let command;
+        let announced = null;
+        if (actionType === 'save') {
+          command = '/server-save';
+        } else {
+          const sanitized = sanitizeRconAnnouncement(body.message);
+          announced = sanitized.displayMessage;
+          command = sanitized.wireMessage;
+        }
+        const before = await evaluate(rconActionRoute[1]);
+        if (!before.registration) throw new RconError('Only explicitly adopted servers support RCON actions.', 404);
+        if (!before.server) throw new RconError('The registered container is missing.', 404);
+        if (before.ownership.status !== 'verified' || before.ownership.conflicts.length || before.drift.length) {
+          throw new RconError('RCON commands require verified ownership and an undrifted container.', 409);
+        }
+        if (before.server.state !== 'running') {
+          throw new RconError(`RCON commands require a running container (currently ${before.server.state}).`, 409);
+        }
+        const location = dataDirectoryFor(before.server, before.ownershipContext);
+        if (!location) {
+          throw new RconError('Dedicated data mapping is unavailable to read rconpw.', 409);
+        }
+        const [password, targetInfo] = await Promise.all([
+          backups.readRconPassword({ view: location.view, child: location.child }),
+          inspectContainerRconTargets(dockerSocketPath, rconActionRoute[1]),
+        ]);
+        if (!targetInfo.running) {
+          throw new RconError(`RCON commands require a running container (currently ${targetInfo.state}).`, 409);
+        }
+        if (targetInfo.targets.length === 0) {
+          throw new RconError('No private loopback or Docker bridge RCON endpoint is available.', 409);
+        }
+        const rconResponse = await runRconCommand({
+          targets: targetInfo.targets,
+          password,
+          command,
+          timeoutMs: rconTimeoutMs,
+        });
+        if (actionType === 'save') {
+          json(response, 200, { ok: true, response: rconResponse });
+        } else {
+          json(response, 200, { ok: true, announced, response: rconResponse });
+        }
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof RconError || error instanceof BackupError;
+        if (!known) console.error('RCON command failed:', error.message);
+        if (!response.destroyed) {
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'RCON command failed.',
+          }, headers);
+        }
+      } finally {
+        activeRconRequests--;
       }
       return;
     }

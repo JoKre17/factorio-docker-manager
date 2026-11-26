@@ -1,6 +1,7 @@
 import { request } from 'node:http';
 import { createHash } from 'node:crypto';
 import { extractContainerNetworking } from './networking.js';
+import { resolveRconTargetsFromDetails } from './rcon.js';
 
 const factorioImage = /^(?:(?:docker\.io|index\.docker\.io)\/)?factoriotools\/factorio(?::[^/]+|@sha256:[a-f0-9]{64})?$/i;
 
@@ -163,6 +164,21 @@ export async function discoverInventory(socketPath, { selfId } = {}) {
 
 export async function discoverServers(socketPath) {
   return (await discoverInventory(socketPath)).servers;
+}
+
+export async function inspectContainerRconTargets(socketPath, id) {
+  if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) {
+    throw new TypeError('Invalid container ID for RCON target inspection');
+  }
+  const details = await dockerGet(socketPath, `/containers/${id}/json`);
+  if (!details || details.Id !== id || !factorioImage.test(details.Config?.Image ?? '')) {
+    throw new Error('Container is missing or is not a Factorio candidate.');
+  }
+  return {
+    running: Boolean(details.State?.Running),
+    state: details.State?.Status ?? 'unknown',
+    targets: resolveRconTargetsFromDetails(details),
+  };
 }
 
 const saveEnvironmentKeys = new Set([

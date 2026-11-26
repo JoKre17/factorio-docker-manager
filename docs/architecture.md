@@ -469,3 +469,30 @@ bounded `GET /api/audit`). See
 [security-and-hostnames](security-and-hostnames.md) for the full threat model,
 TLS reverse-proxy requirements, restricted Docker access guidance, and DNS SRV /
 Traefik UDP constraints.
+
+## Guided save flows, downloads & local RCON awareness (Phase 2)
+
+- **Safe save & backup downloads (`src/backups.js`, `src/server.js`)**:
+  `GET /api/servers/{id}/saves/{name}/download` and
+  `GET /api/servers/{id}/backups/{backupId}/saves/{name}/download` stream
+  validated `.zip` archives using pinned directory descriptors, `O_NOFOLLOW`,
+  Linux `O_PATH` metadata pinning, mount-ID checks, and regular-file checks
+  with `Content-Type: application/zip`, `Content-Disposition: attachment`, and
+  `Cache-Control: no-store`.
+- **Existing save staging & guided SPA wizards (`src/server.js`, `web/`)**:
+  `POST /api/servers/{id}/saves/{name}/stage` reads an existing live `.zip`
+  (including `_autosave*.zip`) via pinned descriptor, validates it through
+  `stageUpload()`, and returns `{ upload }` for Feature 8 fixed-name preview and
+  confirmed activation with protected backup and explicit rollback. The SPA
+  provides guided step-by-step modals for **Load this save**, **Upload & Load**,
+  and **Create & Load**.
+- **Opt-in local RCON (`src/rcon.js`, `src/docker.js`, `src/server.js`)**:
+  A dependency-free Source RCON TCP client (`node:net`, 5 s timeout, bounded
+  frames, enabled via `RCON_ENABLED=1` or `rconEnabled: true`) connects solely
+  to verified loopback (`127.0.0.1`/`::1`) or private RFC1918/ULA Docker bridge
+  IPs from container inspection using `/factorio/config/rconpw` read via pinned
+  descriptors (never returned over HTTP or logged). Exposes
+  `GET /api/servers/{id}/rcon/status` (`/players online`, `/time`),
+  `POST /api/servers/{id}/rcon/save` (`/server-save`), and
+  `POST /api/servers/{id}/rcon/announce` (single-line `<= 200` chars, control
+  chars and leading `/` rejected, prefixed `[Manager] `).

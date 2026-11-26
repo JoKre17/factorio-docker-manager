@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Archive,
+  Download,
   HardDrive,
   Lock,
   RefreshCw,
@@ -10,7 +11,7 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
-import { apiJson, apiPostJson } from '../../api.js';
+import { apiJson, apiPostJson, backupSaveDownloadUrl } from '../../api.js';
 import { ConfirmModal } from '../ConfirmModal.jsx';
 import { useToast } from '../Toast.jsx';
 import { canOfferBackup, formatBytes, formatLocalTime, isServerStopped } from '../../utils/format.js';
@@ -348,12 +349,28 @@ export function BackupsRetentionTab({ server, busyAction, actions }) {
                       </td>
                       <td className="px-4 py-3 text-slate-300">
                         {isComplete ? (
-                          <>
-                            <span className="font-medium text-slate-100">{formatBytes(backup.totalBytes)}</span>
-                            {' — '}
-                            {backup.saves.length} save(s), Factorio {backup.source?.factorioVersion ?? 'unknown'}
-                            {customModCount ? `, ${customModCount} custom mod(s)` : ''}
-                          </>
+                          <div className="space-y-1.5">
+                            <div>
+                              <span className="font-medium text-slate-100">{formatBytes(backup.totalBytes)}</span>
+                              {' — '}
+                              {backup.saves.length} save(s), Factorio {backup.source?.factorioVersion ?? 'unknown'}
+                              {customModCount ? `, ${customModCount} custom mod(s)` : ''}
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {backup.saves.map((s) => (
+                                <a
+                                  key={s.name}
+                                  href={backupSaveDownloadUrl(server.id, backup.id, s.name)}
+                                  download={s.name}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[#2a3441] bg-[#0f1419] px-2 py-0.5 font-mono text-[11px] text-slate-200 hover:border-amber-500/50 hover:text-amber-300"
+                                  title={`Download ${s.name} (${formatBytes(s.size)})`}
+                                >
+                                  <Download className="h-3 w-3 text-amber-400" />
+                                  <span>{s.name}</span>
+                                </a>
+                              ))}
+                            </div>
+                          </div>
                         ) : (
                           <span className="text-slate-500">Unavailable</span>
                         )}

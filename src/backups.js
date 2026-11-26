@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, createReadStream } from 'node:fs';
 import { mkdir, open, opendir, rename, rmdir, statfs, unlink, utimes } from 'node:fs/promises';
 import { descriptorPath, mountId, openSaveMetadataDescriptor } from './saves.js';
 import { UploadError, validUploadName, validateUploadZip } from './uploads.js';
@@ -2465,5 +2465,211 @@ export class BackupStore {
       ...result,
       updatedFields,
     };
+  }
+
+  async openLiveSaveForDownload({ view, child, name }) {
+    if (!validUploadName(name)) {
+      throw new BackupError('Save filename must be a simple .zip filename.', 'failed', 400);
+    }
+    const handles = [];
+    let pin;
+    let reader;
+    try {
+      const root = await openDir(null, view);
+      handles.push(root);
+      const rootStat = await root.stat();
+      if (rootStat.uid !== process.geteuid() || (rootStat.mode & 0o077)) {
+        throw fail('The dedicated data view permissions changed; save access was blocked.');
+      }
+      const mount = await mountId(root);
+      const data = await openDir(root, child, { mount });
+      handles.push(data);
+      if ((await data.stat()).uid !== process.geteuid()) {
+        throw fail('The server data directory ownership changed; save access was blocked.');
+      }
+      const saves = await openDir(data, 'saves', { mount });
+      handles.push(saves);
+      try {
+        pin = await openSaveMetadataDescriptor(saves, name);
+      } catch (error) {
+        if (error.code === 'ENOENT') throw new BackupError(`Save "${name}" was not found.`, 'failed', 404);
+        if (error.code === 'ELOOP') throw fail('A symlink was found in the saves directory; download was blocked.');
+        throw error;
+      }
+      const pinned = await pin.stat({ bigint: true });
+      if (!pinned.isFile() || await mountId(pin) !== mount) {
+        throw fail('The requested save entry is not a regular file on the verified data mount.');
+      }
+      if (pinned.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw fail('The requested save file is too large to stream safely.');
+      }
+      reader = await open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
+      const opened = await reader.stat({ bigint: true });
+      const originalKey = key(pinned);
+      if (!opened.isFile() || key(opened) !== originalKey) {
+        throw fail('The save file changed while it was opened.');
+      }
+      const stream = createReadStream(null, { fd: reader.fd, autoClose: false });
+      let closed = false;
+      const close = async () => {
+        if (closed) return;
+        closed = true;
+        stream.destroy();
+        await reader?.close().catch(() => {});
+        await pin?.close().catch(() => {});
+        await closeAll(handles);
+      };
+      const verifyUnchanged = async () => {
+        const after = await reader.stat({ bigint: true });
+        if (!after.isFile() || key(after) !== originalKey) {
+          throw fail('The save file changed while it was being read.');
+        }
+      };
+      return {
+        name,
+        size: Number(opened.size),
+        stream,
+        verifyUnchanged,
+        close,
+      };
+    } catch (error) {
+      await reader?.close().catch(() => {});
+      await pin?.close().catch(() => {});
+      await closeAll(handles);
+      throw describe(error);
+    }
+  }
+
+  async openBackupSaveForDownload({ view, serverId, backupId, name }) {
+    if (!backupIdPattern.test(backupId)) {
+      throw new BackupError('Invalid backup identifier.', 'failed', 400);
+    }
+    if (!validUploadName(name)) {
+      throw new BackupError('Save filename must be a simple .zip filename.', 'failed', 400);
+    }
+    let context;
+    let backupDir;
+    let savesDir;
+    let pin;
+    let reader;
+    try {
+      context = await this.#open(view, serverId, false);
+      if (!context.directory) {
+        throw new BackupError('Backup not found.', 'failed', 404);
+      }
+      backupDir = await openDir(context.directory, backupId, { mount: context.mount, optional: true, privateDir: true });
+      if (!backupDir) {
+        throw new BackupError('Backup not found.', 'failed', 404);
+      }
+      const manifest = await readManifest(backupDir);
+      if (!validManifest(manifest, backupId, serverId)) {
+        throw fail('The selected backup manifest is invalid; download was blocked.');
+      }
+      if (!manifest.saves.some((item) => item.name === name)) {
+        throw new BackupError(`Save "${name}" was not found in backup ${backupId}.`, 'failed', 404);
+      }
+      savesDir = await openDir(backupDir, 'saves', { mount: context.mount, privateDir: true });
+      try {
+        pin = await openSaveMetadataDescriptor(savesDir, name);
+      } catch (error) {
+        if (error.code === 'ENOENT') throw new BackupError(`Save "${name}" was not found in backup ${backupId}.`, 'failed', 404);
+        if (error.code === 'ELOOP') throw fail('A symlink was found in the backup saves directory; download was blocked.');
+        throw error;
+      }
+      const pinned = await pin.stat({ bigint: true });
+      if (!pinned.isFile() || await mountId(pin) !== context.mount) {
+        throw fail('The requested backup save is not a regular file on the verified data mount.');
+      }
+      if (pinned.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw fail('The requested backup save is too large to stream safely.');
+      }
+      reader = await open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
+      const opened = await reader.stat({ bigint: true });
+      if (!opened.isFile() || key(opened) !== key(pinned)) {
+        throw fail('The backup save changed while it was opened.');
+      }
+      const stream = createReadStream(null, { fd: reader.fd, autoClose: false });
+      let closed = false;
+      const close = async () => {
+        if (closed) return;
+        closed = true;
+        stream.destroy();
+        await reader?.close().catch(() => {});
+        await pin?.close().catch(() => {});
+        await savesDir?.close().catch(() => {});
+        await backupDir?.close().catch(() => {});
+        await closeAll(context?.handles ?? []);
+      };
+      return {
+        name,
+        size: Number(opened.size),
+        stream,
+        close,
+      };
+    } catch (error) {
+      await reader?.close().catch(() => {});
+      await pin?.close().catch(() => {});
+      await savesDir?.close().catch(() => {});
+      await backupDir?.close().catch(() => {});
+      await closeAll(context?.handles ?? []);
+      throw describe(error);
+    }
+  }
+
+  async readRconPassword({ view, child }) {
+    const handles = [];
+    let pin;
+    let reader;
+    try {
+      const root = await openDir(null, view);
+      handles.push(root);
+      const rootStat = await root.stat();
+      if (rootStat.uid !== process.geteuid() || (rootStat.mode & 0o077)) {
+        throw fail('The dedicated data view permissions changed; RCON password read was blocked.');
+      }
+      const mount = await mountId(root);
+      const data = await openDir(root, child, { mount });
+      handles.push(data);
+      if ((await data.stat()).uid !== process.geteuid()) {
+        throw fail('The server data directory ownership changed; RCON password read was blocked.');
+      }
+      const configDir = await openDir(data, 'config', { mount, optional: true });
+      if (!configDir) {
+        throw new BackupError('The /factorio/config directory does not exist.', 'failed', 404);
+      }
+      handles.push(configDir);
+      try {
+        pin = await openSaveMetadataDescriptor(configDir, 'rconpw');
+      } catch (error) {
+        if (error.code === 'ENOENT') throw new BackupError('RCON password file (/factorio/config/rconpw) was not found.', 'failed', 404);
+        if (error.code === 'ELOOP') throw fail('A symlink was found at /factorio/config/rconpw; read was blocked.');
+        throw error;
+      }
+      const pinned = await pin.stat({ bigint: true });
+      if (!pinned.isFile() || await mountId(pin) !== mount) {
+        throw fail('The /factorio/config/rconpw entry is not a regular file on the verified data mount.');
+      }
+      if (pinned.size === 0n || pinned.size > 4096n) {
+        throw fail('The /factorio/config/rconpw file is empty or exceeds the maximum allowed size.');
+      }
+      reader = await open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
+      const opened = await reader.stat({ bigint: true });
+      if (!opened.isFile() || key(opened) !== key(pinned) || opened.size !== pinned.size) {
+        throw fail('The /factorio/config/rconpw file changed while it was opened.');
+      }
+      const buffer = Buffer.alloc(Number(opened.size));
+      await readFully(reader, buffer, 0);
+      const password = buffer.toString('utf8').trim();
+      if (!password) {
+        throw fail('The /factorio/config/rconpw file is empty.');
+      }
+      return password;
+    } catch (error) {
+      throw describe(error);
+    } finally {
+      await reader?.close().catch(() => {});
+      await pin?.close().catch(() => {});
+      await closeAll(handles);
+    }
   }
 }

@@ -352,6 +352,11 @@ runtime npm dependencies.
 
 **Prerequisites:** 8, 9 and 14.
 
+**Status: implemented** (`src/rcon.js`, `src/backups.js`, `src/uploads.js`,
+`src/docker.js`, `src/security.js`, `src/server.js`, and `web/src/`; fixed-name
+activation path for existing saves, uploads, and generated worlds; latest-mode
+activation remains blocked).
+
 Streamline day-to-day world management and add safe, private runtime awareness:
 
 - **Guided save workflows:** 1-click **Upload & Load** (graceful stop →

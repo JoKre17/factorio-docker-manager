@@ -11,7 +11,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { apiJson, apiPostJson, setCsrfToken, setUnauthorizedHandler } from './api.js';
+import { apiJson, apiPostJson, fetchRconStatus, rconAnnounce, setCsrfToken, setUnauthorizedHandler } from './api.js';
 import { AuditLogView } from './components/AuditLogView.jsx';
 import { ConfigTemplatesView } from './components/ConfigTemplatesView.jsx';
 import { ConfirmModal } from './components/ConfirmModal.jsx';
@@ -194,11 +194,16 @@ function ManagerApp() {
         return;
       }
 
+      const opId = `${server.id}:${action}:${Date.now()}`;
+      const baseMessage =
+        `${ACTION_LABELS[action]} ${server.name}? Connected players will be disconnected. The manager will reinspect first and will not change the save selection.` +
+        (action === 'stop' ? ' Docker force-kills the server if it has not stopped after the grace period.' : '');
+
       setModalConfig({
+        id: opId,
         title: `${ACTION_LABELS[action]} ${server.name}`,
-        message:
-          `${ACTION_LABELS[action]} ${server.name}? Connected players will be disconnected. The manager will reinspect first and will not change the save selection.` +
-          (action === 'stop' ? ' Docker force-kills the server if it has not stopped after the grace period.' : ''),
+        message: baseMessage,
+        banner: null,
         confirmLabel: ACTION_LABELS[action],
         tone: action === 'stop' ? 'danger' : 'amber',
         onConfirm: async () => {
@@ -206,6 +211,48 @@ function ManagerApp() {
           await execute();
         },
       });
+
+      if ((action === 'stop' || action === 'restart') && server.state === 'running' && server.adopted) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1200);
+        fetchRconStatus(server.id, { signal: controller.signal })
+          .then((rcon) => {
+            if (!rcon?.available || !(rcon.onlineCount > 0)) return;
+            const playerList = rcon.players?.length ? `: ${rcon.players.join(', ')}` : '';
+            setModalConfig((prev) => {
+              if (!prev || prev.id !== opId) return prev;
+              return {
+                ...prev,
+                banner: (
+                  <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-200 space-y-2">
+                    <div className="font-semibold text-red-300">
+                      Warning: {rcon.onlineCount} player{rcon.onlineCount === 1 ? '' : 's'} currently online{playerList}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await rconAnnounce(
+                            server.id,
+                            `Server ${action === 'restart' ? 'restarting' : 'stopping'} shortly. Please prepare to disconnect.`,
+                          );
+                          pushToast('Sent in-game warning announcement via RCON.', { tone: 'success' });
+                        } catch (err) {
+                          pushToast(err.message, { tone: 'error', title: 'RCON announce failed' });
+                        }
+                      }}
+                      className="btn-secondary btn-sm"
+                    >
+                      Warn players in-game first
+                    </button>
+                  </div>
+                ),
+              };
+            });
+          })
+          .catch(() => {})
+          .finally(() => clearTimeout(timer));
+      }
     },
 
     backup(server) {
@@ -572,6 +619,7 @@ function ManagerApp() {
         open={Boolean(modalConfig)}
         title={modalConfig?.title || ''}
         message={modalConfig?.message || ''}
+        banner={modalConfig?.banner || null}
         details={modalConfig?.details || null}
         confirmLabel={modalConfig?.confirmLabel || 'Confirm'}
         tone={modalConfig?.tone || 'amber'}

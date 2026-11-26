@@ -15,6 +15,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { OperationBanner, OwnershipBadge, StateBadge } from './StatusBadges.jsx';
+import { OnlinePlayersPill, useRconStatus } from './RconStatus.jsx';
 import { OverviewLogsTab } from './ServerDetailTabs/OverviewLogsTab.jsx';
 import { SavesWorldsTab } from './ServerDetailTabs/SavesWorldsTab.jsx';
 import { ConfigurationTab } from './ServerDetailTabs/ConfigurationTab.jsx';
@@ -53,6 +54,7 @@ export function ServerDetailView({
   }
 
   const lifecycleActions = server.lifecycle?.actions ?? {};
+  const { rcon } = useRconStatus(server);
 
   return (
     <div className="space-y-5">
@@ -75,6 +77,7 @@ export function ServerDetailView({
               </span>
               <StateBadge state={server.state} />
               <OwnershipBadge server={server} />
+              <OnlinePlayersPill rcon={rcon} />
             </div>
             <p className="text-xs text-slate-400">
               <span className="font-mono text-slate-300">{server.image}</span>

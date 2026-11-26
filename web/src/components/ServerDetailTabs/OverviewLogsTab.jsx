@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, HardDrive, Network, RefreshCw, ShieldAlert, Terminal, Trash2 } from 'lucide-react';
 import { apiJson } from '../../api.js';
+import { RconControlsCard } from '../RconStatus.jsx';
 
 export function OverviewLogsTab({ server, busyAction, actions }) {
   const [logsText, setLogsText] = useState('');
@@ -48,6 +49,8 @@ export function OverviewLogsTab({ server, busyAction, actions }) {
 
   return (
     <div className="space-y-6">
+      <RconControlsCard server={server} />
+
       {/* Status & Ownership Grid */}
       <div className="grid gap-4 md:grid-cols-2">
         <div className="card space-y-3 p-5">

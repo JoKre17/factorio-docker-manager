@@ -644,17 +644,21 @@ off-host backup replication remain external operational responsibilities (see
 - **Zero runtime backend dependencies & multi-stage Docker build**: Root `package.json` remains 100% dependency-free; `docker/Dockerfile` uses a `web-builder` stage (`node:24-alpine`) to compile `web/dist` into the runtime image's `/app/public` with zero `node_modules` in the final runtime container.
 - **Static asset serving & tightened CSP (`src/server.js`, `src/security.js`)**: `src/server.js` serves `web/dist/` (falling back to `public/`) on `GET /` and `/assets/*` with strict path-traversal and symlink-escape rejection, allowlisted MIME types, immutable asset caching, and `404` on unknown routes. HTML CSP tightened to `script-src 'self'` (eliminating `'unsafe-inline'` scripts).
 
+## Phase 2 (Feature 15): Guided save flows, downloads & local RCON awareness
+
+**Implemented** in `src/rcon.js`, `src/backups.js`, `src/uploads.js`, `src/docker.js`, `src/security.js`, `src/server.js`, `docker-compose.yml`, `.env.example`, and `web/src/`:
+
+- **Safe save & backup downloads**: Added `GET /api/servers/{id}/saves/{name}/download` and `GET /api/servers/{id}/backups/{backupId}/saves/{name}/download` streaming validated `.zip` archives through pinned directory descriptors (`O_PATH | O_NOFOLLOW`, mount-ID checks, regular-file checks) with `Content-Type: application/zip`, `Content-Disposition: attachment`, and `Cache-Control: no-store`.
+- **Stage existing live save & guided SPA workflows**: Added `POST /api/servers/{id}/saves/{name}/stage` (supporting `_autosave*.zip` via updated `validUploadName`) handing off to Feature 8 preview/activation with protected safety backup and explicit rollback. Updated `SavesWorldsTab.jsx`, `BackupsRetentionTab.jsx`, and added `GuidedSaveModal.jsx` for 1-click **Download**, **Load this save**, **Upload & Load**, and **Create & Load** wizards.
+- **Opt-in local RCON awareness**: Added dependency-free `src/rcon.js` (`node:net` Source RCON client, 5 s timeout, bounded packets, strict private/loopback-only target enforcement, `rconpw` read via pinned descriptors and never leaked). Added `GET /api/servers/{id}/rcon/status`, `POST /api/servers/{id}/rcon/save`, and `POST /api/servers/{id}/rcon/announce` (`<= 200` chars, single-line, `[Manager]` prefix, CSRF + audit logged), plus live Online Players pills, **Save Now (Live)**, **Announce to Players**, and online-player warnings inside Stop/Restart modals.
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is
-in the [feature roadmap](roadmap.md), including the remaining three lifecycle
+in the [feature roadmap](roadmap.md), including the remaining two lifecycle
 phases under [Next outlook: lifecycle phases (14–17)](roadmap.md#next-outlook-lifecycle-phases-1417):
 
-1. **Phase 2 (Feature 15): Guided save flows, downloads & local RCON
-   awareness** — 1-click Upload & Load, Create & Load wizard, switching
-   existing saves/autosaves, safe browser downloads, and opt-in private local
-   RCON for player counts/names, `/server-save`, and restart warnings.
-2. **Phase 3 (Feature 16): Mod library & per-server mod deployment** — shared
+1. **Phase 3 (Feature 16): Mod library & per-server mod deployment** — shared
    `.manager/mods-library/`, safe `info.json` parsing without extraction,
    recoverable per-server mod deployment, and pre-upgrade compatibility checks.
 3. **Phase 4 (Feature 17): Patch checking & automated upgrades with health
