@@ -246,6 +246,7 @@
       </details>
       <div>
         <label>Template: <select id="cfg-template"></select></label>
+        <button id="cfg-delete-template" type="button">Delete selected template</button>
       </div>
       <div>
         <p><em>Enter ONLY the fields you want to override — everything else comes from the selected template (live secrets are preserved automatically).</em></p>
@@ -253,6 +254,7 @@
         <label>Per-server JSON overrides:<br><textarea id="cfg-overrides" rows="6" cols="80">{}</textarea></label>
       </div>
       <button id="cfg-save-overrides" type="button">Save overrides (does not apply)</button>
+      <button id="cfg-delete-overrides" type="button">Delete saved overrides</button>
       <button id="cfg-preview" type="button">Preview redacted changes</button>
       <button id="cfg-apply" type="button" disabled>Apply configuration (with backup)</button>
       <p id="cfg-status" role="status" aria-live="polite"></p>
@@ -1232,6 +1234,17 @@
       element.append(list);
     }
 
+    function appendRemoveContainerButton(element, server) {
+      if (server.registrationStatus === 'missing' || (server.state !== 'exited' && server.state !== 'created')) {
+        return;
+      }
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.textContent = 'Remove stopped container';
+      removeBtn.addEventListener('click', () => removeStoppedContainer(server));
+      element.append(removeBtn);
+    }
+
     function registrationCell(row, server) {
       const element = row.insertCell();
       if (!server.adopted) {
@@ -1240,6 +1253,7 @@
         button.textContent = 'Adopt';
         button.addEventListener('click', () => adoptServer(server.id));
         element.append(button);
+        appendRemoveContainerButton(element, server);
         return;
       }
 
@@ -1283,6 +1297,7 @@
         unregister.addEventListener('click', () => unregisterServer(server));
         element.append(unregister);
       }
+      appendRemoveContainerButton(element, server);
     }
 
     const actionText = {
@@ -1475,6 +1490,23 @@
       } catch (error) {
         status.className = 'error';
         status.textContent = `Unable to unregister server: ${error.message}`;
+      }
+    }
+
+    async function removeStoppedContainer(server) {
+      if (!confirm(`Remove stopped Docker container "${server.name}" (${server.id.slice(0, 12)})? This removes the container (and its manager registration if adopted), but does NOT delete any files in your host data directory.`)) {
+        return;
+      }
+      try {
+        const response = await apiFetch(`/api/servers/${server.id}/container`, { method: 'DELETE' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        status.className = '';
+        status.textContent = `Removed stopped container ${data.name}${data.unregistered ? ' and cleared its registration' : ''}. Refreshing inventory...`;
+        await loadServers();
+      } catch (error) {
+        status.className = 'error';
+        status.textContent = `Unable to remove stopped container: ${error.message}`;
       }
     }
 
@@ -1959,6 +1991,40 @@
       configPanel.hidden = true;
     });
 
+    document.getElementById('cfg-delete-template').addEventListener('click', async () => {
+      const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value) ?? null;
+      if (!selected) {
+        cfgStatus.className = 'error';
+        cfgStatus.textContent = 'Select a template to delete.';
+        return;
+      }
+      if (!confirm(`Delete template "${selected.name}"? Any saved per-server overrides referencing this template will also be removed (live server files are untouched).`)) {
+        return;
+      }
+      try {
+        const res = await apiFetch(`/api/config/templates/${selected.id}`, { method: 'DELETE' });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+        await loadTemplates();
+        currentConfigPreview = null;
+        cfgApplyButton.disabled = true;
+        cfgDiff.textContent = '';
+        if (selectedConfigServer) {
+          const ovRes = await apiFetch(`/api/servers/${selectedConfigServer.id}/config/overrides`, { cache: 'no-store' });
+          const ovData = await ovRes.json();
+          if (ovRes.ok) savedServerOverrides = ovData.overrides || {};
+        }
+        const next = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value) ?? null;
+        const saved = next ? (savedServerOverrides[next.targetFile] ?? null) : null;
+        cfgOverridesInput.value = JSON.stringify(saved && next && saved.templateId === next.id ? saved.overrides : {}, null, 2);
+        cfgStatus.className = '';
+        cfgStatus.textContent = `Deleted template "${selected.name}".`;
+      } catch (error) {
+        cfgStatus.className = 'error';
+        cfgStatus.textContent = `Delete template failed: ${error.message}`;
+      }
+    });
+
     document.getElementById('cfg-save-overrides').addEventListener('click', async () => {
       if (!selectedConfigServer) return;
       const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value);
@@ -1983,6 +2049,35 @@
       } catch (error) {
         cfgStatus.className = 'error';
         cfgStatus.textContent = `Save overrides failed: ${error.message}`;
+      }
+    });
+
+    document.getElementById('cfg-delete-overrides').addEventListener('click', async () => {
+      if (!selectedConfigServer) return;
+      const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value) ?? null;
+      const targetFile = selected ? selected.targetFile : cfgTargetFile.value;
+      if (!confirm(`Delete saved per-server overrides for ${targetFile} on ${selectedConfigServer.name}? Live server files are not modified.`)) {
+        return;
+      }
+      try {
+        const res = await apiFetch(
+          `/api/servers/${selectedConfigServer.id}/config/overrides?targetFile=${encodeURIComponent(targetFile)}`,
+          { method: 'DELETE' },
+        );
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        savedServerOverrides = data.overrides || {};
+        cfgOverridesInput.value = '{}';
+        currentConfigPreview = null;
+        cfgApplyButton.disabled = true;
+        cfgDiff.textContent = '';
+        cfgStatus.className = '';
+        cfgStatus.textContent = data.deleted
+          ? `Deleted saved overrides for ${targetFile} (live server files were not modified).`
+          : `No saved overrides existed for ${targetFile}.`;
+      } catch (error) {
+        cfgStatus.className = 'error';
+        cfgStatus.textContent = `Delete overrides failed: ${error.message}`;
       }
     });
 

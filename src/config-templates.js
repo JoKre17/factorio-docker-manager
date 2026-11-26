@@ -675,6 +675,31 @@ export class ConfigTemplateStore {
     });
   }
 
+  async deleteServerOverrides(serverId, targetFile) {
+    if (!/^[a-f0-9]{64}$/.test(serverId ?? '')) {
+      throw new ConfigTemplateError('Invalid server identifier.', 400);
+    }
+    if (!supportedConfigFiles.includes(targetFile)) {
+      throw new ConfigTemplateError(
+        `Unsupported target config file. Supported files: ${supportedConfigFiles.join(', ')}.`,
+        400,
+      );
+    }
+    return this.#serialize(async () => {
+      const state = await this.#read();
+      const existing = state.overrides[serverId];
+      if (!existing || !Object.hasOwn(existing, targetFile)) {
+        return { deleted: false, targetFile, overrides: existing ?? {} };
+      }
+      delete existing[targetFile];
+      if (Object.keys(existing).length === 0) {
+        delete state.overrides[serverId];
+      }
+      await this.#write(state);
+      return { deleted: true, targetFile, overrides: state.overrides[serverId] ?? {} };
+    });
+  }
+
   async #read() {
     let text;
     try {

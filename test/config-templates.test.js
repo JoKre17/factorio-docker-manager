@@ -833,6 +833,7 @@ test('reads live config with secrets redacted and imports it as a template for o
   });
   assert.equal(importedServer.status, 201);
   assert.equal(importedServer.data.template.targetFile, 'server-settings.json');
+  assert.match(importedServer.data.template.name, /\(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\)$/);
   assert.equal(importedServer.data.template.factorioVersion, '2.1.24');
   assert.ok(importedServer.data.strippedSecretFields.includes('game_password'));
   assert.doesNotMatch(JSON.stringify(importedServer.data), /LIVE_GAME_PASSWORD|SUPER_SECRET_PASSWORD|MY_FACTORIO_TOKEN/);
@@ -843,6 +844,21 @@ test('reads live config with secrets redacted and imports it as a template for o
   });
   assert.equal(importedMap.status, 201);
   assert.equal(importedMap.data.template.name, 'Live Map Settings');
+
+  // Save and then delete per-server overrides via DELETE /api/servers/:id/config/overrides?targetFile=...
+  const savedOv = await env.api(`/api/servers/${id}/config/overrides`, {
+    method: 'PUT',
+    body: { targetFile: 'server-settings.json', templateId: importedServer.data.template.id, overrides: { name: 'Temp' } },
+  });
+  assert.equal(savedOv.status, 200);
+  const deletedOv = await env.api(`/api/servers/${id}/config/overrides?targetFile=server-settings.json`, {
+    method: 'DELETE',
+  });
+  assert.equal(deletedOv.status, 200);
+  assert.equal(deletedOv.data.deleted, true);
+  const afterOv = await env.api(`/api/servers/${id}/config/overrides`);
+  assert.equal(afterOv.status, 200);
+  assert.equal(afterOv.data.overrides['server-settings.json'], undefined);
 
   // Apply overrides using the imported server-settings template and confirm live secrets remain intact.
   const overrides = { name: 'Edited via UI', max_players: 20 };

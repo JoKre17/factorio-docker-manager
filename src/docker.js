@@ -706,3 +706,22 @@ export async function createManagedFactorioContainer(socketPath, {
   }
   return { id: created.Id, imagePulled };
 }
+
+export async function removeStoppedFactorioContainer(socketPath, id, { timeoutMs = 15000 } = {}) {
+  if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) {
+    throw new TypeError('Invalid container ID for removal');
+  }
+  // Never pass force=1 or v=1: Docker itself refuses running containers and preserves volumes.
+  const { status, buffer } = await dockerRequest(socketPath, {
+    method: 'DELETE',
+    path: `/containers/${id}`,
+    timeoutMs,
+  });
+  if (status !== 204 && status !== 404) {
+    const detail = parseDockerErrorMessage(buffer);
+    throw new DockerControlError(
+      `Docker refused container removal (HTTP ${status})${detail ? ` (${detail.slice(0, 200)})` : ''}.`,
+      { status, definitive: status >= 400 && status < 500 },
+    );
+  }
+}

@@ -741,10 +741,15 @@ export class LifecycleController {
     if (!current.factorioVersion) {
       throw new ConfigTemplateError('The server Factorio version is unknown; cannot create a version-checked template.', 409);
     }
-    const rawName = typeof body.name === 'string' && body.name.trim()
-      ? body.name.trim()
-      : `${current.serverName} ${body.targetFile}`;
-    const templateName = rawName.slice(0, 80);
+    const stamp = `${this.#now().toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+    const suffix = ` (${stamp})`;
+    const defaultBase = `${current.serverName} ${body.targetFile}`;
+    const defaultName = defaultBase.length + suffix.length <= 80
+      ? `${defaultBase}${suffix}`
+      : `${defaultBase.slice(0, 80 - suffix.length)}${suffix}`;
+    const templateName = typeof body.name === 'string' && body.name.trim()
+      ? body.name.trim().slice(0, 80)
+      : defaultName;
     const template = await this.#configTemplates.importTemplate({
       name: templateName,
       targetFile: body.targetFile,

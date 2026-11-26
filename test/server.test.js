@@ -609,3 +609,103 @@ test('DELETE /api/servers/:id/registration unregisters missing or stopped server
   assert.equal((await fetch(`${base}/api/servers/${id2}/adopt`, { method: 'POST' })).status, 201);
   assert.equal((await fetch(`${base}/api/servers/${id2}/registration`, { method: 'DELETE' })).status, 200);
 });
+
+test('DELETE /api/servers/:id/container removes stopped adopted or unadopted containers and blocks running ones', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'factorio-rm-container-'));
+  const socketPath = join(directory, 'docker.sock');
+  const stateFilePath = join(directory, 'registrations.json');
+  const idRun = '3'.repeat(64);
+  const idStoppedAdopted = '4'.repeat(64);
+  const idCreatedUnadopted = '5'.repeat(64);
+  const dockerDeletes = [];
+  let containers = [
+    {
+      Id: idRun,
+      Name: '/factorio-running',
+      Image: 'sha256:aaa',
+      State: { Status: 'running', Running: true, ExitCode: 0 },
+      Config: { Image: 'factoriotools/factorio:stable', Labels: {} },
+      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null },
+      Mounts: [],
+    },
+    {
+      Id: idStoppedAdopted,
+      Name: '/factorio-stopped',
+      Image: 'sha256:bbb',
+      State: { Status: 'exited', Running: false, ExitCode: 0 },
+      Config: { Image: 'factoriotools/factorio:stable', Labels: {} },
+      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null },
+      Mounts: [],
+    },
+    {
+      Id: idCreatedUnadopted,
+      Name: '/factorio-created',
+      Image: 'sha256:ccc',
+      State: { Status: 'created', Running: false, ExitCode: 0 },
+      Config: { Image: 'factoriotools/factorio:stable', Labels: {} },
+      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null },
+      Mounts: [],
+    },
+  ];
+  const docker = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/containers/json?all=1') {
+      response.end(JSON.stringify(containers.map((c) => ({
+        Id: c.Id, Image: c.Config.Image, Ports: [], Mounts: c.Mounts,
+      }))));
+      return;
+    }
+    const delMatch = /^\/containers\/([a-f0-9]{64})$/.exec(request.url ?? '');
+    if (request.method === 'DELETE' && delMatch) {
+      dockerDeletes.push(request.url);
+      containers = containers.filter((c) => c.Id !== delMatch[1]);
+      response.writeHead(204);
+      response.end();
+      return;
+    }
+    const inspect = /^\/containers\/([a-f0-9]{64})\/json$/.exec(request.url ?? '');
+    const found = inspect && containers.find((c) => c.Id === inspect[1]);
+    if (found) {
+      response.end(JSON.stringify(found));
+      return;
+    }
+    response.writeHead(404);
+    response.end(JSON.stringify({ message: 'No such container' }));
+  });
+  await listen(docker, socketPath);
+  const app = createApp({ dockerSocketPath: socketPath, stateFilePath });
+  await listen(app, 0, '127.0.0.1');
+  t.after(async () => {
+    await close(app);
+    await close(docker);
+    await rm(directory, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${app.address().port}`;
+
+  assert.equal((await fetch(`${base}/api/servers/${idRun}/adopt`, { method: 'POST' })).status, 201);
+  assert.equal((await fetch(`${base}/api/servers/${idStoppedAdopted}/adopt`, { method: 'POST' })).status, 201);
+
+  // Refuses running container without calling Docker DELETE.
+  const runDel = await fetch(`${base}/api/servers/${idRun}/container`, { method: 'DELETE' });
+  assert.equal(runDel.status, 409);
+  assert.deepEqual(dockerDeletes, []);
+
+  // Removes stopped adopted container (no force=1/v=1) and clears registration.
+  const exitedDel = await fetch(`${base}/api/servers/${idStoppedAdopted}/container`, { method: 'DELETE' });
+  assert.equal(exitedDel.status, 200);
+  const exitedBody = await exitedDel.json();
+  assert.equal(exitedBody.removedContainerId, idStoppedAdopted);
+  assert.equal(exitedBody.unregistered, true);
+
+  // Removes unadopted created container cleanly.
+  const createdDel = await fetch(`${base}/api/servers/${idCreatedUnadopted}/container`, { method: 'DELETE' });
+  assert.equal(createdDel.status, 200);
+  assert.equal((await createdDel.json()).unregistered, false);
+
+  assert.deepEqual(dockerDeletes, [
+    `/containers/${idStoppedAdopted}`,
+    `/containers/${idCreatedUnadopted}`,
+  ]);
+  const listed = await (await fetch(`${base}/api/servers`)).json();
+  assert.deepEqual(listed.servers.map((s) => s.id), [idRun]);
+});

@@ -8,6 +8,7 @@ import {
   inspectSaveFolderConfiguration,
   inspectUpstreamRestoreProfile,
   readContainerLogs,
+  removeStoppedFactorioContainer,
 } from './docker.js';
 import { BackupError, BackupStore, backupLimits } from './backups.js';
 import { ConfigTemplateError, ConfigTemplateStore } from './config-templates.js';
@@ -1015,10 +1016,10 @@ export function createApp({
       return;
     }
 
-    const serverOverrides = /^\/api\/servers\/([a-f0-9]{64})\/config\/overrides$/.exec(request.url ?? '');
+    const serverOverrides = /^\/api\/servers\/([a-f0-9]{64})\/config\/overrides$/.exec(pathname);
     if (serverOverrides) {
-      if (!['GET', 'PUT'].includes(request.method)) {
-        response.writeHead(405, { Allow: 'GET, PUT', 'Cache-Control': 'no-store' });
+      if (!['GET', 'PUT', 'DELETE'].includes(request.method)) {
+        response.writeHead(405, { Allow: 'GET, PUT, DELETE', 'Cache-Control': 'no-store' });
         response.end();
         return;
       }
@@ -1034,6 +1035,12 @@ export function createApp({
         const origin = request.headers.origin;
         if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
           throw new ConfigTemplateError('Cross-origin override requests are not accepted.', 403);
+        }
+        if (request.method === 'DELETE') {
+          request.resume();
+          const targetFile = new URL(rawUrl, 'http://localhost').searchParams.get('targetFile') || '';
+          json(response, 200, await configTemplates.deleteServerOverrides(serverOverrides[1], targetFile));
+          return;
         }
         if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
           throw new ConfigTemplateError('Override requests must be JSON.', 400);
@@ -1638,6 +1645,51 @@ export function createApp({
         json(response, 200, { removed });
       } catch (error) {
         registrationError(response, error);
+      }
+      return;
+    }
+
+    const removeContainer = /^\/api\/servers\/([a-f0-9]{64})\/container$/.exec(pathname);
+    if (removeContainer) {
+      if (request.method !== 'DELETE') {
+        response.writeHead(405, { Allow: 'DELETE', 'Content-Type': 'text/plain; charset=utf-8' });
+        response.end('Method not allowed\n');
+        return;
+      }
+      if ((request.headers['content-length'] && request.headers['content-length'] !== '0')
+        || request.headers['transfer-encoding']) {
+        request.resume();
+        json(response, 400, { error: 'Container removal requests must not include a body.' });
+        return;
+      }
+      try {
+        const { servers } = await inventory();
+        const live = servers.find((item) => item.id === removeContainer[1]);
+        if (!live) {
+          throw new RegistrationError('Container is not a discovered Factorio container.', 404);
+        }
+        if (live.state !== 'exited' && live.state !== 'created') {
+          throw new RegistrationError(`Only stopped containers can be removed; this container is ${live.state}.`, 409);
+        }
+        const op = await lifecycle.current(live.id);
+        if (op?.status === 'running') {
+          throw new RegistrationError('Cannot remove container while an operation is running.', 409);
+        }
+        await removeStoppedFactorioContainer(dockerSocketPath, live.id);
+        let unregistered = false;
+        try {
+          await registrations.remove(live.id);
+          unregistered = true;
+        } catch (error) {
+          if (!(error instanceof RegistrationError && error.statusCode === 404)) throw error;
+        }
+        json(response, 200, { removedContainerId: live.id, name: live.name, unregistered });
+      } catch (error) {
+        if (error instanceof DockerControlError) {
+          json(response, error.status >= 400 && error.status < 500 ? error.status : 503, { error: error.message });
+        } else {
+          registrationError(response, error);
+        }
       }
       return;
     }
