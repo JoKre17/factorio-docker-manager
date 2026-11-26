@@ -564,45 +564,35 @@ test('fails closed when a rejected request cannot restore the journal', skip, as
   assert.equal((await manager.server()).managementBlocked, false);
 });
 
-test('dashboard shows acknowledgements and retained rollback actions', async () => {
-  const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
-  const script = /<script>([\s\S]*)<\/script>/.exec(html)[1];
-  const element = () => {
-    const node = { children: [], listeners: {}, style: {}, hidden: false, textContent: '', className: '',
-      append(...items) { node.children.push(...items); }, replaceChildren(...items) { node.children = items; },
-      addEventListener(name, handler) { node.listeners[name] = handler; },
-      insertRow() { const row = element(); node.children.push(row); return row; },
-      insertCell() { const cell = element(); node.children.push(cell); return cell; } };
-    return node;
-  };
+test('SPA helpers evaluate acknowledgements, retained rollbacks, formatting, and settings sync', async () => {
+  const helpers = await import('../web/src/utils/format.js');
   const operation = (extra) => ({ id: 'o1', action: 'stop', status: 'failed', phase: 'finished', message: 'x', warnings: [], acknowledged: false, ...extra });
-  const buttons = async (value) => {
-    const elements = new Map();
-    const server = { id: 'a'.repeat(64), name: 'world', image: 'i', version: null, state: 'exited', health: null, exitCode: 0, restartPolicy: 'no',
-      networkMode: 'bridge', ports: [], mounts: [], adopted: true, registrationStatus: 'adopted', managementBlockReason: 'blocked',
-      lifecycle: { blockedReason: 'blocked', actions: {}, restartPolicyWarning: null }, operation: value };
-    server.ownership = { status: 'verified', conflicts: [], issues: [] };
-    server.drift = [];
-    const sandbox = {
-      document: { getElementById: (name) => { if (!elements.has(name)) elements.set(name, element()); return elements.get(name); },
-        createElement: element },
-      fetch: async () => ({ ok: true, json: async () => ({ servers: [server] }) }),
-      setInterval() {}, confirm: () => true, Date, JSON, Object, console,
-    };
-    vm.runInNewContext(script, sandbox);
-    await sleep(20);
-    const found = [];
-    const walk = (node) => { if (node.textContent) found.push(node.textContent); node.children?.forEach(walk); };
-    walk(elements.get('servers'));
-    return found;
-  };
   for (const status of ['failed', 'succeeded', 'uncertain', 'interrupted']) {
-    assert.equal((await buttons(operation({ status, needsAcknowledgement: true }))).filter((text) => text.includes('acknowledge')).length, 1, status);
+    assert.equal(helpers.needsAcknowledgement(operation({ status, needsAcknowledgement: true })), true, status);
   }
-  assert.equal((await buttons(operation({ status: 'succeeded', needsAcknowledgement: false }))).filter((text) => text.includes('acknowledge')).length, 0);
-  assert.ok((await buttons(operation({
-    status: 'succeeded', needsAcknowledgement: false, rollbackRestoreIds: ['12345678-abcd'],
-  }))).includes('Preview rollback (12345678)'));
+  assert.equal(helpers.needsAcknowledgement(operation({ status: 'succeeded', needsAcknowledgement: false })), false);
+
+  const server = {
+    id: 'a'.repeat(64),
+    state: 'exited',
+    ownership: { status: 'verified', conflicts: [], issues: [] },
+    drift: [],
+    operation: operation({ status: 'succeeded', needsAcknowledgement: false, rollbackRestoreIds: ['12345678-abcd'] }),
+  };
+  assert.deepEqual(helpers.rollbackRestoreIdsFor(server), ['12345678-abcd']);
+  assert.deepEqual(helpers.rollbackRestoreIdsFor({ ...server, state: 'running' }), []);
+  assert.deepEqual(helpers.rollbackRestoreIdsFor({ ...server, drift: [{ field: 'image' }] }), []);
+
+  assert.equal(helpers.formatBytes(1536), '1.5 KB');
+  assert.deepEqual(helpers.parsePlayerListLines(' alice \n\n bob \r\n'), ['alice', 'bob']);
+
+  const updated = helpers.applyServerSettingsFieldToOverrides({ name: 'Old' }, 'publicVisible', false);
+  assert.deepEqual(updated, { name: 'Old', visibility: { public: false } });
+  const form = helpers.extractServerSettingsForm(updated, { max_players: 12, visibility: { lan: true } });
+  assert.equal(form.name, 'Old');
+  assert.equal(form.max_players, 12);
+  assert.equal(form.publicVisible, false);
+  assert.equal(form.lanVisible, true);
 });
 
 // ---- Offline backups ----
@@ -1376,10 +1366,14 @@ test('leftover staging directories and unknown entries are reported but never de
   assert.equal((await readdir(root)).length, 4);
 });
 
-test('dashboard offers a backup only when the server reports it as available', async () => {
-  const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
-  assert.match(html, /lifecycle\.backup/);
-  assert.match(html, /\/backups/);
+test('SPA offers a backup only when the server reports it as available', async () => {
+  const { canOfferBackup } = await import('../web/src/utils/format.js');
+  assert.equal(canOfferBackup({ lifecycle: { backup: { available: true } } }), true);
+  assert.equal(canOfferBackup({ lifecycle: { backup: { available: false } } }), false);
+  assert.equal(canOfferBackup({}), false);
+  const backupsTab = await readFile(new URL('../web/src/components/ServerDetailTabs/BackupsRetentionTab.jsx', import.meta.url), 'utf8');
+  assert.match(backupsTab, /canOfferBackup/);
+  assert.match(backupsTab, /\/backups/);
 });
 
 test('a backup lock held by one server is not cleared by other servers\' rejected or failed requests', skip, async (t) => {

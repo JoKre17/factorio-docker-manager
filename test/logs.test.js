@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
@@ -105,11 +105,16 @@ test('retrieves bounded timestamped snapshots for running and stopped candidates
   assert.equal((await get(running)).status, 200, 'a retry reconnects after failure');
 });
 
-test('dashboard renders log output as text and identifies readiness separately', async (t) => {
+test('SPA renders log output as text and identifies readiness separately', async (t) => {
   const app = createApp();
   await listen(app, 0, '127.0.0.1');
   t.after(() => close(app));
-  const html = await (await fetch(`http://127.0.0.1:${app.address().port}/`)).text();
-  assert.match(html, /logsOutput\.textContent = data\.text/);
-  assert.match(html, /Factorio readiness: not verified/);
+  const base = `http://127.0.0.1:${app.address().port}`;
+  const html = await (await fetch(`${base}/`)).text();
+  assert.match(html, /Factorio Docker Manager/);
+  const overviewTab = await readFile(new URL('../web/src/components/ServerDetailTabs/OverviewLogsTab.jsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(overviewTab, /dangerouslySetInnerHTML|innerHTML/);
+  assert.match(overviewTab, /logsText/);
+  assert.match(overviewTab, /Factorio Readiness/);
+  assert.match(overviewTab, /not verified/);
 });

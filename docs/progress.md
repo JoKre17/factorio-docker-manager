@@ -636,25 +636,28 @@ off-host backup replication remain external operational responsibilities (see
   plain-English lock labels (`Keep forever` / `Restore...`), stale-request
   guards, and clearer retention policy descriptions.
 
+## Phase 1 (Feature 14): Modern SPA UI redesign
+
+**Implemented** in `web/` (`web/package.json`, `web/vite.config.js`, `web/tailwind.config.js`, `web/src/`), `docker/Dockerfile`, `src/server.js`, `src/security.js`, and `public/index.html`:
+
+- **React + Vite + Tailwind CSS SPA (`web/`)**: Replaced the monolithic inline-script dashboard with a modular dark-industrial SPA featuring a collapsible sidebar (`Servers`, `Create Server`, `Config Templates`, `Audit Log`), operator sign-in screen, unauthenticated-mode banner, non-blocking toast notifications, accessible `ConfirmModal` dialogs (zero `alert`/`confirm`/`prompt`), and per-server tabbed detail views (`Overview & Logs`, `Saves & Worlds`, `Configuration`, `Backups & Retention`, plus `Mods` and `Updates` placeholders for Phases 3–4).
+- **Zero runtime backend dependencies & multi-stage Docker build**: Root `package.json` remains 100% dependency-free; `docker/Dockerfile` uses a `web-builder` stage (`node:24-alpine`) to compile `web/dist` into the runtime image's `/app/public` with zero `node_modules` in the final runtime container.
+- **Static asset serving & tightened CSP (`src/server.js`, `src/security.js`)**: `src/server.js` serves `web/dist/` (falling back to `public/`) on `GET /` and `/assets/*` with strict path-traversal and symlink-escape rejection, allowlisted MIME types, immutable asset caching, and `404` on unknown routes. HTML CSP tightened to `script-src 'self'` (eliminating `'unsafe-inline'` scripts).
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is
-in the [feature roadmap](roadmap.md), including the upcoming four lifecycle
+in the [feature roadmap](roadmap.md), including the remaining three lifecycle
 phases under [Next outlook: lifecycle phases (14–17)](roadmap.md#next-outlook-lifecycle-phases-1417):
 
-1. **Phase 1 (Feature 14): Modern SPA UI redesign** — React + Vite + Tailwind
-   CSS SPA under `web/`, built in a multi-stage `Dockerfile` and served by the
-   existing zero-dependency Node.js backend, with sidebar navigation, server
-   detail tabs, modals, toasts, progress indicators, and friendly settings
-   forms alongside raw JSON overrides.
-2. **Phase 2 (Feature 15): Guided save flows, downloads & local RCON
+1. **Phase 2 (Feature 15): Guided save flows, downloads & local RCON
    awareness** — 1-click Upload & Load, Create & Load wizard, switching
    existing saves/autosaves, safe browser downloads, and opt-in private local
    RCON for player counts/names, `/server-save`, and restart warnings.
-3. **Phase 3 (Feature 16): Mod library & per-server mod deployment** — shared
+2. **Phase 3 (Feature 16): Mod library & per-server mod deployment** — shared
    `.manager/mods-library/`, safe `info.json` parsing without extraction,
    recoverable per-server mod deployment, and pre-upgrade compatibility checks.
-4. **Phase 4 (Feature 17): Patch checking & automated upgrades with health
+3. **Phase 4 (Feature 17): Patch checking & automated upgrades with health
    check and auto-rollback** — periodic version checks, manual and
    player/window-gated auto-upgrades with seamless container recreation,
    post-upgrade health/log verification, and automatic previous-`imageId`

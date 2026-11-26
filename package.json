@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/index.js",
+    "build:web": "npm --prefix web run build",
     "test": "node --test"
   }
 }

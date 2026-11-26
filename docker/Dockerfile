@@ -1,3 +1,11 @@
+FROM node:24-alpine AS web-builder
+
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
 FROM node:24-alpine
 
 ENV NODE_ENV=production \
@@ -8,7 +16,7 @@ WORKDIR /app
 RUN mkdir -p /data && chmod 700 /data && chown node:node /data
 COPY --chown=node:node package.json ./
 COPY --chown=node:node src/ ./src/
-COPY --chown=node:node public/ ./public/
+COPY --from=web-builder --chown=node:node /web/dist ./public
 COPY --chown=node:node config/ ./config/
 COPY --chmod=755 docker/files/docker-entrypoint.sh /docker-entrypoint.sh
 

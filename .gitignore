@@ -5,3 +5,5 @@ data/
 !.env.example
 npm-debug.log*
 .e2e-*/
+web/node_modules/
+web/dist/

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/server.js';
@@ -24,12 +24,65 @@ test('serves the dashboard and health endpoint without exposing management opera
   const base = `http://127.0.0.1:${app.address().port}`;
   const page = await fetch(base);
   assert.equal(page.status, 200);
-  assert.match(await page.text(), /Management remains blocked/);
+  assert.match(page.headers.get('content-type') || '', /^text\/html/);
+  const csp = page.headers.get('content-security-policy') || '';
+  assert.match(csp, /script-src 'self'/);
+  assert.doesNotMatch(csp, /script-src[^;]*'unsafe-inline'/);
+  const html = await page.text();
+  assert.match(html, /Factorio Docker Manager/);
   const health = await fetch(`${base}/healthz`);
   assert.deepEqual(await health.json(), { status: 'ok' });
   assert.equal((await fetch(`${base}/servers`, { method: 'POST' })).status, 405);
   assert.equal((await fetch(`${base}/api/servers/${'a'.repeat(64)}/adopt`)).headers.get('allow'), 'POST');
   assert.equal((await fetch(`${base}/api/servers`, { method: 'POST' })).headers.get('allow'), 'GET');
+  assert.equal((await fetch(`${base}/servers`)).status, 404);
+});
+
+test('serves SPA /assets/* with allowlisted MIME types and blocks path traversal and symlinks', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'factorio-manager-static-'));
+  const assetsDir = join(dir, 'assets');
+  const outsideFile = join(dir, 'secret.txt');
+  await mkdir(assetsDir, { recursive: true });
+  await writeFile(join(dir, 'index.html'), '<!doctype html><html><title>Factorio Docker Manager</title><div id="root"></div></html>');
+  await writeFile(join(assetsDir, 'app-123.js'), 'console.log("ok");');
+  await writeFile(join(assetsDir, 'app-123.css'), 'body{color:#fff}');
+  await writeFile(join(assetsDir, 'icon.svg'), '<svg></svg>');
+  await writeFile(join(assetsDir, 'manifest.json'), '{}');
+  await writeFile(join(assetsDir, 'disallowed.txt'), 'nope');
+  await writeFile(outsideFile, 'top-secret');
+  await symlink(outsideFile, join(assetsDir, 'escape.js'));
+
+  const app = createApp({ staticDir: dir });
+  await listen(app, 0, '127.0.0.1');
+  t.after(async () => {
+    await close(app);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${app.address().port}`;
+  const js = await fetch(`${base}/assets/app-123.js`);
+  assert.equal(js.status, 200);
+  assert.match(js.headers.get('content-type') || '', /javascript/);
+  assert.equal(js.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  assert.equal(await js.text(), 'console.log("ok");');
+
+  const css = await fetch(`${base}/assets/app-123.css`);
+  assert.equal(css.status, 200);
+  assert.match(css.headers.get('content-type') || '', /^text\/css/);
+
+  const svg = await fetch(`${base}/assets/icon.svg`);
+  assert.equal(svg.status, 200);
+  assert.equal(svg.headers.get('content-type'), 'image/svg+xml');
+
+  const jsonAsset = await fetch(`${base}/assets/manifest.json`);
+  assert.equal(jsonAsset.status, 200);
+  assert.match(jsonAsset.headers.get('content-type') || '', /^application\/json/);
+
+  assert.equal((await fetch(`${base}/assets/disallowed.txt`)).status, 404);
+  assert.equal((await fetch(`${base}/assets/escape.js`)).status, 404);
+  assert.equal((await fetch(`${base}/assets/../../etc/passwd`)).status, 404);
+  assert.equal((await fetch(`${base}/assets/%2e%2e/secret.txt`)).status, 404);
+  assert.equal((await fetch(`${base}/assets/missing.js`)).status, 404);
   assert.equal((await fetch(`${base}/servers`)).status, 404);
 });
 

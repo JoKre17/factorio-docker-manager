@@ -8,9 +8,12 @@ Factorio container, database, npm install or build tool is needed.
 Alternatively, run locally with Node.js 18 or newer:
 
 ```sh
+npm run build:web   # builds the React + Vite + Tailwind SPA into web/dist/
 npm start
 npm test
 ```
+
+The Node.js backend (`package.json`) remains 100% dependency-free at runtime. Frontend build tooling (`React`, `Vite`, `Tailwind CSS`, `lucide-react`) lives exclusively under `web/`, builds into `web/dist/` (or `/app/public` inside the multi-stage `docker/Dockerfile` image), and is served by `src/server.js` with strict path-traversal checks and a `script-src 'self'` CSP (no `'unsafe-inline'` scripts). If `web/dist/` has not been built locally, `src/server.js` falls back to `public/index.html`.
 
 The local process defaults to `127.0.0.1:3000`. Test fixtures are in memory;
 HTTP tests use a temporary loopback port and a simulated Docker socket in a new

@@ -165,7 +165,7 @@ export function securityHeaders({ isApi = false, isHtml = false } = {}) {
     'Referrer-Policy': 'no-referrer',
     'Permissions-Policy': 'accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=(), interest-cohort=()',
     'Content-Security-Policy': isHtml
-      ? "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+      ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
       : "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
   };
   if (isApi) {

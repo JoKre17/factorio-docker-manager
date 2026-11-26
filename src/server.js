@@ -1,6 +1,8 @@
 import { createServer } from 'node:http';
-import { dirname, join } from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { lstat, readFile, realpath } from 'node:fs/promises';
+import { dirname, extname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   createManagedFactorioContainer,
   discoverInventory,
@@ -41,7 +43,69 @@ import {
 import { listUploads, stageUpload, uploadMaxBytes, UploadError, validUploadName } from './uploads.js';
 import { WorldGenError, worldGenLimits } from './worldgen.js';
 
-const page = await readFile(new URL('../public/index.html', import.meta.url));
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const WEB_DIST_DIR = join(REPO_ROOT, 'web', 'dist');
+const PUBLIC_DIR = join(REPO_ROOT, 'public');
+
+const ASSET_MIME_TYPES = Object.freeze({
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.json': 'application/json; charset=utf-8',
+});
+
+function resolveStaticRoot(overrideDir = null) {
+  if (typeof overrideDir === 'string' && overrideDir.length > 0) {
+    return resolve(overrideDir);
+  }
+  if (existsSync(join(WEB_DIST_DIR, 'index.html'))) {
+    return WEB_DIST_DIR;
+  }
+  return PUBLIC_DIR;
+}
+
+async function readStaticAsset(staticRoot, pathname) {
+  if (!pathname.startsWith('/assets/')) return null;
+  const rawRel = pathname.slice('/assets/'.length);
+  if (!rawRel) return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawRel);
+  } catch {
+    return null;
+  }
+  if (!decoded || decoded.includes('\0') || decoded.includes('\\') || decoded.startsWith('/')) {
+    return null;
+  }
+  const segments = decoded.split('/');
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    return null;
+  }
+  const ext = extname(decoded).toLowerCase();
+  const contentType = ASSET_MIME_TYPES[ext];
+  if (!contentType) return null;
+
+  const assetsRoot = resolve(staticRoot, 'assets');
+  const candidate = resolve(assetsRoot, decoded);
+  if (!candidate.startsWith(`${assetsRoot}${sep}`)) return null;
+
+  try {
+    const [realAssetsRoot, info, realCandidate] = await Promise.all([
+      realpath(assetsRoot),
+      lstat(candidate),
+      realpath(candidate),
+    ]);
+    if (!info.isFile()) return null;
+    if (!realCandidate.startsWith(`${realAssetsRoot}${sep}`)) return null;
+    const body = await readFile(realCandidate);
+    return { body, contentType };
+  } catch {
+    return null;
+  }
+}
 
 function configuredInteger(name, fallback, minimum, maximum) {
   const text = process.env[name];
@@ -179,7 +243,9 @@ export function createApp({
   worldGenHooks = null,
   statfsFn,
   utimesFn,
+  staticDir = null,
 } = {}) {
+  const resolvedStaticDir = resolveStaticRoot(staticDir);
   const authConfig = resolveAuthConfig(process.env, auth);
   const authManager = new AuthManager(authConfig, { nowFn });
   const auditLog = new AuditLog(auditFilePath, { nowFn });
@@ -1700,19 +1766,43 @@ export function createApp({
       return;
     }
 
-    if (request.url === '/') {
-      response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      response.end(page);
+    if (pathname === '/') {
+      try {
+        const html = await readFile(join(resolvedStaticDir, 'index.html'));
+        response.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        response.end(html);
+      } catch {
+        response.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        response.end('Dashboard index is unavailable\n');
+      }
       return;
     }
 
-    if (request.url === '/healthz') {
+    if (pathname.startsWith('/assets/')) {
+      const asset = await readStaticAsset(resolvedStaticDir, pathname);
+      if (asset) {
+        response.writeHead(200, {
+          'Content-Type': asset.contentType,
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        });
+        response.end(asset.body);
+        return;
+      }
+      response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      response.end('Not found\n');
+      return;
+    }
+
+    if (pathname === '/healthz') {
       response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       response.end(JSON.stringify({ status: 'ok' }));
       return;
     }
 
-    if (request.url === '/api/servers') {
+    if (pathname === '/api/servers') {
       try {
         const [{ servers, containers, ownershipContext, networkProfiles }, adopted, operations] = await Promise.all([
           inventory(),
