@@ -23,6 +23,7 @@ const backupIdPattern = /^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{16}$/;
 const stagingPrefix = 'incomplete-';
 const manifestName = 'manifest.json';
 const smallModFiles = new Set(['mod-list.json', 'mod-settings.dat']);
+const bundledFactorioMods = new Set(['base', 'elevated-rails', 'quality', 'space-age']);
 const rollbackSnapshot = Symbol('rollbackSnapshot');
 export const rollbackSnapshotSymbol = rollbackSnapshot;
 const configApplyPlan = Symbol('configApplyPlan');
@@ -865,7 +866,7 @@ export class BackupStore {
         }
         presentHashes.push(required.name);
       }
-      for (const name of manifest.mods.enabled.filter((mod) => mod !== 'base')) {
+      for (const name of manifest.mods.enabled.filter((mod) => !bundledFactorioMods.has(mod))) {
         const prefix = `${name}_`;
         if (!hashOnly.some((file) => file.name.startsWith(prefix) && /\.zip$/i.test(file.name))) {
           throw fail(`Enabled mod "${name}" has no archived hash in this backup; restore was blocked.`);

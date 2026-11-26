@@ -11,10 +11,13 @@
   authentication later does not replace safe path handling, operation checks
   or protection of the Docker control interface.
 - Prefer Docker as the deployment environment, minimal external requirements
-  and dependencies, and a simple architecture. The initial frontend is
-  static HTML served by Node's built-in HTTP server, with no frontend framework,
-  third-party packages, CDN, or JavaScript build tool. Ordinary browser
-  JavaScript may call a future manager API to provide interactive features.
+  and dependencies, and a simple architecture. Keep the Node.js runtime backend
+  dependency-free (Node standard library + Docker socket only). While the
+  initial dashboard shipped as static single-file HTML, the Phase 1 UI redesign
+  (Feature 14) moves the frontend to a React + Vite + Tailwind CSS SPA under
+  `web/` compiled into static assets in a multi-stage `Dockerfile` and served
+  by the same dependency-free Node.js HTTP server (zero runtime npm
+  dependencies added to the server).
 - Resemble the upstream layout with a root Compose file, `docker/Dockerfile`,
   development `docker/docker-compose.yml`, `docker/files/` scripts, and a
   `.github/workflows/` build workflow. Keep source and tests separate.
@@ -149,6 +152,39 @@ loopback-only RCON (`127.0.0.1`). Mountable Traefik UDP label templates
 (explicitly noting that Traefik cannot route raw Factorio UDP by hostname alone
 so each server needs a dedicated UDP entrypoint and optional DNS SRV record).
 The root `docker-compose.yml` is the single common Compose entrypoint.
+
+Upcoming lifecycle phase decisions (planned, features 14–17):
+- **Bundled Factorio 2.0+ DLC mods on restore (implemented):** Factorio 2.0+
+  image-bundled DLC mods (`base`, `elevated-rails`, `quality`, `space-age`)
+  ship inside `/opt/factorio/data/` rather than `/factorio/mods/` and are
+  exempt from requiring `.zip` archive hashes during restore because restore
+  already enforces exact `imageId` equality. Enabled custom mods continue to
+  require archived `.zip` hash verification.
+- **SPA frontend build boundary (Phase 1 / Feature 14):** Frontend build
+  tooling (React, Vite, Tailwind CSS) lives exclusively in `web/` and executes
+  in a build stage of the multi-stage `Dockerfile`. The production Node.js
+  runtime image serves only the compiled static bundle and remains strictly
+  zero-dependency at runtime.
+- **Private local RCON awareness (Phase 2 / Feature 15):** RCON remains
+  private and unpublished externally. An opt-in server-side RCON client may
+  connect over loopback or an internal Docker network using
+  `/factorio/config/rconpw` (read privately on disk, never sent to browsers,
+  API responses, or logs) to query online players, run `/server-save`, and
+  broadcast in-game restart warnings.
+- **Shared mod library (Phase 3 / Feature 16):** Uploaded mod `.zip` archives
+  are stored in `.manager/mods-library/` and inspected by reading `info.json`
+  safely without unsafe extraction to disk. Per-server deployment and version
+  changes require a stopped server, a protected pre-change backup, and explicit
+  rollback support.
+- **Managed upgrades & automatic rollback (Phase 4 / Feature 17):** While the
+  manager never silently reverts manual drift or auto-restarts crashed servers,
+  explicitly triggered or opt-in auto-upgrade flows may recreate a managed
+  container to switch Factorio image versions while preserving mounts, ports,
+  env, networks, Traefik labels, and manager registration. Every upgrade records
+  the previous `imageId` and takes a verified protected pre-upgrade backup;
+  because Factorio saves are forward-compatible only, failed post-upgrade
+  health/log verification automatically downgrades to the previous `imageId`
+  and restores the pre-upgrade backup.
 
 These are intended design decisions, not claims that the features exist.
 Detailed design choices such as a future controller boundary, backup retention

@@ -314,3 +314,109 @@ not make Docker socket access or file operations safe.
 
 **Done when:** each chosen feature has its own design, threat model or network
 validation as appropriate, focused tests and documented operational limits.
+
+## Next outlook: lifecycle phases (14–17)
+
+The next four phases build a modern operator experience and end-to-end
+day-2 lifecycle automation on top of the verified backend primitives (features
+1–13 and server creation). Each phase preserves the dependency-free Node.js
+runtime backend, fail-closed safety invariants, protected pre-change backups,
+and explicit recovery paths.
+
+### Phase 1 (Feature 14): Modern SPA UI redesign
+
+**Prerequisites:** 1–13 and server creation APIs.
+
+Replace the single-file dashboard with a modern React + Vite + Tailwind CSS
+single-page application under `web/`, compiled into static assets during a
+multi-stage `Dockerfile` build and served by the existing dependency-free
+Node.js backend (zero runtime npm dependencies added to the server).
+
+- **Navigation & structure:** sidebar navigation across servers, templates,
+  server creation, and audit log, with per-server detail tabs:
+  `Overview & Logs`, `Saves & Worlds`, `Mods`, `Configuration`,
+  `Backups & Retention`, and `Updates`.
+- **Operator UX:** confirmation modals, non-blocking toasts, live operation
+  progress indicators, human-readable local timestamps and byte sizes, and
+  friendly structured settings forms alongside raw JSON override editors.
+- **Security & compatibility:** preserve all auth, CSRF, fail-closed preview
+  fingerprints, and HTTP security headers (eliminating `'unsafe-inline'`
+  scripts in the compiled SPA).
+
+**Done when:** all existing manager workflows work end-to-end through the new
+SPA with build/typecheck and server integration tests passing, static assets
+build cleanly in the multi-stage Docker image, and the Node.js server adds zero
+runtime npm dependencies.
+
+### Phase 2 (Feature 15): Guided save flows, downloads & local RCON awareness
+
+**Prerequisites:** 8, 9 and 14.
+
+Streamline day-to-day world management and add safe, private runtime awareness:
+
+- **Guided save workflows:** 1-click **Upload & Load** (graceful stop →
+  protected safety backup → staged install → optional start), a guided
+  **Create & Load** world wizard, and switching between existing server-side
+  saves and autosaves (safely handling both fixed-name and latest-save modes).
+- **Downloads:** bounded, safe browser downloads for live saves and committed
+  backups using pinned descriptors without exposing secrets or escaping
+  verified directories.
+- **Opt-in local RCON awareness:** a local-only RCON client reading
+  `/factorio/config/rconpw` over loopback or an internal Docker network only
+  (never exposing RCON passwords to the browser, API responses, or logs) to
+  report live online player count and names, trigger `/server-save`, and
+  broadcast in-game restart warnings before disruptive actions.
+
+**Done when:** guided upload/create/switch workflows preserve pre-change
+backups and rollback, downloads stream safely from verified paths, and local
+RCON reports player status and sends warnings/saves without ever leaking
+credentials or requiring public RCON exposure.
+
+### Phase 3 (Feature 16): Mod library & per-server mod deployment
+
+**Prerequisites:** 6, 7 and 14.
+
+Add centralized mod archive management and safe per-server mod deployment:
+
+- **Shared manager mod library:** store uploaded `.zip` mod archives in
+  `.manager/mods-library/` with SHA-256 deduplication and size/path validation.
+- **Safe metadata parsing:** parse `info.json` (`name`, `version`,
+  `factorio_version`, `dependencies`) directly from bounded ZIP entries without
+  unsafe archive extraction to disk.
+- **Per-server deployment & compatibility:** enable/disable mods and deploy
+  specific versions per server while stopped, backed by a protected pre-change
+  backup and explicit rollback, plus pre-upgrade mod compatibility checks
+  against a target Factorio version.
+
+**Done when:** invalid or malicious mod ZIPs are rejected without extraction,
+mod deployment updates `mods/` and `mod-list.json` recoverably with protected
+backups, and incompatibility warnings/blocks surface before server upgrades.
+
+### Phase 4 (Feature 17): Patch checking & automated upgrades with health check and auto-rollback
+
+**Prerequisites:** 7, 14, 15 and 16.
+
+Automate Factorio image patch tracking and recoverable server upgrades:
+
+- **Periodic version checks:** poll Docker Hub and/or
+  `factorio.com/api/latest-releases` on a bounded interval (every 1–2 hours) to
+  detect available patches per server without modifying running containers.
+- **Manual & unattended upgrades:** 1-click manual upgrade and opt-in
+  per-server unattended auto-upgrade gated on `0` online players (via local
+  RCON) or a configured maintenance window, honoring pre-upgrade mod
+  compatibility checks.
+- **Safe container recreation:** pull the target image, create a protected
+  pre-upgrade backup and record the previous `imageId`, and recreate the
+  container preserving mounts, ports, environment variables, networks, Traefik
+  labels, and manager registration seamlessly without false drift.
+- **Post-upgrade verification & auto-rollback:** verify Docker health status
+  and scan startup logs for fatal errors; on failure or timeout, automatically
+  recreate the container pinned to the recorded previous `imageId` and restore
+  the pre-upgrade protected backup (because Factorio saves are
+  forward-compatible only and cannot be loaded by an older Factorio version
+  once saved by a newer release).
+
+**Done when:** version polling, manual upgrade, player/window-gated
+auto-upgrade, container recreation, post-upgrade health/log verification, and
+automatic image downgrade + pre-upgrade backup restore are verified in unit and
+isolated Docker tests with zero silent data loss.

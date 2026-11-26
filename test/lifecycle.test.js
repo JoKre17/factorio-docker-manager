@@ -2119,3 +2119,47 @@ test('listing marks a backup invalid when a copied config or mod settings file i
     assert.equal(await status(), 'complete');
   }
 });
+
+test('allows restore when Space Age bundled DLC mods are enabled without mod-dir archives, while blocking missing custom mods', skip, async (t) => {
+  const { view, manager } = await lab(t);
+  const world = await seedWorld(view);
+  await writeFile(join(world, 'mods', 'mod-list.json'), JSON.stringify({
+    mods: [
+      { name: 'base', enabled: true },
+      { name: 'elevated-rails', enabled: true },
+      { name: 'quality', enabled: true },
+      { name: 'space-age', enabled: true },
+    ],
+  }));
+  assert.equal((await manager.backup()).status, 202);
+  const dlcBackup = await manager.finished();
+  assert.equal(dlcBackup.status, 'succeeded', dlcBackup.message);
+
+  const previewOk = await fetch(`${manager.base}/api/servers/${id}/backups/${dlcBackup.backupId}/restore-preview`);
+  assert.equal(previewOk.status, 200);
+  const previewBody = await previewOk.json();
+  const restoreRes = await manager.post('restore', {
+    token: previewBody.token,
+    previewToken: previewBody.fingerprint,
+    backupId: dlcBackup.backupId,
+    confirm: true,
+  });
+  assert.equal(restoreRes.status, 202);
+  assert.equal((await manager.finished()).status, 'succeeded');
+
+  // An enabled custom mod without an archived .zip hash is still blocked.
+  await writeFile(join(world, 'mods', 'mod-list.json'), JSON.stringify({
+    mods: [
+      { name: 'base', enabled: true },
+      { name: 'space-age', enabled: true },
+      { name: 'custom-mod', enabled: true },
+    ],
+  }));
+  assert.equal((await manager.backup()).status, 202);
+  const customBackup = await manager.finished();
+  assert.equal(customBackup.status, 'succeeded', customBackup.message);
+
+  const blocked = await fetch(`${manager.base}/api/servers/${id}/backups/${customBackup.backupId}/restore-preview`);
+  assert.equal(blocked.status, 409);
+  assert.match((await blocked.json()).error, /Enabled mod "custom-mod" has no archived hash/);
+});

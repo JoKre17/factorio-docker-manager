@@ -179,25 +179,43 @@
     </section>
     <section id="backup-list" hidden>
       <h2 id="backups-title"></h2>
-      <p>Offline backups are stored under the manager's private data directory, outside the live saves. Archive checks are structural only and do not prove that Factorio can load a save; mod archives are not copied. Restore requires matching mod hashes, creates a protected pre-change backup, and leaves the server stopped. Multi-directory replacement is not atomic; use the explicit rollback path if a restore is interrupted or needs reversing. Backups are on the same disk as the live data and are not off-host copies. Configuration contents are never displayed.</p>
+      <p>Backups are saved on the same host disk as your servers (not off-host). Restoring requires matching mod files on disk, automatically creates a safety backup before making changes, and keeps the server stopped.</p>
+      <p><strong>Keep forever</strong> locks a backup so retention cleanup never deletes it (safety backups taken automatically before restores or config changes are always locked).</p>
       <button id="refresh-backups" type="button">Refresh backups</button>
       <button id="close-backups" type="button">Close</button>
       <p id="backups-disk" role="status" aria-live="polite"></p>
       <p id="backups-status" role="status" aria-live="polite"></p>
-      <ul id="backups-items"></ul>
-      <h3>Backup retention policy</h3>
-      <p>Time-based retention applies to offline snapshots only; online capture requires a separately verified consistency mechanism. Protected backups (pre-change or manually protected), backups referenced by active/retained recovery records, and the last usable recovery point are never deleted. Incomplete or invalid entries are skipped and reported rather than deleted automatically.</p>
+      <table id="backups-table">
+        <thead>
+          <tr>
+            <th>Date &amp; time (local)</th>
+            <th>Type / Status</th>
+            <th>Size &amp; Contents</th>
+            <th>Cleanup lock</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="backups-items"></tbody>
+      </table>
+      <h3>Automatic cleanup (retention policy)</h3>
+      <p>Nothing is deleted until you click <strong>Preview retention cleanup</strong> and confirm. Even when expired:</p>
+      <ul>
+        <li><strong>Always keep everything newer than (minutes):</strong> keeps every backup made within this recent window.</li>
+        <li><strong>Hourly / Daily / Weekly / Monthly slots:</strong> keeps the newest backup in each time slot going backward from now (for example, 24 hourly slots keeps 1 backup per hour for the last 24 hours).</li>
+        <li><strong>Always preserved:</strong> the newest usable backup overall, all locked backups (<strong>Keep forever</strong> or safety backups), backups tied to an active rollback, and any unreadable/incomplete entries.</li>
+        <li><strong>Low-disk warning (MB):</strong> shows a warning if free space on the backup drive drops below this size.</li>
+      </ul>
       <div>
-        <label>Keep all (minutes): <input id="ret-keep-all" type="number" min="0" max="10080" value="60"></label>
-        <label>Hourly buckets: <input id="ret-hourly" type="number" min="0" max="720" value="24"></label>
-        <label>Daily buckets: <input id="ret-daily" type="number" min="0" max="365" value="7"></label>
-        <label>Weekly buckets: <input id="ret-weekly" type="number" min="0" max="104" value="4"></label>
-        <label>Monthly buckets: <input id="ret-monthly" type="number" min="0" max="60" value="3"></label>
-        <label>Low-disk warning (MiB): <input id="ret-low-disk-mib" type="number" min="0" max="1048576" value="1024"></label>
+        <label>Keep all newer than (minutes): <input id="ret-keep-all" type="number" min="0" max="10080" value="60"></label>
+        <label>Hourly slots: <input id="ret-hourly" type="number" min="0" max="720" value="24"></label>
+        <label>Daily slots: <input id="ret-daily" type="number" min="0" max="365" value="7"></label>
+        <label>Weekly slots: <input id="ret-weekly" type="number" min="0" max="104" value="4"></label>
+        <label>Monthly slots: <input id="ret-monthly" type="number" min="0" max="60" value="3"></label>
+        <label>Low-disk warning (MB): <input id="ret-low-disk-mib" type="number" min="0" max="1048576" value="1024"></label>
       </div>
       <button id="ret-save" type="button">Save retention policy</button>
-      <button id="ret-preview" type="button">Preview retention deletions</button>
-      <button id="ret-prune" type="button" disabled>Prune expired backups</button>
+      <button id="ret-preview" type="button">Preview retention cleanup</button>
+      <button id="ret-prune" type="button" disabled>Delete expired backups</button>
       <p id="ret-status" role="status" aria-live="polite"></p>
       <pre id="ret-preview-output"></pre>
     </section>
@@ -892,6 +910,25 @@
       saveInventory.hidden = true;
     });
 
+    function formatBytes(bytes) {
+      if (!Number.isFinite(bytes) || bytes < 0) return 'unknown';
+      if (bytes < 1024) return `${bytes} B`;
+      const units = ['KB', 'MB', 'GB', 'TB'];
+      let value = bytes;
+      let unit = -1;
+      while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+      }
+      return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+    }
+
+    function formatLocalTime(iso) {
+      if (!iso) return 'unknown';
+      const date = new Date(iso);
+      return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString();
+    }
+
     const backupSection = document.getElementById('backup-list');
     const backupsDisk = document.getElementById('backups-disk');
     const backupsStatus = document.getElementById('backups-status');
@@ -915,12 +952,12 @@
         return Number(raw);
       };
       return {
-        keepAllMinutes: parseIntField(retKeepAll, 'Keep all minutes'),
-        hourly: parseIntField(retHourly, 'Hourly buckets'),
-        daily: parseIntField(retDaily, 'Daily buckets'),
-        weekly: parseIntField(retWeekly, 'Weekly buckets'),
-        monthly: parseIntField(retMonthly, 'Monthly buckets'),
-        lowDiskBytes: parseIntField(retLowDiskMiB, 'Low-disk warning (MiB)') * 1024 * 1024,
+        keepAllMinutes: parseIntField(retKeepAll, 'Keep all newer than (minutes)'),
+        hourly: parseIntField(retHourly, 'Hourly slots'),
+        daily: parseIntField(retDaily, 'Daily slots'),
+        weekly: parseIntField(retWeekly, 'Weekly slots'),
+        monthly: parseIntField(retMonthly, 'Monthly slots'),
+        lowDiskBytes: parseIntField(retLowDiskMiB, 'Low-disk warning (MB)') * 1024 * 1024,
       };
     }
 
@@ -935,10 +972,12 @@
 
     async function loadRetentionPolicy() {
       if (!selectedBackupServer) return;
+      const server = selectedBackupServer;
       try {
-        const res = await apiFetch(`/api/servers/${selectedBackupServer.id}/retention`, { cache: 'no-store' });
+        const res = await apiFetch(`/api/servers/${server.id}/retention`, { cache: 'no-store' });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (!selectedBackupServer || selectedBackupServer.id !== server.id) return;
         retKeepAll.value = String(data.policy.keepAllMinutes);
         retHourly.value = String(data.policy.hourly);
         retDaily.value = String(data.policy.daily);
@@ -948,13 +987,13 @@
         if (data.disk) {
           backupsDisk.className = data.disk.lowDiskWarning ? 'error' : '';
           backupsDisk.textContent = data.disk.lowDiskWarning
-            ? `WARNING: ${data.disk.warningMessage}`
-            : `Backup volume free space: ${(data.disk.availableBytes ?? 0).toLocaleString()} bytes available (low-disk warning threshold: ${data.disk.lowDiskThresholdBytes.toLocaleString()} bytes).`;
+            ? `WARNING: ${data.disk.warningMessage} (${formatBytes(data.disk.availableBytes)} free, warning below ${formatBytes(data.disk.lowDiskThresholdBytes)})`
+            : `Backup drive free space: ${formatBytes(data.disk.availableBytes)} available (low-disk warning below ${formatBytes(data.disk.lowDiskThresholdBytes)}).`;
         }
         retStatus.className = '';
         retStatus.textContent = data.isDefault
           ? 'Using default retention policy (not yet customized for this server).'
-          : `Saved retention policy loaded (updated ${data.updatedAt}).`;
+          : `Saved retention policy loaded (updated ${formatLocalTime(data.updatedAt)}).`;
       } catch (error) {
         retStatus.className = 'error';
         retStatus.textContent = `Unable to load retention policy: ${error.message}`;
@@ -980,42 +1019,80 @@
 
     async function loadBackups() {
       if (!selectedBackupServer) return;
+      const server = selectedBackupServer;
       backupsStatus.className = '';
       backupsStatus.textContent = 'Reading backup manifests...';
       backupsItems.replaceChildren();
       try {
-        const response = await apiFetch(`/api/servers/${selectedBackupServer.id}/backups`, { cache: 'no-store' });
+        const response = await apiFetch(`/api/servers/${server.id}/backups`, { cache: 'no-store' });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-        backupsStatus.textContent = `${data.backups.length} backup(s); ${data.incomplete.length} incomplete staging director${data.incomplete.length === 1 ? 'y' : 'ies'} (not usable); ${data.unrecognized} unrecognized entr${data.unrecognized === 1 ? 'y' : 'ies'}.`;
-        for (const backup of data.backups) {
-          const item = document.createElement('li');
-          const badge = backup.manifestProtected
-            ? ' [protected: pre-change/manifest]'
-            : backup.manualProtected
-              ? ' [protected: manual]'
-              : '';
-          item.textContent = backup.status === 'complete'
-            ? `${backup.id}${badge} — ${backup.completedAt} — ${backup.totalBytes.toLocaleString()} bytes — ${backup.saves.length} save file(s), Factorio ${backup.source.factorioVersion ?? 'version unknown'}, ${backup.mods.files.length} mod file(s) hashed (archives not copied; not self-contained)`
-            : `${backup.id} — INVALID: ${backup.reason}`;
+        if (!selectedBackupServer || selectedBackupServer.id !== server.id) return;
+        const activeServer = selectedBackupServer;
+        backupsStatus.textContent = `${data.backups.length} backup(s), sorted newest first`
+          + (data.incomplete.length ? `; ${data.incomplete.length} incomplete staging folder(s) (not usable)` : '')
+          + (data.unrecognized ? `; ${data.unrecognized} unrecognized entry(ies)` : '') + '.';
+        const sortedBackups = [...data.backups].sort((a, b) => {
+          const left = a.completedAt || a.createdAt || a.id;
+          const right = b.completedAt || b.createdAt || b.id;
+          return left < right ? 1 : left > right ? -1 : 0;
+        });
+        const isServerStopped = activeServer.state === 'exited' || activeServer.state === 'created';
+        for (const backup of sortedBackups) {
+          const row = backupsItems.insertRow();
+          const timeText = backup.status === 'complete'
+            ? `${formatLocalTime(backup.completedAt)}\nID: ${backup.id}`
+            : `ID: ${backup.id}`;
+          const timeCell = row.insertCell();
+          timeCell.style.whiteSpace = 'pre-line';
+          timeCell.textContent = timeText;
+
+          const typeText = backup.status !== 'complete'
+            ? `Invalid: ${backup.reason}`
+            : backup.manifestProtected
+              ? 'Pre-change safety backup'
+              : 'Manual backup';
+          const typeCell = row.insertCell();
+          if (backup.status !== 'complete') typeCell.className = 'error';
+          typeCell.textContent = typeText;
+
+          const customModCount = (backup.mods?.files ?? []).filter((file) => /\.zip$/i.test(file.name)).length;
+          const contentsCell = row.insertCell();
+          contentsCell.textContent = backup.status === 'complete'
+            ? `${formatBytes(backup.totalBytes)} — ${backup.saves.length} save(s), Factorio ${backup.source.factorioVersion ?? 'unknown'}`
+              + (customModCount ? `, ${customModCount} custom mod archive(s)` : '')
+            : 'Unavailable';
+
+          const lockCell = row.insertCell();
+          lockCell.textContent = backup.status !== 'complete'
+            ? 'Not applicable'
+            : backup.manifestProtected
+              ? 'Locked (safety backup)'
+              : backup.manualProtected
+                ? 'Keep forever'
+                : 'Eligible for cleanup';
+
+          const actionsCell = row.insertCell();
           if (backup.status === 'complete') {
             const restore = document.createElement('button');
             restore.type = 'button';
-            restore.textContent = backup.protected ? 'Preview protected backup restore' : 'Preview restore';
-            restore.disabled = selectedBackupServer.state !== 'exited';
-            restore.addEventListener('click', () => restoreBackup(selectedBackupServer, backup));
-            item.append(' ', restore);
+            restore.textContent = 'Restore...';
+            restore.disabled = !isServerStopped;
+            restore.addEventListener('click', () => restoreBackup(selectedBackupServer ?? activeServer, backup));
+            actionsCell.append(restore);
             if (!backup.manifestProtected) {
               const protectBtn = document.createElement('button');
               protectBtn.type = 'button';
-              protectBtn.textContent = backup.manualProtected ? 'Unprotect' : 'Protect';
-              protectBtn.addEventListener('click', () => toggleBackupProtection(selectedBackupServer, backup, !backup.manualProtected));
-              item.append(' ', protectBtn);
+              protectBtn.textContent = backup.manualProtected ? 'Allow cleanup' : 'Keep forever';
+              protectBtn.addEventListener('click', () => toggleBackupProtection(selectedBackupServer ?? activeServer, backup, !backup.manualProtected));
+              actionsCell.append(' ', protectBtn);
             }
+          } else {
+            actionsCell.textContent = 'None';
           }
-          backupsItems.append(item);
         }
       } catch (error) {
+        if (!selectedBackupServer || selectedBackupServer.id !== server.id) return;
         backupsStatus.className = 'error';
         backupsStatus.textContent = `Backups unavailable: ${error.message}`;
       }
@@ -1060,20 +1137,20 @@
         currentRetentionPreview = { preview, policy };
         retPruneButton.disabled = false;
         retStatus.className = preview.disk?.lowDiskWarning ? 'error' : '';
-        retStatus.textContent = `Preview ready: ${preview.keep.length} kept (${preview.keptBytes.toLocaleString()} bytes), ${preview.delete.length} candidate(s) for deletion (${preview.reclaimableBytes.toLocaleString()} bytes reclaimable).`;
+        retStatus.textContent = `Preview ready: ${preview.keep.length} kept (${formatBytes(preview.keptBytes)}), ${preview.delete.length} expired backup(s) to delete (${formatBytes(preview.reclaimableBytes)} reclaimable).`;
         const lines = [
-          `Evaluated at: ${preview.evaluatedAt}`,
-          `Disk free space: ${(preview.disk?.availableBytes ?? 0).toLocaleString()} bytes (low-disk warning: ${preview.disk?.lowDiskWarning ? 'YES' : 'no'})`,
+          `Evaluated at: ${formatLocalTime(preview.evaluatedAt)}`,
+          `Backup drive free space: ${formatBytes(preview.disk?.availableBytes)} (low-disk warning: ${preview.disk?.lowDiskWarning ? 'YES' : 'no'})`,
           ...(preview.warnings?.length ? ['', 'Warnings:', ...preview.warnings.map((w) => `  ! ${w}`)] : []),
           '',
           `Keep (${preview.keep.length}):`,
           ...(preview.keep.length
-            ? preview.keep.map((b) => `  [KEEP] ${b.id} (${b.createdAt}, ${b.totalBytes.toLocaleString()} bytes)${b.protected ? ' [PROTECTED]' : ''} — ${b.reasons.join(', ')}`)
+            ? preview.keep.map((b) => `  [KEEP] ${formatLocalTime(b.createdAt)} (${b.id}, ${formatBytes(b.totalBytes)})${b.protected ? ' [LOCKED]' : ''} — ${b.reasons.join(', ')}`)
             : ['  (none)']),
           '',
-          `Deletion candidates (${preview.delete.length}, ${preview.reclaimableBytes.toLocaleString()} bytes reclaimable):`,
+          `Expired backups to delete (${preview.delete.length}, ${formatBytes(preview.reclaimableBytes)} reclaimable):`,
           ...(preview.delete.length
-            ? preview.delete.map((b) => `  [DELETE] ${b.id} (${b.createdAt}, ${b.totalBytes.toLocaleString()} bytes)`)
+            ? preview.delete.map((b) => `  [DELETE] ${formatLocalTime(b.createdAt)} (${b.id}, ${formatBytes(b.totalBytes)})`)
             : ['  (none)']),
           ...(preview.skipped?.length
             ? ['', `Skipped / never auto-deleted (${preview.skipped.length}):`, ...preview.skipped.map((s) => `  [SKIP] ${s.id} (${s.status}) — ${s.reason}`)]
@@ -1089,8 +1166,8 @@
     retPruneButton.addEventListener('click', async () => {
       if (!selectedBackupServer || !currentRetentionPreview) return;
       const { preview, policy } = currentRetentionPreview;
-      if (!confirm(`Delete ${preview.delete.length} expired backup(s) (${preview.reclaimableBytes.toLocaleString()} bytes) for ${selectedBackupServer.name}?\n\n`
-        + `${preview.keep.length} backup(s) will be preserved (including protected backups and the last usable recovery point). This action cannot be undone.`)) return;
+      if (!confirm(`Delete ${preview.delete.length} expired backup(s) (${formatBytes(preview.reclaimableBytes)}) for ${selectedBackupServer.name}?\n\n`
+        + `${preview.keep.length} backup(s) will be preserved (including locked backups and the newest usable backup). This action cannot be undone.`)) return;
       retPruneButton.disabled = true;
       await lifecycleRequest(selectedBackupServer, 'prune-backups', {
         token: preview.token,
@@ -1329,12 +1406,11 @@
         const response = await apiFetch(`/api/servers/${server.id}/backups/${backup.id}/restore-preview`, { cache: 'no-store' });
         const preview = await response.json();
         if (!response.ok) throw new Error(preview.error || `HTTP ${response.status}`);
-        const message = `Restore backup ${backup.id} to ${server.name}?\n\n`
-          + `Upstream mode: ${preview.loadingMode.selection}; the inspected environment will load ${preview.target} on next startup.\n`
-          + `Required mod hashes matched: ${preview.requiredModFiles.length}.\n`
-          + `Staging requires about ${preview.stageBytes.toLocaleString()} bytes, plus the configured reserve.\n`
-          + 'A protected verified pre-change backup will be made first. The server will stay stopped. '
-          + 'Directory replacements occur in separate steps and are not atomic; the original directories remain available for explicit rollback.';
+        const message = `Restore backup from ${formatLocalTime(backup.completedAt)} (${backup.id}) to ${server.name}?\n\n`
+          + `Load mode: ${preview.loadingMode.selection}; next startup will load ${preview.target}.\n`
+          + `Verified custom mod archives: ${preview.requiredModFiles.length}.\n`
+          + `Staging requires about ${formatBytes(preview.stageBytes)} of free space.\n`
+          + 'A safety backup of the current live state will be created automatically first. The server remains stopped afterward and an explicit rollback option is kept.';
         if (!confirm(message)) return;
         await lifecycleRequest(server, 'restore', {
           token: preview.token, previewToken: preview.fingerprint, backupId: backup.id, confirm: true,

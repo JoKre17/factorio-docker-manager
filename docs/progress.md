@@ -404,10 +404,11 @@ Known limitations: requires Docker socket permission to create/run/remove
 disposable containers and sufficient disk space on the dedicated data volume;
 assumes the upstream `/opt/factorio/bin/x64/factorio` (or `/bin/box64`) and
 `/opt/factorio/data` layout; structural ZIP validation does not prove general
-loadability across changed mods or versions; bundled Space Age DLC mods remain
-subject to feature 7/8's mod-file restrictions on activation; an interrupted
+loadability across changed mods or versions; an interrupted
 manager restart during generation requires manual inspection of any leftover
 `worldgen` container or `.manager/worldgen` directory before acknowledging.
+(Note: Factorio 2.0+ image-bundled Space Age DLC mods are now exempt from
+requiring `.zip` archives in `/factorio/mods/` during restore; see below.)
 
 ## Feature 10: configuration templates and overrides
 
@@ -620,21 +621,44 @@ off-host backup replication remain external operational responsibilities (see
   remains the dev hot-reload override, and `README.md` was restructured around
   purpose, feature overview, and step-by-step Getting Started.
 
+## Space Age DLC restore fix & Backups panel polish
+
+- **Bundled Factorio 2.0+ DLC mod exemption (`src/backups.js`)**: Exempted
+  image-bundled DLC mods (`base`, `elevated-rails`, `quality`, `space-age`)
+  from requiring `.zip` archive hashes in `/factorio/mods/` during restore
+  preview and restore, since restore already enforces an exact `imageId` match
+  against the source Factorio image. Enabled custom mods without archived `.zip`
+  hashes remain blocked. Covered by a regression test in
+  `test/lifecycle.test.js`.
+- **Backups & Retention UI polish (`public/index.html`)**: Replaced the plain
+  list with a sorted structured table showing local timestamps, human-readable
+  byte sizes (`formatBytes`), custom mod archive counts (`.zip` only),
+  plain-English lock labels (`Keep forever` / `Restore...`), stale-request
+  guards, and clearer retention policy descriptions.
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is
-in the [feature roadmap](roadmap.md).
+in the [feature roadmap](roadmap.md), including the upcoming four lifecycle
+phases under [Next outlook: lifecycle phases (14–17)](roadmap.md#next-outlook-lifecycle-phases-1417):
 
-1. Use the scoped ownership checks and documented trust model when designing
-   lifecycle and data operations. Uncertain ownership must block management;
-   operator attestation and labels are not overrides. Registration and snapshot
-   review remain informational and external races remain possible.
-2. Expand discovery; optional log streaming, search and filtering remain future work.
-3. Preserve the feature 5 listing's scoped semantics; later operations must
-   independently establish the paths and behavior they rely on.
-4. Offline backups, staged restore and explicit rollback are implemented
-   (features 6 and 7). Feature 8 supports fixed-name uploads and selection;
-   investigate latest-mode activation separately without relying on timestamps.
+1. **Phase 1 (Feature 14): Modern SPA UI redesign** — React + Vite + Tailwind
+   CSS SPA under `web/`, built in a multi-stage `Dockerfile` and served by the
+   existing zero-dependency Node.js backend, with sidebar navigation, server
+   detail tabs, modals, toasts, progress indicators, and friendly settings
+   forms alongside raw JSON overrides.
+2. **Phase 2 (Feature 15): Guided save flows, downloads & local RCON
+   awareness** — 1-click Upload & Load, Create & Load wizard, switching
+   existing saves/autosaves, safe browser downloads, and opt-in private local
+   RCON for player counts/names, `/server-save`, and restart warnings.
+3. **Phase 3 (Feature 16): Mod library & per-server mod deployment** — shared
+   `.manager/mods-library/`, safe `info.json` parsing without extraction,
+   recoverable per-server mod deployment, and pre-upgrade compatibility checks.
+4. **Phase 4 (Feature 17): Patch checking & automated upgrades with health
+   check and auto-rollback** — periodic version checks, manual and
+   player/window-gated auto-upgrades with seamless container recreation,
+   post-upgrade health/log verification, and automatic previous-`imageId`
+   downgrade + pre-upgrade backup restore on failure.
 
 For integration tests, create **new isolated containers and new dedicated
 temporary directories for every save and configuration file**. Never reuse
