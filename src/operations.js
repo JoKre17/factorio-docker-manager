@@ -3,15 +3,43 @@ import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { controlContainer } from './docker.js';
 import { BackupError, newBackupId, rollbackSnapshotSymbol } from './backups.js';
-import { assertVersionCompatible, ConfigTemplateError, supportedConfigFiles, validateOverrides } from './config-templates.js';
+import {
+  assertVersionCompatible,
+  ConfigTemplateError,
+  supportedConfigFiles,
+  validateCredentialsInput,
+  validateOverrides,
+  validatePlayerListsInput,
+} from './config-templates.js';
 import { evaluateRetention, RetentionError, validateRetentionPolicy } from './retention.js';
 import { controlToken, dataDirectoryFor, hostDataRootFor } from './safety.js';
 import { generateIsolatedWorld, validateWorldGenRequest, WorldGenError, worldGenLimits } from './worldgen.js';
 
 const actions = ['start', 'stop', 'restart'];
-const journalActions = [...actions, 'backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'prune-backups'];
-const disruptive = new Set(['stop', 'restart', 'restore', 'rollback', 'select', 'apply-config', 'prune-backups']);
-const rollbackableActions = new Set(['restore', 'select', 'apply-config']);
+const journalActions = [
+  ...actions,
+  'backup',
+  'restore',
+  'rollback',
+  'select',
+  'generate',
+  'apply-config',
+  'update-player-lists',
+  'update-credentials',
+  'prune-backups',
+];
+const disruptive = new Set([
+  'stop',
+  'restart',
+  'restore',
+  'rollback',
+  'select',
+  'apply-config',
+  'update-player-lists',
+  'update-credentials',
+  'prune-backups',
+]);
+const rollbackableActions = new Set(['restore', 'select', 'apply-config', 'update-player-lists', 'update-credentials']);
 const statuses = ['running', 'succeeded', 'failed', 'uncertain', 'interrupted'];
 const configFields = ['id', 'name', 'image', 'imageId', 'version', 'restartPolicy', 'restartRetries', 'networkMode',
   'mounts', 'portBindings', 'mappingFingerprint'];
@@ -149,6 +177,10 @@ export function lifecycleFor(evaluation, record, journalError = null) {
     ?? (stoppedStates.has(server.state) ? null : `A backup needs a confirmed stopped container; it is ${server.state}.`);
   const generateReason = blockedReason
     ?? (stoppedStates.has(server.state) ? null : `Isolated world generation needs a confirmed stopped container; it is ${server.state}.`);
+  const playerListsReason = blockedReason
+    ?? (stoppedStates.has(server.state) ? null : `Updating player lists needs a confirmed stopped container; it is ${server.state}.`);
+  const credentialsReason = blockedReason
+    ?? (stoppedStates.has(server.state) ? null : `Updating server credentials needs a confirmed stopped container; it is ${server.state}.`);
   return {
     blockedReason,
     portConflictReason,
@@ -164,6 +196,18 @@ export function lifecycleFor(evaluation, record, journalError = null) {
       reason: generateReason,
       requiresConfirmation: false,
       token: generateReason === null ? controlToken(server, evaluation.registration, ownership, 'generate') : null,
+    },
+    playerLists: {
+      available: playerListsReason === null,
+      reason: playerListsReason,
+      requiresConfirmation: true,
+      token: playerListsReason === null ? controlToken(server, evaluation.registration, ownership, 'update-player-lists') : null,
+    },
+    credentials: {
+      available: credentialsReason === null,
+      reason: credentialsReason,
+      requiresConfirmation: true,
+      token: credentialsReason === null ? controlToken(server, evaluation.registration, ownership, 'update-credentials') : null,
     },
     restartPolicyWarning: server.restartPolicy === 'no' ? null
       : `Docker restart policy "${server.restartPolicy ?? 'unknown'}" can restart this container without the manager (for example after a Docker daemon or host restart). The manager does not change it.`,
@@ -219,8 +263,8 @@ export class LifecycleController {
           ? `The manager stopped or restarted during this backup. No recovery point was replaced, but an incomplete staging directory (incomplete-${record.backupId}) may remain and is not a usable backup. The server was not started.`
           : record.action === 'generate'
             ? 'The manager stopped or restarted during isolated world generation. No live server data was modified, but a disposable generation container or staging directory under .manager/worldgen may remain; inspect Docker and staging, then acknowledge.'
-            : record.action === 'apply-config'
-              ? 'The manager stopped or restarted while applying configuration. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original config directory is available.'
+            : ['apply-config', 'update-player-lists', 'update-credentials'].includes(record.action)
+              ? 'The manager stopped or restarted while updating configuration. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original config directory is available.'
               : record.action === 'prune-backups'
                 ? 'The manager stopped or restarted during backup retention pruning. Some deletion candidates may have been removed while others remain; inspect the backup list, then acknowledge.'
                 : ['restore', 'rollback', 'select'].includes(record.action)
@@ -293,7 +337,9 @@ export class LifecycleController {
       throw new OperationError(`Confirm the ${action} explicitly; it interrupts connected players.`, 400);
     }
     if (this.#active.has(id)) throw new OperationError('Another operation is already running for this server.', 409);
-    const mutatesData = ['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'prune-backups'].includes(action);
+    const mutatesData = [
+      'backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups',
+    ].includes(action);
     if (mutatesData && this.#dataMutationId) {
       throw new OperationError('Another backup is already running; restore, rollback, selection, world generation, configuration apply and backup retention are serialized with backups.', 409);
     }
@@ -352,6 +398,17 @@ export class LifecycleController {
         }
         record.backupId = newBackupId(this.#now());
         record.templateId = requestBody.templateId;
+      }
+      let playerListsParams = null;
+      if (action === 'update-player-lists') {
+        playerListsParams = validatePlayerListsInput(requestBody);
+        record.backupId = newBackupId(this.#now());
+      }
+      let credentialsParams = null;
+      if (action === 'update-credentials') {
+        credentialsParams = validateCredentialsInput(requestBody.credentials);
+        record.backupId = newBackupId(this.#now());
+        record.updatedFields = credentialsParams.updatedFields;
       }
       let worldGenParams = null;
       if (action === 'generate') {
@@ -425,6 +482,18 @@ export class LifecycleController {
           record.targetFile = context.template.targetFile;
           record.templateName = context.template.name;
           record.message = 'The configuration preview and stopped server were revalidated; creating a protected pre-change backup.';
+        } else if (action === 'update-player-lists') {
+          const entry = lifecycle.playerLists;
+          if (!entry.available) throw new OperationError(entry.reason, 409);
+          if (entry.token !== token) throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
+          context = await this.#playerListsUpdateContext(evaluation, playerListsParams);
+          record.message = 'Reinspected the stopped container; creating a protected pre-change backup before updating player lists.';
+        } else if (action === 'update-credentials') {
+          const entry = lifecycle.credentials;
+          if (!entry.available) throw new OperationError(entry.reason, 409);
+          if (entry.token !== token) throw new OperationError('The container, registration or ownership state changed; refresh and retry.', 409);
+          context = await this.#credentialsUpdateContext(evaluation, credentialsParams);
+          record.message = `Reinspected the stopped container; creating a protected pre-change backup before updating credentials (${credentialsParams.updatedFields.join(', ')}).`;
         } else if (action === 'select') {
           context = await this.#selectionContext(evaluation, requestBody.uploadId);
           const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
@@ -636,6 +705,28 @@ export class LifecycleController {
     };
   }
 
+  async readPlayerLists(id) {
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) {
+      throw new OperationError('The adopted container is missing.', 404);
+    }
+    if (evaluation.ownership.status !== 'verified' || evaluation.ownership.conflicts.length || evaluation.drift.length) {
+      throw new OperationError('Reading player lists requires verified ownership and an undrifted container.', 409);
+    }
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !location) {
+      throw new OperationError('The verified server data mapping is unavailable.', 409);
+    }
+    const lists = await this.#backups.readPlayerLists({
+      view: location.view,
+      child: location.child,
+    });
+    return {
+      serverId: id,
+      ...lists,
+    };
+  }
+
   async importTemplateFromServer(id, body = {}) {
     if (!this.#configTemplates) {
       throw new ConfigTemplateError('Configuration template store is unavailable.', 503);
@@ -690,6 +781,8 @@ export class LifecycleController {
       else if (action === 'prune-backups') outcome = await this.#pruneBackups(id, record, before, context);
       else if (action === 'generate') outcome = await this.#generate(id, record, before, context);
       else if (action === 'apply-config') outcome = await this.#applyConfig(id, record, before, context);
+      else if (action === 'update-player-lists') outcome = await this.#updatePlayerLists(id, record, before, context);
+      else if (action === 'update-credentials') outcome = await this.#updateCredentials(id, record, before, context);
       else if (action === 'select') outcome = await this.#select(id, record, before, context);
       else if (action === 'restore') outcome = await this.#restore(id, record, before, context);
       else if (action === 'rollback') outcome = await this.#rollback(id, record, before, context);
@@ -717,7 +810,7 @@ export class LifecycleController {
         final.message += ' The selection state was returned to its pre-operation state.';
       }
     }
-    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'prune-backups'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
+    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
     try {
       await this.#journal.update((current) => ({ ...current, [id]: final }));
     } catch (error) {
@@ -1042,6 +1135,134 @@ export class LifecycleController {
       if (!(error instanceof BackupError) && !(error instanceof ConfigTemplateError)) {
         console.error('Configuration apply failed unexpectedly:', error.message);
         return { status: 'uncertain', message: 'Configuration apply could not be verified; the server remains stopped and recovery data was preserved.' };
+      }
+      return {
+        status: error instanceof BackupError ? error.outcome : 'failed',
+        message: `${error.message} The server remains stopped; protected recovery data was preserved.`,
+      };
+    }
+  }
+
+  async #playerListsUpdateContext(evaluation, lists) {
+    const lifecycle = lifecycleFor(evaluation, null);
+    if (lifecycle.blockedReason) throw new OperationError(lifecycle.blockedReason, 409);
+    if (!stoppedStates.has(evaluation.server.state)) {
+      throw new OperationError('Updating player lists requires a confirmed stopped container.', 409);
+    }
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !location) {
+      throw new OperationError('The verified server data mapping is unavailable.', 409);
+    }
+    const profile = await this.#restoreProfile(evaluation.server);
+    if (!profile || !profile.loadingMode || profile.fingerprint !== await this.#configuration(evaluation.server)) {
+      throw new OperationError('The upstream container configuration is unavailable or unsupported; player lists update was blocked.', 409);
+    }
+    return { location, profile, configuration: profile.fingerprint, lists };
+  }
+
+  async #credentialsUpdateContext(evaluation, { credentials, updatedFields }) {
+    const lifecycle = lifecycleFor(evaluation, null);
+    if (lifecycle.blockedReason) throw new OperationError(lifecycle.blockedReason, 409);
+    if (!stoppedStates.has(evaluation.server.state)) {
+      throw new OperationError('Updating server credentials requires a confirmed stopped container.', 409);
+    }
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !location) {
+      throw new OperationError('The verified server data mapping is unavailable.', 409);
+    }
+    const profile = await this.#restoreProfile(evaluation.server);
+    if (!profile || !profile.loadingMode || profile.fingerprint !== await this.#configuration(evaluation.server)) {
+      throw new OperationError('The upstream container configuration is unavailable or unsupported; credential update was blocked.', 409);
+    }
+    if (profile.serverSettingsFile !== '/factorio/config/server-settings.json') {
+      throw new OperationError(
+        `This server uses SERVER_SETTINGS_FILE=${profile.serverSettingsFile}, not /factorio/config/server-settings.json; credential update was blocked.`,
+        409,
+      );
+    }
+    const live = await this.#backups.readLiveConfig({
+      view: location.view,
+      child: location.child,
+      targetFile: 'server-settings.json',
+    });
+    if (!live.exists) {
+      throw new OperationError('Cannot update credentials because server-settings.json does not exist in /factorio/config.', 404);
+    }
+    return { location, profile, configuration: profile.fingerprint, credentials, updatedFields };
+  }
+
+  async #updatePlayerLists(id, record, before, context) {
+    const protectedBackup = await this.#backup(id, record, before, context, true);
+    if (protectedBackup.status !== 'succeeded') {
+      return {
+        status: protectedBackup.status,
+        message: `Player lists were not updated because the verified pre-change backup failed. ${protectedBackup.message}`,
+      };
+    }
+    record.preChangeBackupId = record.backupId;
+    record.phase = 'pre-change-backed-up';
+    record.message = `Protected pre-change backup ${record.preChangeBackupId} was verified; staging updated player lists.`;
+    await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+    try {
+      await this.#recheckRestore(id, before, context);
+      const result = await this.#backups.updatePlayerLists({
+        view: context.location.view,
+        child: context.location.child,
+        serverId: id,
+        operationId: record.id,
+        lists: context.lists,
+        preChangeBackupId: record.preChangeBackupId,
+        recheck: () => this.#recheckRestore(id, before, context),
+        onState: (state) => this.#persistRestoreState(id, record, state),
+      });
+      return {
+        status: 'succeeded',
+        message: `Updated player lists (whitelist: ${result.counts.whitelist}, admins: ${result.counts.adminlist}, banlist: ${result.counts.banlist}); ${result.preservedConfigFiles.length} other config file(s) preserved untouched. Protected pre-change backup (${result.preChangeBackupId}) and explicit rollback path remain available. The server remains stopped.`,
+      };
+    } catch (error) {
+      if (!(error instanceof BackupError) && !(error instanceof ConfigTemplateError)) {
+        console.error('Player lists update failed unexpectedly:', error.message);
+        return { status: 'uncertain', message: 'Player lists update could not be verified; the server remains stopped and recovery data was preserved.' };
+      }
+      return {
+        status: error instanceof BackupError ? error.outcome : 'failed',
+        message: `${error.message} The server remains stopped; protected recovery data was preserved.`,
+      };
+    }
+  }
+
+  async #updateCredentials(id, record, before, context) {
+    const protectedBackup = await this.#backup(id, record, before, context, true);
+    if (protectedBackup.status !== 'succeeded') {
+      return {
+        status: protectedBackup.status,
+        message: `Credentials were not updated because the verified pre-change backup failed. ${protectedBackup.message}`,
+      };
+    }
+    record.preChangeBackupId = record.backupId;
+    record.phase = 'pre-change-backed-up';
+    record.message = `Protected pre-change backup ${record.preChangeBackupId} was verified; staging updated credentials (${context.updatedFields.join(', ')}).`;
+    await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+    try {
+      await this.#recheckRestore(id, before, context);
+      const result = await this.#backups.updateCredentials({
+        view: context.location.view,
+        child: context.location.child,
+        serverId: id,
+        operationId: record.id,
+        credentials: context.credentials,
+        preChangeBackupId: record.preChangeBackupId,
+        recheck: () => this.#recheckRestore(id, before, context),
+        onState: (state) => this.#persistRestoreState(id, record, state),
+      });
+      return {
+        status: 'succeeded',
+        message: `Updated credentials (${result.updatedFields.join(', ')}) in server-settings.json; protected pre-change backup (${result.preChangeBackupId}) and explicit rollback path remain available. The server remains stopped.`,
+      };
+    } catch (error) {
+      if (!(error instanceof BackupError) && !(error instanceof ConfigTemplateError)) {
+        console.error('Credential update failed unexpectedly:', error.message);
+        return { status: 'uncertain', message: 'Credential update could not be verified; the server remains stopped and recovery data was preserved.' };
       }
       return {
         status: error instanceof BackupError ? error.outcome : 'failed',

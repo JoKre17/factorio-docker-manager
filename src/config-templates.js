@@ -12,6 +12,24 @@ export const protectedConfigFiles = [
   'rconpw',
 ];
 
+export const playerListFiles = Object.freeze({
+  whitelist: 'server-whitelist.json',
+  adminlist: 'server-adminlist.json',
+  banlist: 'server-banlist.json',
+});
+
+export const allowedCredentialKeys = Object.freeze(['game_password', 'username', 'token']);
+const allowedCredentialKeySet = new Set(allowedCredentialKeys);
+
+export const playerListLimits = Object.freeze({
+  maxEntries: 1000,
+  maxUsernameLength: 64,
+});
+
+export const credentialLimits = Object.freeze({
+  maxValueLength: 512,
+});
+
 export const configTemplateLimits = {
   maxTemplates: 100,
   maxTemplateBytes: 256 * 1024,
@@ -233,6 +251,129 @@ export function validateOverrides(overrides) {
     );
   }
   return normalized;
+}
+
+export function parsePlayerListContent(rawText, fileName) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new ConfigTemplateError(`The live ${fileName} is not valid JSON.`, 409);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new ConfigTemplateError(`The live ${fileName} is not a JSON array.`, 409);
+  }
+  const allowBanObjects = fileName === playerListFiles.banlist;
+  const entries = [];
+  const seen = new Set();
+  for (const item of parsed) {
+    let rawName;
+    if (typeof item === 'string') {
+      rawName = item;
+    } else if (allowBanObjects && isPlainObject(item) && typeof item.username === 'string') {
+      rawName = item.username;
+    } else {
+      throw new ConfigTemplateError(`The live ${fileName} contains an unsupported entry format.`, 409);
+    }
+    const trimmed = rawName.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    entries.push(trimmed);
+  }
+  return entries;
+}
+
+function validatePlayerListArray(value, label) {
+  if (!Array.isArray(value)) {
+    throw new ConfigTemplateError(`${label} must be an array of usernames.`, 400);
+  }
+  if (value.length > playerListLimits.maxEntries) {
+    throw new ConfigTemplateError(`${label} exceeds the maximum of ${playerListLimits.maxEntries} entries.`, 400);
+  }
+  const result = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      throw new ConfigTemplateError(`${label} entries must be strings.`, 400);
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0) {
+      throw new ConfigTemplateError(`${label} entries must be non-empty usernames.`, 400);
+    }
+    if (trimmed.length > playerListLimits.maxUsernameLength) {
+      throw new ConfigTemplateError(
+        `${label} username exceeds the ${playerListLimits.maxUsernameLength}-character limit.`,
+        400,
+      );
+    }
+    if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+      throw new ConfigTemplateError(`${label} usernames cannot contain control characters or null bytes.`, 400);
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      result.push(trimmed);
+    }
+  }
+  return result;
+}
+
+export function validatePlayerListsInput(input) {
+  if (!isPlainObject(input)) {
+    throw new ConfigTemplateError('Player lists update requires a JSON object.', 400);
+  }
+  return {
+    whitelist: validatePlayerListArray(input.whitelist, 'whitelist'),
+    adminlist: validatePlayerListArray(input.adminlist, 'adminlist'),
+    banlist: validatePlayerListArray(input.banlist, 'banlist'),
+  };
+}
+
+export function validateCredentialsInput(credentials) {
+  if (!isPlainObject(credentials)) {
+    throw new ConfigTemplateError('Credentials update requires a "credentials" JSON object.', 400);
+  }
+  const keys = Object.keys(credentials);
+  if (keys.length === 0) {
+    throw new ConfigTemplateError('Provide at least one credential field to update (game_password, username, or token).', 400);
+  }
+  const cleaned = {};
+  for (const key of keys) {
+    if (!allowedCredentialKeySet.has(key)) {
+      throw new ConfigTemplateError(
+        `Unsupported credential field "${key}". Allowed fields: ${allowedCredentialKeys.join(', ')}.`,
+        400,
+      );
+    }
+    const value = credentials[key];
+    if (typeof value !== 'string') {
+      throw new ConfigTemplateError(`Credential field "${key}" must be a string.`, 400);
+    }
+    if (value.length > credentialLimits.maxValueLength) {
+      throw new ConfigTemplateError(
+        `Credential field "${key}" exceeds the ${credentialLimits.maxValueLength}-character limit.`,
+        400,
+      );
+    }
+    if (/[\0\r\n]/.test(value)) {
+      throw new ConfigTemplateError(`Credential field "${key}" cannot contain null bytes or line breaks.`, 400);
+    }
+    cleaned[key] = value;
+  }
+  return {
+    credentials: cleaned,
+    updatedFields: Object.keys(cleaned).sort(),
+  };
+}
+
+export function credentialsStatusFromConfig(liveConfig) {
+  if (!isPlainObject(liveConfig)) {
+    return { game_password: false, username: false, token: false };
+  }
+  return {
+    game_password: typeof liveConfig.game_password === 'string' && liveConfig.game_password.length > 0,
+    username: typeof liveConfig.username === 'string' && liveConfig.username.length > 0,
+    token: typeof liveConfig.token === 'string' && liveConfig.token.length > 0,
+  };
 }
 
 export function assertVersionCompatible(template, server) {

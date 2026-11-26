@@ -3,7 +3,18 @@ import { constants } from 'node:fs';
 import { mkdir, open, opendir, rename, rmdir, statfs, unlink, utimes } from 'node:fs/promises';
 import { descriptorPath, mountId, openSaveMetadataDescriptor } from './saves.js';
 import { UploadError, validUploadName, validateUploadZip } from './uploads.js';
-import { redactSecrets, renderConfigWithPreservedSecrets, stripAllSecrets, supportedConfigFiles, validateOverrides } from './config-templates.js';
+import {
+  credentialsStatusFromConfig,
+  parsePlayerListContent,
+  playerListFiles,
+  redactSecrets,
+  renderConfigWithPreservedSecrets,
+  stripAllSecrets,
+  supportedConfigFiles,
+  validateCredentialsInput,
+  validateOverrides,
+  validatePlayerListsInput,
+} from './config-templates.js';
 
 const MiB = 1024 * 1024;
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
@@ -1929,7 +1940,60 @@ export class BackupStore {
       const { cleaned, stripped } = stripAllSecrets(liveConfig);
       stripped.sort();
       const redactedContent = redactSecrets(liveConfig);
-      return { exists: true, content: cleaned, redactedContent, redactedSecretFields: stripped, sha256: read.sha256 };
+      const result = {
+        exists: true,
+        content: cleaned,
+        redactedContent,
+        redactedSecretFields: stripped,
+        sha256: read.sha256,
+      };
+      if (targetFile === 'server-settings.json') {
+        result.credentialsStatus = credentialsStatusFromConfig(liveConfig);
+      }
+      return result;
+    } finally {
+      await closeAll(handles);
+    }
+  }
+
+  async readPlayerLists({ view, child }) {
+    const root = await openDir(null, view);
+    const handles = [root];
+    try {
+      const rootStat = await root.stat();
+      if (rootStat.uid !== process.geteuid() || (rootStat.mode & 0o077)) {
+        throw fail('The dedicated data view permissions changed; player lists read was blocked.');
+      }
+      const mount = await mountId(root);
+      const data = await openDir(root, child, { mount });
+      handles.push(data);
+      if ((await data.stat()).uid !== process.geteuid()) {
+        throw fail('The server data directory ownership changed; player lists read was blocked.');
+      }
+      const configDir = await openDir(data, 'config', { mount });
+      handles.push(configDir);
+      const liveConfigScan = await scan(configDir, 'live configuration', this.#limits.maxConfigFiles, mount);
+      if (liveConfigScan.entries.some((entry) => entry.size > this.#limits.smallFileBytes)) {
+        throw fail('A live configuration file exceeds the safe size limit; player lists read was blocked.');
+      }
+      const result = {};
+      for (const [key, fileName] of Object.entries(playerListFiles)) {
+        const entry = liveConfigScan.entries.find((item) => item.name === fileName) ?? null;
+        if (!entry) {
+          result[key] = { exists: false, entries: [] };
+          continue;
+        }
+        if (entry.size > 256 * 1024) {
+          throw fail(`The live ${fileName} exceeds the 256 KiB JSON config limit; player lists read was blocked.`);
+        }
+        const read = await copyFile(configDir, entry, null, true, this.#hooks);
+        const entries = parsePlayerListContent(read.content.toString('utf8'), fileName);
+        result[key] = { exists: true, entries };
+      }
+      return result;
+    } catch (error) {
+      if (error.name === 'ConfigTemplateError') throw error;
+      throw describe(error);
     } finally {
       await closeAll(handles);
     }
@@ -2133,5 +2197,272 @@ export class BackupStore {
       if (input) await closeAll(input.handles);
       await closeAll(tx?.handles ?? []);
     }
+  }
+
+  async #stageAndSwapConfig({
+    view, child, serverId, operationId, preChangeBackupId, prepareFiles, recheck = async () => {}, onState = async () => {},
+  }) {
+    const handles = [];
+    let tx;
+    let swapped = false;
+    try {
+      const root = await openDir(null, view);
+      handles.push(root);
+      const rootStat = await root.stat();
+      if (rootStat.uid !== process.geteuid() || (rootStat.mode & 0o077)) {
+        throw fail('The dedicated data view permissions changed; configuration update was blocked.');
+      }
+      const mount = await mountId(root);
+      const data = await openDir(root, child, { mount });
+      handles.push(data);
+      if ((await data.stat()).uid !== process.geteuid()) {
+        throw fail('The server data directory ownership changed; configuration update was blocked.');
+      }
+      const configDir = await openDir(data, 'config', { mount });
+      handles.push(configDir);
+      const liveConfigScan = await scan(configDir, 'live configuration', this.#limits.maxConfigFiles, mount);
+      if (liveConfigScan.entries.some((entry) => entry.size > this.#limits.smallFileBytes)) {
+        throw fail('A live configuration file exceeds the safe size limit; configuration update was blocked.');
+      }
+
+      const filesToWrite = await prepareFiles({ configDir, liveConfigScan });
+      const writeNames = new Set(filesToWrite.map((file) => file.name));
+      const preservedEntries = liveConfigScan.entries.filter((entry) => !writeNames.has(entry.name));
+      const writeBytes = filesToWrite.reduce((sum, file) => sum + file.buffer.length, 0);
+      for (const file of filesToWrite) {
+        if (file.buffer.length > this.#limits.smallFileBytes) {
+          throw fail(`The updated ${file.name} exceeds the safe size limit.`);
+        }
+      }
+      const stageBytes = preservedEntries.reduce((sum, entry) => sum + entry.size, 0) + writeBytes;
+      if (!Number.isSafeInteger(stageBytes) || stageBytes > this.#limits.maxBytes) {
+        throw fail(`Configuration staging exceeds the ${this.#limits.maxBytes}-byte staging limit.`);
+      }
+      const space = await this.#statfs(descriptorPath(root));
+      const free = Number(space.bavail) * Number(space.bsize);
+      if (!Number.isFinite(free) || free < stageBytes + this.#limits.reserveBytes + MiB) {
+        throw fail(`Insufficient free space to stage configuration (${stageBytes} bytes plus the configured reserve are required).`);
+      }
+
+      tx = await this.#restoreDirectory(view, serverId, operationId, mount);
+      handles.push(...tx.handles);
+      const stateRoot = tx.directory;
+      await mkdir(descriptorPath(stateRoot, 'stage'), { mode: 0o700 });
+      await mkdir(descriptorPath(stateRoot, 'original'), { mode: 0o700 });
+      await mkdir(descriptorPath(stateRoot, 'replaced'), { mode: 0o700 });
+      const stage = await openDir(stateRoot, 'stage', { mount, privateDir: true });
+      const originalDir = await openDir(stateRoot, 'original', { mount, privateDir: true });
+      handles.push(stage, originalDir);
+      await mkdir(descriptorPath(stage, 'config'), { mode: 0o700 });
+      const stagedConfig = await openDir(stage, 'config', { mount, privateDir: true });
+      handles.push(stagedConfig);
+
+      await onState({ phase: 'staging', restoreOperationId: operationId, backupId: preChangeBackupId, preChangeBackupId });
+
+      const expectedStaged = [];
+      for (const entry of preservedEntries) {
+        const copied = await copyFile(configDir, entry, stagedConfig, false, this.#hooks);
+        expectedStaged.push({ name: copied.name, size: copied.size, sha256: copied.sha256 });
+      }
+      for (const file of filesToWrite) {
+        let writer;
+        try {
+          writer = await open(descriptorPath(stagedConfig, file.name), createFlags, 0o600);
+          for (let written = 0; written < file.buffer.length;) {
+            written += (await writer.write(file.buffer, written, file.buffer.length - written)).bytesWritten;
+          }
+          await writer.sync();
+          await writer.close();
+          writer = undefined;
+        } finally {
+          await writer?.close().catch(() => {});
+        }
+        expectedStaged.push({
+          name: file.name,
+          size: file.buffer.length,
+          sha256: file.sha256,
+        });
+      }
+      expectedStaged.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+      for (const file of expectedStaged) {
+        await verifyCopy(stagedConfig, file, false);
+      }
+      await stagedConfig.sync();
+      await stage.sync();
+
+      const stagedScan = await scan(stagedConfig, 'staged configuration', this.#limits.maxConfigFiles, mount);
+      const stagedContentSig = contentSignature(stagedScan);
+
+      await recheck();
+
+      const liveIdentity = await directoryIdentity(configDir);
+      const stagedIdentity = await directoryIdentity(stagedConfig);
+      const liveContentSig = contentSignature(liveConfigScan);
+      const recovery = {
+        serverId,
+        restoreOperationId: operationId,
+        backupId: preChangeBackupId,
+        targetBackupId: preChangeBackupId,
+        child,
+        directories: ['config'],
+        original: [liveIdentity],
+        staged: [stagedIdentity],
+        originalSignature: [liveContentSig],
+        stagedSignature: [stagedContentSig],
+        state: 'staged',
+      };
+      await onState({ phase: 'staged', recovery });
+
+      await recheck();
+      const currentIdentity = await directoryIdentity(configDir);
+      const currentScan = await scan(configDir, 'live configuration', this.#limits.maxConfigFiles, mount);
+      if (currentIdentity !== liveIdentity || contentSignature(currentScan) !== liveContentSig) {
+        throw fail('The live configuration directory changed immediately before replacement; update was stopped.');
+      }
+
+      await onState({ phase: 'moving-original-config', recovery: { ...recovery, state: 'moving-original-config' } });
+      await rename(descriptorPath(data, 'config'), descriptorPath(originalDir, 'config'));
+      swapped = true;
+      await Promise.all([data.sync(), originalDir.sync()]);
+      await this.#hooks?.afterRestoreRename?.('config', 'original-moved');
+
+      const moved = await openDir(originalDir, 'config', { mount });
+      try {
+        if (await directoryIdentity(moved) !== liveIdentity
+          || contentSignature(await scan(moved, 'original configuration', this.#limits.maxConfigFiles, mount)) !== liveContentSig) {
+          throw fail('The original configuration directory changed while it was moved; recovery is required.', 'uncertain');
+        }
+      } finally {
+        await moved.close();
+      }
+
+      await recheck();
+      await onState({ phase: 'installing-config', recovery: { ...recovery, state: 'installing-config' } });
+      if (contentSignature(await scan(stagedConfig, 'staged configuration', this.#limits.maxConfigFiles, mount)) !== stagedContentSig) {
+        throw fail('The staged configuration directory changed before installation; recovery is required.', 'uncertain');
+      }
+      await rename(descriptorPath(stage, 'config'), descriptorPath(data, 'config'));
+      await Promise.all([data.sync(), stage.sync()]);
+      await this.#hooks?.afterRestoreRename?.('config', 'replacement-installed');
+
+      const installed = await openDir(data, 'config', { mount, privateDir: true });
+      try {
+        const installedScan = await scan(installed, 'installed configuration', this.#limits.maxConfigFiles, mount);
+        if (await directoryIdentity(installed) !== stagedIdentity || contentSignature(installedScan) !== stagedContentSig) {
+          throw fail('The installed configuration directory could not be verified after replacement; recovery is required.', 'uncertain');
+        }
+        for (const file of expectedStaged) {
+          await verifyCopy(installed, file, false);
+        }
+      } finally {
+        await installed.close();
+      }
+
+      await recheck();
+      await onState({ phase: 'config-applied', recovery: { ...recovery, state: 'applied' } });
+      await recheck();
+
+      return {
+        preChangeBackupId,
+        preservedConfigFiles: preservedEntries.map((entry) => entry.name),
+        recovery,
+      };
+    } catch (error) {
+      if (error.name === 'ConfigTemplateError') throw error;
+      const result = describe(error);
+      if (swapped && result.outcome === 'failed') {
+        result.outcome = 'uncertain';
+        result.message += ' The configuration directory may already have been moved; originals and staged data are preserved for explicit rollback.';
+      } else if (tx && !swapped && result.outcome === 'failed') {
+        result.message += ' Incomplete staging was preserved under .manager/restores and is not live data.';
+      }
+      throw result;
+    } finally {
+      await closeAll(handles);
+    }
+  }
+
+  async updatePlayerLists({
+    view, child, serverId, operationId, lists, preChangeBackupId, recheck = async () => {}, onState = async () => {},
+  }) {
+    const validated = validatePlayerListsInput(lists);
+    const result = await this.#stageAndSwapConfig({
+      view,
+      child,
+      serverId,
+      operationId,
+      preChangeBackupId,
+      recheck,
+      onState,
+      prepareFiles: async () => {
+        const files = [];
+        for (const [key, fileName] of Object.entries(playerListFiles)) {
+          const text = `${JSON.stringify(validated[key], null, 2)}\n`;
+          const buffer = Buffer.from(text, 'utf8');
+          const sha256 = createHash('sha256').update(buffer).digest('hex');
+          files.push({ name: fileName, buffer, sha256 });
+        }
+        return files;
+      },
+    });
+    return {
+      ...result,
+      counts: {
+        whitelist: validated.whitelist.length,
+        adminlist: validated.adminlist.length,
+        banlist: validated.banlist.length,
+      },
+    };
+  }
+
+  async updateCredentials({
+    view, child, serverId, operationId, credentials, preChangeBackupId, recheck = async () => {}, onState = async () => {},
+  }) {
+    const { credentials: validated, updatedFields } = validateCredentialsInput(credentials);
+    const result = await this.#stageAndSwapConfig({
+      view,
+      child,
+      serverId,
+      operationId,
+      preChangeBackupId,
+      recheck,
+      onState,
+      prepareFiles: async ({ configDir, liveConfigScan }) => {
+        const targetEntry = liveConfigScan.entries.find((entry) => entry.name === 'server-settings.json') ?? null;
+        if (!targetEntry) {
+          throw new BackupError(
+            'Cannot update credentials because server-settings.json does not exist in /factorio/config.',
+            'failed',
+            404,
+          );
+        }
+        if (targetEntry.size > 256 * 1024) {
+          throw fail('The live server-settings.json exceeds the 256 KiB JSON config limit; credential update was blocked.');
+        }
+        const read = await copyFile(configDir, targetEntry, null, true, this.#hooks);
+        let liveConfig;
+        try {
+          liveConfig = JSON.parse(read.content.toString('utf8'));
+        } catch {
+          throw fail('The live server-settings.json is not valid JSON; credential update was blocked.');
+        }
+        if (!liveConfig || typeof liveConfig !== 'object' || Array.isArray(liveConfig)) {
+          throw fail('The live server-settings.json is not a JSON object; credential update was blocked.');
+        }
+        const updated = { ...liveConfig };
+        for (const [key, value] of Object.entries(validated)) {
+          updated[key] = value;
+        }
+        const text = `${JSON.stringify(updated, null, 2)}\n`;
+        const buffer = Buffer.from(text, 'utf8');
+        const sha256 = createHash('sha256').update(buffer).digest('hex');
+        return [{ name: 'server-settings.json', buffer, sha256 }];
+      },
+    });
+    return {
+      ...result,
+      updatedFields,
+    };
   }
 }

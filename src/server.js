@@ -1084,6 +1084,25 @@ export function createApp({
       return;
     }
 
+    const configPlayerLists = /^\/api\/servers\/([a-f0-9]{64})\/config\/player-lists$/.exec(pathname);
+    if (configPlayerLists) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        json(response, 200, await lifecycle.readPlayerLists(configPlayerLists[1]));
+      } catch (error) {
+        const known = error instanceof OperationError || error instanceof BackupError || error instanceof ConfigTemplateError;
+        if (!known) console.error('Player lists read failed:', error.message);
+        json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Player lists could not be read.',
+        });
+      }
+      return;
+    }
+
     const configImportTemplate = /^\/api\/servers\/([a-f0-9]{64})\/config\/import-template$/.exec(pathname);
     if (configImportTemplate) {
       if (request.method !== 'POST') {
@@ -1337,7 +1356,7 @@ export function createApp({
       return;
     }
 
-    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|apply-config|prune-backups|acknowledge)$/.exec(request.url ?? '');
+    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|apply-config|update-player-lists|update-credentials|prune-backups|acknowledge)$/.exec(request.url ?? '');
     if (operation) {
       if (request.method !== 'POST') {
         response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
@@ -1352,7 +1371,15 @@ export function createApp({
         if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
           throw new OperationError('Lifecycle requests must be JSON.', 400);
         }
-        const bodyLimit = operation[2] === 'generate' ? 544 * 1024 : operation[2] === 'apply-config' ? 80 * 1024 : operation[2] === 'prune-backups' ? 8192 : 2048;
+        const bodyLimit = operation[2] === 'generate'
+          ? 544 * 1024
+          : operation[2] === 'update-player-lists'
+            ? 256 * 1024
+            : operation[2] === 'apply-config'
+              ? 80 * 1024
+              : ['prune-backups', 'update-credentials'].includes(operation[2])
+                ? 8192
+                : 2048;
         const chunks = [];
         let size = 0;
         for await (const chunk of request) {

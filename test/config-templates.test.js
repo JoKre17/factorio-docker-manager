@@ -873,3 +873,227 @@ test('reads live config with secrets redacted and imports it as a template for o
   assert.equal(written.game_password, 'LIVE_GAME_PASSWORD');
   assert.equal(written.token, 'MY_FACTORIO_TOKEN');
 });
+
+test('reads and updates player lists while stopped with protected backup, rollback, and validation', async (t) => {
+  const env = await lab(t);
+  // Write banlist with mixed string and { username, reason } object format
+  await writeFile(
+    join(env.world, 'config', 'server-banlist.json'),
+    JSON.stringify(['griefer', { username: 'troll', reason: 'spam' }], null, 2) + '\n',
+  );
+  // Remove whitelist to test exists: false
+  await rm(join(env.world, 'config', 'server-whitelist.json'));
+
+  const initial = await env.api(`/api/servers/${id}/config/player-lists`);
+  assert.equal(initial.status, 200);
+  assert.equal(initial.data.serverId, id);
+  assert.deepEqual(initial.data.whitelist, { exists: false, entries: [] });
+  assert.deepEqual(initial.data.adminlist, { exists: true, entries: ['alice', 'bob'] });
+  assert.deepEqual(initial.data.banlist, { exists: true, entries: ['griefer', 'troll'] });
+
+  const servers = await env.api('/api/servers');
+  const srv = servers.data.servers.find((s) => s.id === id);
+  assert.equal(srv.lifecycle.playerLists.available, true);
+  assert.ok(srv.lifecycle.playerLists.token);
+
+  // Reject invalid entries (control chars / empty)
+  const badList = await env.api(`/api/servers/${id}/operations/update-player-lists`, {
+    method: 'POST',
+    body: {
+      token: srv.lifecycle.playerLists.token,
+      confirm: true,
+      whitelist: ['alice\x00evil'],
+      adminlist: [],
+      banlist: [],
+    },
+  });
+  assert.equal(badList.status, 400);
+
+  // Reject when running
+  env.docker.status = 'running';
+  const whileRunning = await env.api(`/api/servers/${id}/operations/update-player-lists`, {
+    method: 'POST',
+    body: {
+      token: srv.lifecycle.playerLists.token,
+      confirm: true,
+      whitelist: ['alice'],
+      adminlist: ['alice'],
+      banlist: [],
+    },
+  });
+  assert.equal(whileRunning.status, 409);
+  env.docker.status = 'exited';
+
+  const originalSettings = await readFile(join(env.world, 'config', 'server-settings.json'), 'utf8');
+  const originalRcon = await readFile(join(env.world, 'config', 'rconpw'), 'utf8');
+
+  // Update player lists with trimming & deduplication
+  const updated = await env.api(`/api/servers/${id}/operations/update-player-lists`, {
+    method: 'POST',
+    body: {
+      token: srv.lifecycle.playerLists.token,
+      confirm: true,
+      whitelist: ['  alice  ', 'dave', 'alice'],
+      adminlist: ['bob', 'eve'],
+      banlist: ['badactor'],
+    },
+  });
+  assert.equal(updated.status, 202);
+  const op = await env.waitOperation();
+  assert.equal(op.status, 'succeeded', op.message);
+  assert.ok(op.preChangeBackupId);
+  assert.ok(op.rollbackRestoreIds.includes(op.id));
+  assert.equal(env.docker.startCalled, false);
+
+  // Verify updated lists on disk & via GET API
+  const afterRead = await env.api(`/api/servers/${id}/config/player-lists`);
+  assert.equal(afterRead.status, 200);
+  assert.deepEqual(afterRead.data.whitelist, { exists: true, entries: ['alice', 'dave'] });
+  assert.deepEqual(afterRead.data.adminlist, { exists: true, entries: ['bob', 'eve'] });
+  assert.deepEqual(afterRead.data.banlist, { exists: true, entries: ['badactor'] });
+
+  // Verify server-settings.json and rconpw preserved verbatim
+  assert.equal(await readFile(join(env.world, 'config', 'server-settings.json'), 'utf8'), originalSettings);
+  assert.equal(await readFile(join(env.world, 'config', 'rconpw'), 'utf8'), originalRcon);
+
+  // Verify protected pre-change backup exists
+  const backups = await env.api(`/api/servers/${id}/backups`);
+  assert.ok(backups.data.backups.some((b) => b.id === op.preChangeBackupId && b.protected === true));
+
+  // Verify explicit rollback restores previous player lists
+  const rbPreview = await env.api(`/api/servers/${id}/operations/${op.id}/rollback-preview`);
+  assert.equal(rbPreview.status, 200);
+  const rb = await env.api(`/api/servers/${id}/operations/rollback`, {
+    method: 'POST',
+    body: {
+      token: rbPreview.data.token,
+      previewToken: rbPreview.data.fingerprint,
+      restoreOperationId: op.id,
+      confirm: true,
+    },
+  });
+  assert.equal(rb.status, 202);
+  const rbOp = await env.waitOperation();
+  assert.equal(rbOp.status, 'succeeded', rbOp.message);
+
+  const rolledBack = await env.api(`/api/servers/${id}/config/player-lists`);
+  assert.deepEqual(rolledBack.data.whitelist, { exists: false, entries: [] });
+  assert.deepEqual(rolledBack.data.adminlist, { exists: true, entries: ['alice', 'bob'] });
+  assert.deepEqual(rolledBack.data.banlist, { exists: true, entries: ['griefer', 'troll'] });
+});
+
+test('reads credentialsStatus booleans only, updates/clears credentials with zero leakage, and supports rollback', async (t) => {
+  const env = await lab(t);
+
+  // credentialsStatus is present for server-settings.json and absent for other files
+  const current = await env.api(`/api/servers/${id}/config/current?targetFile=server-settings.json`);
+  assert.equal(current.status, 200);
+  assert.deepEqual(current.data.credentialsStatus, {
+    game_password: true,
+    username: true,
+    token: true,
+  });
+  const missingMapGen = await env.api(`/api/servers/${id}/config/current?targetFile=map-gen-settings.json`);
+  assert.equal(missingMapGen.status, 200);
+  assert.equal(Object.hasOwn(missingMapGen.data, 'credentialsStatus'), false);
+
+  const servers = await env.api('/api/servers');
+  const srv = servers.data.servers.find((s) => s.id === id);
+  assert.equal(srv.lifecycle.credentials.available, true);
+  const credToken = srv.lifecycle.credentials.token;
+
+  // Reject unknown credential keys
+  const unknownKey = await env.api(`/api/servers/${id}/operations/update-credentials`, {
+    method: 'POST',
+    body: { token: credToken, confirm: true, credentials: { rcon_password: 'nope' } },
+  });
+  assert.equal(unknownKey.status, 400);
+  assert.match(unknownKey.data.error, /Unsupported credential field/);
+
+  // Reject empty credentials update
+  const emptyUpdate = await env.api(`/api/servers/${id}/operations/update-credentials`, {
+    method: 'POST',
+    body: { token: credToken, confirm: true, credentials: {} },
+  });
+  assert.equal(emptyUpdate.status, 400);
+
+  // Reject while running
+  env.docker.status = 'running';
+  const whileRunning = await env.api(`/api/servers/${id}/operations/update-credentials`, {
+    method: 'POST',
+    body: { token: credToken, confirm: true, credentials: { game_password: 'NEW_SECRET_PW_777' } },
+  });
+  assert.equal(whileRunning.status, 409);
+  env.docker.status = 'exited';
+
+  // Update game_password and clear token while leaving username untouched
+  const NEW_SECRET = 'NEW_ULTRA_SECRET_PW_98765';
+  const updated = await env.api(`/api/servers/${id}/operations/update-credentials`, {
+    method: 'POST',
+    body: {
+      token: credToken,
+      confirm: true,
+      credentials: { game_password: NEW_SECRET, token: '' },
+    },
+  });
+  assert.equal(updated.status, 202);
+  assert.ok(!JSON.stringify(updated.data).includes(NEW_SECRET));
+  const op = await env.waitOperation();
+  assert.equal(op.status, 'succeeded', op.message);
+  assert.ok(op.preChangeBackupId);
+  assert.ok(op.rollbackRestoreIds.includes(op.id));
+  assert.ok(!JSON.stringify(op).includes(NEW_SECRET));
+  assert.ok(!JSON.stringify(op).includes('LIVE_GAME_PASSWORD'));
+  assert.ok(!JSON.stringify(op).includes('MY_FACTORIO_TOKEN'));
+
+  // Verify live server-settings.json updated only requested keys
+  const written = JSON.parse(await readFile(join(env.world, 'config', 'server-settings.json'), 'utf8'));
+  assert.equal(written.game_password, NEW_SECRET);
+  assert.equal(written.token, '');
+  assert.equal(written.username, 'secret_user');
+  assert.equal(written.name, 'Live Original Server');
+
+  // Verify credentialsStatus reflects cleared token
+  const afterStatus = await env.api(`/api/servers/${id}/config/current?targetFile=server-settings.json`);
+  assert.equal(afterStatus.status, 200);
+  assert.deepEqual(afterStatus.data.credentialsStatus, {
+    game_password: true,
+    username: true,
+    token: false,
+  });
+  assert.ok(!JSON.stringify(afterStatus.data).includes(NEW_SECRET));
+
+  // Verify zero secret leakage in operations.json and audit.jsonl
+  const journalText = await readFile(env.operationsFilePath, 'utf8');
+  assert.ok(!journalText.includes(NEW_SECRET));
+  assert.ok(!journalText.includes('LIVE_GAME_PASSWORD'));
+  assert.ok(!journalText.includes('MY_FACTORIO_TOKEN'));
+
+  const auditRes = await env.api('/api/audit?limit=50');
+  assert.equal(auditRes.status, 200);
+  const auditText = JSON.stringify(auditRes.data);
+  assert.ok(!auditText.includes(NEW_SECRET));
+  assert.ok(!auditText.includes('LIVE_GAME_PASSWORD'));
+  assert.ok(auditRes.data.entries.some((e) => e.event === 'server.operation.update-credentials'));
+
+  // Verify rollback restores original game_password and token
+  const rbPreview = await env.api(`/api/servers/${id}/operations/${op.id}/rollback-preview`);
+  assert.equal(rbPreview.status, 200);
+  const rb = await env.api(`/api/servers/${id}/operations/rollback`, {
+    method: 'POST',
+    body: {
+      token: rbPreview.data.token,
+      previewToken: rbPreview.data.fingerprint,
+      restoreOperationId: op.id,
+      confirm: true,
+    },
+  });
+  assert.equal(rb.status, 202);
+  const rbOp = await env.waitOperation();
+  assert.equal(rbOp.status, 'succeeded', rbOp.message);
+
+  const restored = JSON.parse(await readFile(join(env.world, 'config', 'server-settings.json'), 'utf8'));
+  assert.equal(restored.game_password, 'LIVE_GAME_PASSWORD');
+  assert.equal(restored.token, 'MY_FACTORIO_TOKEN');
+  assert.equal(restored.username, 'secret_user');
+});

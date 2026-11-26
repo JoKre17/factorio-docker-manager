@@ -248,14 +248,60 @@
         <label>Template: <select id="cfg-template"></select></label>
       </div>
       <div>
+        <p><em>Enter ONLY the fields you want to override — everything else comes from the selected template (live secrets are preserved automatically).</em></p>
+        <button id="cfg-insert-example" type="button">Insert example overrides</button><br>
         <label>Per-server JSON overrides:<br><textarea id="cfg-overrides" rows="6" cols="80">{}</textarea></label>
       </div>
       <button id="cfg-save-overrides" type="button">Save overrides (does not apply)</button>
       <button id="cfg-preview" type="button">Preview redacted changes</button>
       <button id="cfg-apply" type="button" disabled>Apply configuration (with backup)</button>
-      <button id="cfg-close" type="button">Close</button>
       <p id="cfg-status" role="status" aria-live="polite"></p>
       <pre id="cfg-diff"></pre>
+      <hr>
+      <h3>Server credentials (write-only)</h3>
+      <p>Update <code>game_password</code>, <code>username</code>, or <code>token</code> in <code>server-settings.json</code> without exposing current secret values. Requires a stopped server and creates a protected backup with rollback.</p>
+      <p>
+        Game password: <strong id="cfg-cred-game-password-status">unknown</strong> |
+        Factorio.com username: <strong id="cfg-cred-username-status">unknown</strong> |
+        Factorio.com token: <strong id="cfg-cred-token-status">unknown</strong>
+      </p>
+      <div>
+        <label>Game password: <input id="cfg-cred-game-password" type="password" autocomplete="new-password" placeholder="Leave blank to keep current"></label>
+        <label><input id="cfg-cred-game-password-clear" type="checkbox"> Clear</label>
+      </div>
+      <div>
+        <label>Factorio.com username: <input id="cfg-cred-username" type="text" autocomplete="off" placeholder="Leave blank to keep current"></label>
+        <label><input id="cfg-cred-username-clear" type="checkbox"> Clear</label>
+      </div>
+      <div>
+        <label>Factorio.com token: <input id="cfg-cred-token" type="password" autocomplete="new-password" placeholder="Leave blank to keep current"></label>
+        <label><input id="cfg-cred-token-clear" type="checkbox"> Clear</label>
+      </div>
+      <button id="cfg-save-credentials" type="button">Save credentials (with backup)</button>
+      <p id="cfg-cred-status" role="status" aria-live="polite"></p>
+      <hr>
+      <h3>Player lists</h3>
+      <p>Edit <code>server-whitelist.json</code>, <code>server-adminlist.json</code>, and <code>server-banlist.json</code> directly. Requires a stopped server and creates a protected backup with rollback.</p>
+      <div>
+        <label>Whitelist (<code>server-whitelist.json</code>) — One Factorio username per line (no JSON needed):<br>
+          <textarea id="cfg-pl-whitelist" rows="4" cols="40" placeholder="alice&#10;bob"></textarea>
+        </label>
+      </div>
+      <div>
+        <label>Admins (<code>server-adminlist.json</code>) — One Factorio username per line (no JSON needed):<br>
+          <textarea id="cfg-pl-adminlist" rows="4" cols="40" placeholder="alice&#10;bob"></textarea>
+        </label>
+      </div>
+      <div>
+        <label>Banlist (<code>server-banlist.json</code>) — One Factorio username per line (no JSON needed):<br>
+          <textarea id="cfg-pl-banlist" rows="4" cols="40" placeholder="alice&#10;bob"></textarea>
+        </label>
+      </div>
+      <button id="cfg-save-player-lists" type="button">Save player lists (with backup)</button>
+      <button id="cfg-refresh-player-lists" type="button">Refresh player lists</button>
+      <p id="cfg-pl-status" role="status" aria-live="polite"></p>
+      <hr>
+      <button id="cfg-close" type="button">Close</button>
     </section>
     <section id="audit-panel" hidden>
       <h2>Audit log</h2>
@@ -1242,7 +1288,9 @@
     const actionText = {
       start: 'Start', stop: 'Stop gracefully', restart: 'Restart', backup: 'Create offline backup',
       restore: 'Restore backup', rollback: 'Roll back restore', select: 'Activate uploaded save',
-      generate: 'Generate world', 'apply-config': 'Apply configuration', 'prune-backups': 'Prune expired backups',
+      generate: 'Generate world', 'apply-config': 'Apply configuration',
+      'update-player-lists': 'Update player lists', 'update-credentials': 'Update server credentials',
+      'prune-backups': 'Prune expired backups',
     };
 
     async function lifecycleRequest(server, action, body) {
@@ -1442,6 +1490,7 @@
         for (const server of data.servers) {
           if (selectedSaveServer && server.id === selectedSaveServer.id) selectedSaveServer = server;
           if (selectedBackupServer && server.id === selectedBackupServer.id) selectedBackupServer = server;
+          if (selectedConfigServer && server.id === selectedConfigServer.id) selectedConfigServer = server;
           const row = table.insertRow();
           cell(row, `${server.name} (${server.id.slice(0, 12)})`);
           registrationCell(row, server);
@@ -1514,10 +1563,101 @@
     const cfgStatus = document.getElementById('cfg-status');
     const cfgDiff = document.getElementById('cfg-diff');
     const cfgApplyButton = document.getElementById('cfg-apply');
+    const cfgCredGamePasswordStatus = document.getElementById('cfg-cred-game-password-status');
+    const cfgCredUsernameStatus = document.getElementById('cfg-cred-username-status');
+    const cfgCredTokenStatus = document.getElementById('cfg-cred-token-status');
+    const cfgCredGamePassword = document.getElementById('cfg-cred-game-password');
+    const cfgCredGamePasswordClear = document.getElementById('cfg-cred-game-password-clear');
+    const cfgCredUsername = document.getElementById('cfg-cred-username');
+    const cfgCredUsernameClear = document.getElementById('cfg-cred-username-clear');
+    const cfgCredToken = document.getElementById('cfg-cred-token');
+    const cfgCredTokenClear = document.getElementById('cfg-cred-token-clear');
+    const cfgCredStatus = document.getElementById('cfg-cred-status');
+    const cfgPlWhitelist = document.getElementById('cfg-pl-whitelist');
+    const cfgPlAdminlist = document.getElementById('cfg-pl-adminlist');
+    const cfgPlBanlist = document.getElementById('cfg-pl-banlist');
+    const cfgPlStatus = document.getElementById('cfg-pl-status');
     let cachedTemplates = [];
     let selectedConfigServer = null;
     let savedServerOverrides = {};
     let currentConfigPreview = null;
+
+    function updateCredentialsBadges(statusObj) {
+      if (!statusObj) {
+        cfgCredGamePasswordStatus.textContent = 'not set';
+        cfgCredUsernameStatus.textContent = 'not set';
+        cfgCredTokenStatus.textContent = 'not set';
+        return;
+      }
+      cfgCredGamePasswordStatus.textContent = statusObj.game_password ? 'set' : 'not set';
+      cfgCredUsernameStatus.textContent = statusObj.username ? 'set' : 'not set';
+      cfgCredTokenStatus.textContent = statusObj.token ? 'set' : 'not set';
+    }
+
+    function clearCredentialInputs() {
+      cfgCredGamePassword.value = '';
+      cfgCredGamePasswordClear.checked = false;
+      cfgCredUsername.value = '';
+      cfgCredUsernameClear.checked = false;
+      cfgCredToken.value = '';
+      cfgCredTokenClear.checked = false;
+    }
+
+    function exampleOverridesFor(targetFile) {
+      if (targetFile === 'map-gen-settings.json') {
+        return { peaceful_mode: false, starting_area: 1.5 };
+      }
+      if (targetFile === 'map-settings.json') {
+        return { pollution: { enabled: true } };
+      }
+      return {
+        name: 'My Factorio Server',
+        description: 'Co-op factory',
+        max_players: 16,
+        visibility: { public: true, lan: true },
+        require_user_verification: true,
+      };
+    }
+
+    async function loadCredentialsStatus() {
+      if (!selectedConfigServer) return;
+      try {
+        const res = await apiFetch(
+          `/api/servers/${selectedConfigServer.id}/config/current?targetFile=server-settings.json`,
+          { cache: 'no-store' },
+        );
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        updateCredentialsBadges(data.exists ? data.credentialsStatus : null);
+      } catch {
+        cfgCredGamePasswordStatus.textContent = 'unknown';
+        cfgCredUsernameStatus.textContent = 'unknown';
+        cfgCredTokenStatus.textContent = 'unknown';
+      }
+    }
+
+    async function loadPlayerLists() {
+      if (!selectedConfigServer) return;
+      cfgPlStatus.className = '';
+      cfgPlStatus.textContent = 'Loading player lists...';
+      try {
+        const res = await apiFetch(`/api/servers/${selectedConfigServer.id}/config/player-lists`, { cache: 'no-store' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        cfgPlWhitelist.value = (data.whitelist?.entries || []).join('\n');
+        cfgPlAdminlist.value = (data.adminlist?.entries || []).join('\n');
+        cfgPlBanlist.value = (data.banlist?.entries || []).join('\n');
+        cfgPlStatus.className = '';
+        cfgPlStatus.textContent = `Loaded player lists (whitelist: ${data.whitelist?.entries?.length ?? 0}, admins: ${data.adminlist?.entries?.length ?? 0}, banlist: ${data.banlist?.entries?.length ?? 0}).`;
+      } catch (error) {
+        cfgPlStatus.className = 'error';
+        cfgPlStatus.textContent = `Unable to load player lists: ${error.message}`;
+      }
+    }
+
+    function parsePlayerListLines(text) {
+      return text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+    }
 
     async function loadTemplates() {
       tplStatus.className = '';
@@ -1624,7 +1764,11 @@
           cfgCurrentStatus.textContent = `${targetFile} does not exist yet on this server.`;
           cfgCurrentOutput.textContent = '';
           cfgImportCurrentButton.disabled = true;
+          if (targetFile === 'server-settings.json') updateCredentialsBadges(null);
           return;
+        }
+        if (targetFile === 'server-settings.json') {
+          updateCredentialsBadges(data.credentialsStatus ?? null);
         }
         const secretNote = data.redactedSecretFields?.length
           ? ` Redacted secret fields: ${data.redactedSecretFields.join(', ')}.`
@@ -1646,9 +1790,14 @@
       cfgDiff.textContent = '';
       cfgStatus.className = '';
       cfgStatus.textContent = 'Loading templates and saved overrides...';
+      cfgCredStatus.className = '';
+      cfgCredStatus.textContent = '';
+      clearCredentialInputs();
       configTitle.textContent = `Configuration: ${server.name} (${server.id.slice(0, 12)}) — Factorio ${server.version ?? 'unknown'}`;
       configPanel.hidden = false;
-      await Promise.all([loadTemplates(), loadCurrentConfig()]);
+      const tasks = [loadTemplates(), loadCurrentConfig(), loadPlayerLists()];
+      if (cfgTargetFile.value !== 'server-settings.json') tasks.push(loadCredentialsStatus());
+      await Promise.all(tasks);
       try {
         const res = await apiFetch(`/api/servers/${server.id}/config/overrides`, { cache: 'no-store' });
         const data = await res.json();
@@ -1721,12 +1870,92 @@
       currentConfigPreview = null;
       cfgApplyButton.disabled = true;
     });
+    document.getElementById('cfg-insert-example').addEventListener('click', () => {
+      const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value) ?? null;
+      const targetFile = selected ? selected.targetFile : cfgTargetFile.value;
+      cfgOverridesInput.value = JSON.stringify(exampleOverridesFor(targetFile), null, 2);
+      currentConfigPreview = null;
+      cfgApplyButton.disabled = true;
+      cfgDiff.textContent = '';
+      cfgStatus.className = '';
+      cfgStatus.textContent = `Inserted example overrides for ${targetFile}. Edit values as needed, then preview changes.`;
+    });
+
+    document.getElementById('cfg-save-credentials').addEventListener('click', async () => {
+      if (!selectedConfigServer) return;
+      const credentials = {};
+      if (cfgCredGamePasswordClear.checked) credentials.game_password = '';
+      else if (cfgCredGamePassword.value.length > 0) credentials.game_password = cfgCredGamePassword.value;
+      if (cfgCredUsernameClear.checked) credentials.username = '';
+      else if (cfgCredUsername.value.length > 0) credentials.username = cfgCredUsername.value;
+      if (cfgCredTokenClear.checked) credentials.token = '';
+      else if (cfgCredToken.value.length > 0) credentials.token = cfgCredToken.value;
+
+      const fields = Object.keys(credentials);
+      if (fields.length === 0) {
+        cfgCredStatus.className = 'error';
+        cfgCredStatus.textContent = 'Enter a new value or check Clear for at least one credential field.';
+        return;
+      }
+      const entry = selectedConfigServer.lifecycle?.credentials;
+      if (!entry?.available) {
+        cfgCredStatus.className = 'error';
+        cfgCredStatus.textContent = entry?.reason || 'Server must be stopped and verified before updating credentials.';
+        return;
+      }
+      if (!confirm(`Update credentials (${fields.join(', ')}) in server-settings.json on ${selectedConfigServer.name}?\n\nA protected pre-change backup and explicit rollback path will be created. The server remains stopped.`)) {
+        return;
+      }
+      clearCredentialInputs();
+      cfgCredStatus.className = '';
+      cfgCredStatus.textContent = `Updating credentials (${fields.join(', ')})...`;
+      await lifecycleRequest(selectedConfigServer, 'update-credentials', {
+        token: entry.token,
+        confirm: true,
+        credentials,
+      });
+      await loadCredentialsStatus();
+      if (cfgTargetFile.value === 'server-settings.json') await loadCurrentConfig();
+      cfgCredStatus.className = '';
+      cfgCredStatus.textContent = `Credential update requested (${fields.join(', ')}). Refresh status once the operation finishes.`;
+    });
+
+    document.getElementById('cfg-refresh-player-lists').addEventListener('click', loadPlayerLists);
+    document.getElementById('cfg-save-player-lists').addEventListener('click', async () => {
+      if (!selectedConfigServer) return;
+      const entry = selectedConfigServer.lifecycle?.playerLists;
+      if (!entry?.available) {
+        cfgPlStatus.className = 'error';
+        cfgPlStatus.textContent = entry?.reason || 'Server must be stopped and verified before updating player lists.';
+        return;
+      }
+      const whitelist = parsePlayerListLines(cfgPlWhitelist.value);
+      const adminlist = parsePlayerListLines(cfgPlAdminlist.value);
+      const banlist = parsePlayerListLines(cfgPlBanlist.value);
+      if (!confirm(`Save player lists on ${selectedConfigServer.name}?\n\nWhitelist: ${whitelist.length} user(s)\nAdmins: ${adminlist.length} user(s)\nBanlist: ${banlist.length} user(s)\n\nA protected pre-change backup and explicit rollback path will be created. The server remains stopped.`)) {
+        return;
+      }
+      cfgPlStatus.className = '';
+      cfgPlStatus.textContent = 'Saving player lists...';
+      await lifecycleRequest(selectedConfigServer, 'update-player-lists', {
+        token: entry.token,
+        confirm: true,
+        whitelist,
+        adminlist,
+        banlist,
+      });
+      await loadPlayerLists();
+    });
+
     document.getElementById('cfg-close').addEventListener('click', () => {
       selectedConfigServer = null;
       currentConfigPreview = null;
       cfgApplyButton.disabled = true;
       cfgDiff.textContent = '';
       cfgStatus.textContent = '';
+      cfgCredStatus.textContent = '';
+      cfgPlStatus.textContent = '';
+      clearCredentialInputs();
       configPanel.hidden = true;
     });
 
