@@ -1601,10 +1601,13 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         savedServerOverrides = data.overrides || {};
-        const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value);
-        const saved = selected ? savedServerOverrides[selected.targetFile] : null;
-        cfgOverridesInput.value = JSON.stringify(saved?.templateId === selected?.id ? saved.overrides : {}, null, 2);
-        cfgStatus.textContent = 'Ready. Preview redacted changes before applying.';
+        const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value) ?? null;
+        const saved = selected ? (savedServerOverrides[selected.targetFile] ?? null) : null;
+        cfgOverridesInput.value = JSON.stringify(saved && selected && saved.templateId === selected.id ? saved.overrides : {}, null, 2);
+        cfgStatus.className = '';
+        cfgStatus.textContent = selected
+          ? 'Ready. Preview redacted changes before applying.'
+          : 'No configuration templates imported yet. Import a complete Factorio JSON template (server-settings.json, map-gen-settings.json, or map-settings.json) in the "Configuration templates" panel first.';
       } catch (error) {
         cfgStatus.className = 'error';
         cfgStatus.textContent = `Unable to load overrides: ${error.message}`;
@@ -1615,9 +1618,9 @@
       currentConfigPreview = null;
       cfgApplyButton.disabled = true;
       cfgDiff.textContent = '';
-      const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value);
-      const saved = selected ? savedServerOverrides[selected.targetFile] : null;
-      cfgOverridesInput.value = JSON.stringify(saved?.templateId === selected?.id ? saved.overrides : {}, null, 2);
+      const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value) ?? null;
+      const saved = selected ? (savedServerOverrides[selected.targetFile] ?? null) : null;
+      cfgOverridesInput.value = JSON.stringify(saved && selected && saved.templateId === selected.id ? saved.overrides : {}, null, 2);
     });
     cfgOverridesInput.addEventListener('input', () => {
       currentConfigPreview = null;
