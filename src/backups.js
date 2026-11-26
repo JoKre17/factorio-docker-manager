@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { mkdir, open, opendir, rename, rmdir, statfs, unlink, utimes } from 'node:fs/promises';
 import { descriptorPath, mountId, openSaveMetadataDescriptor } from './saves.js';
 import { UploadError, validUploadName, validateUploadZip } from './uploads.js';
-import { renderConfigWithPreservedSecrets, supportedConfigFiles, validateOverrides } from './config-templates.js';
+import { redactSecrets, renderConfigWithPreservedSecrets, stripAllSecrets, supportedConfigFiles, validateOverrides } from './config-templates.js';
 
 const MiB = 1024 * 1024;
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
@@ -1883,6 +1883,55 @@ export class BackupStore {
     } catch (error) {
       await closeAll(handles);
       throw error;
+    }
+  }
+
+  async readLiveConfig({ view, child, targetFile }) {
+    if (!supportedConfigFiles.includes(targetFile)) {
+      throw fail(`Unsupported target config file "${targetFile}".`);
+    }
+    const root = await openDir(null, view);
+    const handles = [root];
+    try {
+      const rootStat = await root.stat();
+      if (rootStat.uid !== process.geteuid() || (rootStat.mode & 0o077)) {
+        throw fail('The dedicated data view permissions changed; configuration read was blocked.');
+      }
+      const mount = await mountId(root);
+      const data = await openDir(root, child, { mount });
+      handles.push(data);
+      if ((await data.stat()).uid !== process.geteuid()) {
+        throw fail('The server data directory ownership changed; configuration read was blocked.');
+      }
+      const configDir = await openDir(data, 'config', { mount });
+      handles.push(configDir);
+      const liveConfigScan = await scan(configDir, 'live configuration', this.#limits.maxConfigFiles, mount);
+      if (liveConfigScan.entries.some((entry) => entry.size > this.#limits.smallFileBytes)) {
+        throw fail('A live configuration file exceeds the safe size limit; configuration read was blocked.');
+      }
+      const targetEntry = liveConfigScan.entries.find((entry) => entry.name === targetFile) ?? null;
+      if (!targetEntry) {
+        return { exists: false, content: null, redactedContent: null, redactedSecretFields: [], sha256: null };
+      }
+      if (targetEntry.size > 256 * 1024) {
+        throw fail(`The live ${targetFile} exceeds the 256 KiB JSON config limit; configuration read was blocked.`);
+      }
+      const read = await copyFile(configDir, targetEntry, null, true, this.#hooks);
+      let liveConfig;
+      try {
+        liveConfig = JSON.parse(read.content.toString('utf8'));
+      } catch {
+        throw fail(`The live ${targetFile} is not valid JSON; configuration read was blocked.`);
+      }
+      if (!liveConfig || typeof liveConfig !== 'object' || Array.isArray(liveConfig)) {
+        throw fail(`The live ${targetFile} is not a JSON object; configuration read was blocked.`);
+      }
+      const { cleaned, stripped } = stripAllSecrets(liveConfig);
+      stripped.sort();
+      const redactedContent = redactSecrets(liveConfig);
+      return { exists: true, content: cleaned, redactedContent, redactedSecretFields: stripped, sha256: read.sha256 };
+    } finally {
+      await closeAll(handles);
     }
   }
 

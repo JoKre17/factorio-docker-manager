@@ -393,6 +393,7 @@ export function classifyAuditEvent(method, pathname) {
   if (/^\/api\/servers\/[a-f0-9]{64}\/uploads$/.test(pathname)) return 'server.upload';
   if (/^\/api\/servers\/[a-f0-9]{64}\/selection-review$/.test(pathname)) return 'server.selection_review';
   if (/^\/api\/servers\/[a-f0-9]{64}\/config\/overrides$/.test(pathname)) return 'server.config_overrides';
+  if (/^\/api\/servers\/[a-f0-9]{64}\/config\/import-template$/.test(pathname)) return 'server.config.import_template';
   if (/^\/api\/servers\/[a-f0-9]{64}\/config\/preview$/.test(pathname)) return 'server.config_preview';
   if (/^\/api\/servers\/[a-f0-9]{64}\/retention$/.test(pathname)) return 'server.retention_policy';
   if (/^\/api\/servers\/[a-f0-9]{64}\/backups\/retention-preview$/.test(pathname)) return 'server.retention_preview';

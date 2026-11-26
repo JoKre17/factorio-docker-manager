@@ -3,7 +3,7 @@ import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { controlContainer } from './docker.js';
 import { BackupError, newBackupId, rollbackSnapshotSymbol } from './backups.js';
-import { assertVersionCompatible, ConfigTemplateError, validateOverrides } from './config-templates.js';
+import { assertVersionCompatible, ConfigTemplateError, supportedConfigFiles, validateOverrides } from './config-templates.js';
 import { evaluateRetention, RetentionError, validateRetentionPolicy } from './retention.js';
 import { controlToken, dataDirectoryFor, hostDataRootFor } from './safety.js';
 import { generateIsolatedWorld, validateWorldGenRequest, WorldGenError, worldGenLimits } from './worldgen.js';
@@ -600,6 +600,70 @@ export class LifecycleController {
       ...context.preview,
       token: restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
         'prune-backups', id, context.preview.fingerprint),
+    };
+  }
+
+  async readCurrentConfig(id, targetFile = 'server-settings.json') {
+    if (typeof targetFile !== 'string' || !supportedConfigFiles.includes(targetFile)) {
+      throw new ConfigTemplateError(
+        `Unsupported target config file "${targetFile}". Supported files: ${supportedConfigFiles.join(', ')}.`,
+        400,
+      );
+    }
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) {
+      throw new OperationError('The adopted container is missing.', 404);
+    }
+    if (evaluation.ownership.status !== 'verified' || evaluation.ownership.conflicts.length || evaluation.drift.length) {
+      throw new OperationError('Reading live configuration requires verified ownership and an undrifted container.', 409);
+    }
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !location) {
+      throw new OperationError('The verified server data mapping is unavailable.', 409);
+    }
+    const live = await this.#backups.readLiveConfig({
+      view: location.view,
+      child: location.child,
+      targetFile,
+    });
+    return {
+      serverId: id,
+      serverName: evaluation.server.name,
+      factorioVersion: evaluation.server.version,
+      imageId: evaluation.server.imageId,
+      targetFile,
+      ...live,
+    };
+  }
+
+  async importTemplateFromServer(id, body = {}) {
+    if (!this.#configTemplates) {
+      throw new ConfigTemplateError('Configuration template store is unavailable.', 503);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.targetFile !== 'string') {
+      throw new ConfigTemplateError('A valid targetFile is required to import a template from the server.', 400);
+    }
+    const current = await this.readCurrentConfig(id, body.targetFile);
+    if (!current.exists) {
+      throw new ConfigTemplateError(`The server does not currently have ${body.targetFile} in /factorio/config.`, 404);
+    }
+    if (!current.factorioVersion) {
+      throw new ConfigTemplateError('The server Factorio version is unknown; cannot create a version-checked template.', 409);
+    }
+    const rawName = typeof body.name === 'string' && body.name.trim()
+      ? body.name.trim()
+      : `${current.serverName} ${body.targetFile}`;
+    const templateName = rawName.slice(0, 80);
+    const template = await this.#configTemplates.importTemplate({
+      name: templateName,
+      targetFile: body.targetFile,
+      factorioVersion: current.factorioVersion,
+      imageId: body.pinImageId ? current.imageId : null,
+      content: current.content,
+    });
+    return {
+      template,
+      strippedSecretFields: current.redactedSecretFields,
     };
   }
 

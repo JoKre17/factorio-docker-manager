@@ -801,3 +801,75 @@ test('supports map-gen-settings.json and map-settings.json creation when absent 
   const serverSettings = JSON.parse(await readFile(join(env.world, 'config', 'server-settings.json'), 'utf8'));
   assert.equal(serverSettings.game_password, 'LIVE_GAME_PASSWORD');
 });
+
+test('reads live config with secrets redacted and imports it as a template for override application', async (t) => {
+  const env = await lab(t);
+  await writeFile(
+    join(env.world, 'config', 'map-settings.json'),
+    `${JSON.stringify(completeMapSettings(), null, 2)}\n`,
+  );
+
+  // Reading live server-settings.json redacts secrets and never leaks live credentials.
+  const current = await env.api(`/api/servers/${id}/config/current?targetFile=server-settings.json`);
+  assert.equal(current.status, 200);
+  assert.equal(current.data.exists, true);
+  assert.equal(current.data.redactedContent.name, 'Live Original Server');
+  assert.equal(current.data.redactedContent.game_password, '[REDACTED]');
+  assert.equal(current.data.redactedContent.token, '[REDACTED]');
+  assert.equal(Object.hasOwn(current.data.content, 'game_password'), false);
+  assert.ok(current.data.redactedSecretFields.includes('game_password'));
+  const serializedCurrent = JSON.stringify(current.data);
+  assert.doesNotMatch(serializedCurrent, /LIVE_GAME_PASSWORD|SUPER_SECRET_PASSWORD|MY_FACTORIO_TOKEN/);
+
+  // Absent map-gen-settings.json reports exists: false cleanly.
+  const missing = await env.api(`/api/servers/${id}/config/current?targetFile=map-gen-settings.json`);
+  assert.equal(missing.status, 200);
+  assert.equal(missing.data.exists, false);
+
+  // Import live server-settings.json and map-settings.json directly as templates.
+  const importedServer = await env.api(`/api/servers/${id}/config/import-template`, {
+    method: 'POST',
+    body: { targetFile: 'server-settings.json' },
+  });
+  assert.equal(importedServer.status, 201);
+  assert.equal(importedServer.data.template.targetFile, 'server-settings.json');
+  assert.equal(importedServer.data.template.factorioVersion, '2.1.24');
+  assert.ok(importedServer.data.strippedSecretFields.includes('game_password'));
+  assert.doesNotMatch(JSON.stringify(importedServer.data), /LIVE_GAME_PASSWORD|SUPER_SECRET_PASSWORD|MY_FACTORIO_TOKEN/);
+
+  const importedMap = await env.api(`/api/servers/${id}/config/import-template`, {
+    method: 'POST',
+    body: { targetFile: 'map-settings.json', name: 'Live Map Settings' },
+  });
+  assert.equal(importedMap.status, 201);
+  assert.equal(importedMap.data.template.name, 'Live Map Settings');
+
+  // Apply overrides using the imported server-settings template and confirm live secrets remain intact.
+  const overrides = { name: 'Edited via UI', max_players: 20 };
+  const preview = await env.api(`/api/servers/${id}/config/preview`, {
+    method: 'POST',
+    body: { templateId: importedServer.data.template.id, overrides },
+  });
+  assert.equal(preview.status, 200);
+  assert.ok(preview.data.changes.some((c) => c.path === 'name' && c.after === 'Edited via UI'));
+
+  const applied = await env.api(`/api/servers/${id}/operations/apply-config`, {
+    method: 'POST',
+    body: {
+      token: preview.data.token,
+      previewToken: preview.data.fingerprint,
+      templateId: importedServer.data.template.id,
+      overrides,
+      confirm: true,
+    },
+  });
+  assert.equal(applied.status, 202);
+  const op = await env.waitOperation();
+  assert.equal(op.status, 'succeeded', op.message);
+
+  const written = JSON.parse(await readFile(join(env.world, 'config', 'server-settings.json'), 'utf8'));
+  assert.equal(written.name, 'Edited via UI');
+  assert.equal(written.max_players, 20);
+  assert.equal(written.game_password, 'LIVE_GAME_PASSWORD');
+  assert.equal(written.token, 'MY_FACTORIO_TOKEN');
+});

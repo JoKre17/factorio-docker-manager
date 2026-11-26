@@ -1064,6 +1064,66 @@ export function createApp({
       return;
     }
 
+    const configCurrent = /^\/api\/servers\/([a-f0-9]{64})\/config\/current$/.exec(pathname);
+    if (configCurrent) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        const targetFile = new URL(rawUrl, 'http://localhost').searchParams.get('targetFile') || 'server-settings.json';
+        json(response, 200, await lifecycle.readCurrentConfig(configCurrent[1], targetFile));
+      } catch (error) {
+        const known = error instanceof OperationError || error instanceof BackupError || error instanceof ConfigTemplateError;
+        if (!known) console.error('Live config read failed:', error.message);
+        json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Live configuration could not be read.',
+        });
+      }
+      return;
+    }
+
+    const configImportTemplate = /^\/api\/servers\/([a-f0-9]{64})\/config\/import-template$/.exec(pathname);
+    if (configImportTemplate) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        const origin = request.headers.origin;
+        if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+          throw new ConfigTemplateError('Cross-origin template import requests are not accepted.', 403);
+        }
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new ConfigTemplateError('Template import requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 16 * 1024) throw new ConfigTemplateError('Template import request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ConfigTemplateError('Template import requires a JSON object body.', 400);
+        }
+        json(response, 201, await lifecycle.importTemplateFromServer(configImportTemplate[1], body));
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof OperationError || error instanceof BackupError || error instanceof ConfigTemplateError;
+        if (!known) console.error('Live template import failed:', error.message);
+        if (!response.destroyed) json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Template could not be imported from live configuration.',
+        }, headers);
+      }
+      return;
+    }
+
     const configPreview = /^\/api\/servers\/([a-f0-9]{64})\/config\/preview$/.exec(request.url ?? '');
     if (configPreview) {
       if (request.method !== 'POST') {

@@ -109,6 +109,26 @@ function stripSecretsFromTemplate(value, prefix = '', placeholders = []) {
   return value;
 }
 
+export function stripAllSecrets(value, prefix = '', stripped = []) {
+  if (Array.isArray(value)) {
+    const cleaned = value.map((item, index) => stripAllSecrets(item, `${prefix}[${index}]`, stripped).cleaned);
+    return { cleaned, stripped };
+  }
+  if (isPlainObject(value)) {
+    const cleaned = {};
+    for (const [key, child] of Object.entries(value)) {
+      const path = prefix ? `${prefix}.${key}` : key;
+      if (isSecretKey(key)) {
+        stripped.push(path);
+      } else {
+        cleaned[key] = stripAllSecrets(child, path, stripped).cleaned;
+      }
+    }
+    return { cleaned, stripped };
+  }
+  return { cleaned: value, stripped };
+}
+
 function validateJsonObject(value, label, maxBytes) {
   if (!isPlainObject(value)) {
     throw new ConfigTemplateError(`${label} must be a JSON object.`, 400);

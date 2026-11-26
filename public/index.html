@@ -227,7 +227,23 @@
     </section>
     <section id="config-panel" hidden>
       <h2 id="config-title"></h2>
-      <p>Select a version-compatible template and specify per-server JSON overrides. Secret fields cannot be edited here; existing live secrets, <code>server-id.json</code>, <code>rconpw</code>, and player lists are preserved untouched. Applying requires a stopped server, creates a protected pre-change backup, and keeps the server stopped.</p>
+      <p>Inspect the server's current configuration file (with secrets redacted), import it as a reusable template in one click, or pick an existing template and enter per-server JSON overrides. Existing live secrets, <code>server-id.json</code>, <code>rconpw</code>, and player lists are preserved untouched. Applying requires a stopped server, creates a protected pre-change backup, and keeps the server stopped.</p>
+      <div>
+        <label>Config file:
+          <select id="cfg-target-file">
+            <option value="server-settings.json">server-settings.json</option>
+            <option value="map-gen-settings.json">map-gen-settings.json</option>
+            <option value="map-settings.json">map-settings.json</option>
+          </select>
+        </label>
+        <button id="cfg-load-current" type="button">Refresh current file</button>
+        <button id="cfg-import-current" type="button">Import current file as template</button>
+      </div>
+      <details open>
+        <summary>Current server file (secrets redacted)</summary>
+        <p id="cfg-current-status" role="status" aria-live="polite"></p>
+        <pre id="cfg-current" style="max-height: 240px; overflow: auto;"></pre>
+      </details>
       <div>
         <label>Template: <select id="cfg-template"></select></label>
       </div>
@@ -1489,6 +1505,10 @@
     const tplList = document.getElementById('tpl-list');
     const configPanel = document.getElementById('config-panel');
     const configTitle = document.getElementById('config-title');
+    const cfgTargetFile = document.getElementById('cfg-target-file');
+    const cfgImportCurrentButton = document.getElementById('cfg-import-current');
+    const cfgCurrentStatus = document.getElementById('cfg-current-status');
+    const cfgCurrentOutput = document.getElementById('cfg-current');
     const cfgTemplateSelect = document.getElementById('cfg-template');
     const cfgOverridesInput = document.getElementById('cfg-overrides');
     const cfgStatus = document.getElementById('cfg-status');
@@ -1586,6 +1606,39 @@
       }
     });
 
+    async function loadCurrentConfig() {
+      if (!selectedConfigServer) return;
+      const targetFile = cfgTargetFile.value;
+      cfgCurrentStatus.className = '';
+      cfgCurrentStatus.textContent = `Loading ${targetFile} from server...`;
+      cfgCurrentOutput.textContent = '';
+      cfgImportCurrentButton.disabled = true;
+      try {
+        const res = await apiFetch(
+          `/api/servers/${selectedConfigServer.id}/config/current?targetFile=${encodeURIComponent(targetFile)}`,
+          { cache: 'no-store' },
+        );
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (!data.exists) {
+          cfgCurrentStatus.textContent = `${targetFile} does not exist yet on this server.`;
+          cfgCurrentOutput.textContent = '';
+          cfgImportCurrentButton.disabled = true;
+          return;
+        }
+        const secretNote = data.redactedSecretFields?.length
+          ? ` Redacted secret fields: ${data.redactedSecretFields.join(', ')}.`
+          : '';
+        cfgCurrentStatus.textContent = `Loaded ${targetFile} (sha256 ${data.sha256.slice(0, 12)}).${secretNote}`;
+        cfgCurrentOutput.textContent = JSON.stringify(data.redactedContent, null, 2);
+        cfgImportCurrentButton.disabled = false;
+      } catch (error) {
+        cfgCurrentStatus.className = 'error';
+        cfgCurrentStatus.textContent = `Unable to load ${targetFile}: ${error.message}`;
+        cfgImportCurrentButton.disabled = true;
+      }
+    }
+
     async function showConfig(server) {
       selectedConfigServer = server;
       currentConfigPreview = null;
@@ -1595,7 +1648,7 @@
       cfgStatus.textContent = 'Loading templates and saved overrides...';
       configTitle.textContent = `Configuration: ${server.name} (${server.id.slice(0, 12)}) — Factorio ${server.version ?? 'unknown'}`;
       configPanel.hidden = false;
-      await loadTemplates();
+      await Promise.all([loadTemplates(), loadCurrentConfig()]);
       try {
         const res = await apiFetch(`/api/servers/${server.id}/config/overrides`, { cache: 'no-store' });
         const data = await res.json();
@@ -1607,12 +1660,50 @@
         cfgStatus.className = '';
         cfgStatus.textContent = selected
           ? 'Ready. Preview redacted changes before applying.'
-          : 'No configuration templates imported yet. Import a complete Factorio JSON template (server-settings.json, map-gen-settings.json, or map-settings.json) in the "Configuration templates" panel first.';
+          : 'No configuration templates imported yet. Click "Import current file as template" above or import one in "Configuration templates".';
       } catch (error) {
         cfgStatus.className = 'error';
         cfgStatus.textContent = `Unable to load overrides: ${error.message}`;
       }
     }
+
+    cfgTargetFile.addEventListener('change', () => {
+      loadCurrentConfig();
+    });
+    document.getElementById('cfg-load-current').addEventListener('click', loadCurrentConfig);
+    cfgImportCurrentButton.addEventListener('click', async () => {
+      if (!selectedConfigServer) return;
+      const targetFile = cfgTargetFile.value;
+      cfgStatus.className = '';
+      cfgStatus.textContent = `Importing ${targetFile} as a template...`;
+      try {
+        const res = await apiFetch(`/api/servers/${selectedConfigServer.id}/config/import-template`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetFile }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        await loadTemplates();
+        if (data.template?.id && cachedTemplates.some((t) => t.id === data.template.id)) {
+          cfgTemplateSelect.value = data.template.id;
+        }
+        currentConfigPreview = null;
+        cfgApplyButton.disabled = true;
+        cfgDiff.textContent = '';
+        const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value) ?? null;
+        const saved = selected ? (savedServerOverrides[selected.targetFile] ?? null) : null;
+        cfgOverridesInput.value = JSON.stringify(saved && selected && saved.templateId === selected.id ? saved.overrides : {}, null, 2);
+        const stripped = data.strippedSecretFields?.length
+          ? ` Stripped secret fields (${data.strippedSecretFields.join(', ')}) so live secrets stay untouched.`
+          : '';
+        cfgStatus.className = '';
+        cfgStatus.textContent = `Imported template "${data.template.name}".${stripped} Enter JSON overrides below, then click "Preview redacted changes".`;
+      } catch (error) {
+        cfgStatus.className = 'error';
+        cfgStatus.textContent = `Import from server failed: ${error.message}`;
+      }
+    });
 
     cfgTemplateSelect.addEventListener('change', () => {
       currentConfigPreview = null;
@@ -1621,6 +1712,10 @@
       const selected = cachedTemplates.find((t) => t.id === cfgTemplateSelect.value) ?? null;
       const saved = selected ? (savedServerOverrides[selected.targetFile] ?? null) : null;
       cfgOverridesInput.value = JSON.stringify(saved && selected && saved.templateId === selected.id ? saved.overrides : {}, null, 2);
+      if (selected && cfgTargetFile.value !== selected.targetFile) {
+        cfgTargetFile.value = selected.targetFile;
+        loadCurrentConfig();
+      }
     });
     cfgOverridesInput.addEventListener('input', () => {
       currentConfigPreview = null;
