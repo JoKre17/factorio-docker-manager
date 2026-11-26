@@ -530,3 +530,82 @@ test('verifies a scoped volume through Docker inspection and detects backend map
   extra[0].Mounts = [{ Type: 'bind', Source: '/host-data/two', Destination: '/data', RW: true }];
   assert.equal((await inventory()).ownership.status, 'conflict');
 });
+
+test('DELETE /api/servers/:id/registration unregisters missing or stopped servers and blocks running ones', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'factorio-unregister-'));
+  const socketPath = join(directory, 'docker.sock');
+  const stateFilePath = join(directory, 'registrations.json');
+  const id1 = '1'.repeat(64);
+  const id2 = '2'.repeat(64);
+  let containers = [
+    {
+      Id: id1,
+      Name: '/factorio-world-a',
+      Image: 'sha256:aaa',
+      State: { Status: 'running', Running: true, ExitCode: 0 },
+      Config: { Image: 'factoriotools/factorio:stable', Labels: {} },
+      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null },
+      Mounts: [],
+    },
+  ];
+  const docker = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/containers/json?all=1') {
+      response.end(JSON.stringify(containers.map((c) => ({
+        Id: c.Id, Image: c.Config.Image, Ports: [], Mounts: c.Mounts,
+      }))));
+      return;
+    }
+    const inspect = /^\/containers\/([a-f0-9]{64})\/json$/.exec(request.url ?? '');
+    const found = inspect && containers.find((c) => c.Id === inspect[1]);
+    if (found) {
+      response.end(JSON.stringify(found));
+      return;
+    }
+    response.writeHead(404);
+    response.end(JSON.stringify({ message: 'No such container' }));
+  });
+  await listen(docker, socketPath);
+  const app = createApp({ dockerSocketPath: socketPath, stateFilePath });
+  await listen(app, 0, '127.0.0.1');
+  t.after(async () => {
+    await close(app);
+    await close(docker);
+    await rm(directory, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${app.address().port}`;
+
+  // Adopt running container.
+  assert.equal((await fetch(`${base}/api/servers/${id1}/adopt`, { method: 'POST' })).status, 201);
+
+  // Cannot unregister while running (409).
+  const whileRunning = await fetch(`${base}/api/servers/${id1}/registration`, { method: 'DELETE' });
+  assert.equal(whileRunning.status, 409);
+
+  // Unregistering an unknown server returns 404.
+  assert.equal((await fetch(`${base}/api/servers/${id2}/registration`, { method: 'DELETE' })).status, 404);
+
+  // Removing container makes registration missing, then DELETE succeeds (200) and frees the name.
+  containers = [{
+    Id: id2,
+    Name: '/factorio-world-a',
+    Image: 'sha256:bbb',
+    State: { Status: 'exited', Running: false, ExitCode: 0 },
+    Config: { Image: 'factoriotools/factorio:stable', Labels: {} },
+    HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null },
+    Mounts: [],
+  }];
+  let listed = await (await fetch(`${base}/api/servers`)).json();
+  assert.equal(listed.servers.find((s) => s.id === id1).registrationStatus, 'missing');
+
+  const deleted = await fetch(`${base}/api/servers/${id1}/registration`, { method: 'DELETE' });
+  assert.equal(deleted.status, 200);
+  assert.equal((await deleted.json()).removed.id, id1);
+
+  listed = await (await fetch(`${base}/api/servers`)).json();
+  assert.equal(listed.servers.some((s) => s.id === id1), false);
+
+  // Same container name can now be adopted for id2, and stopped id2 can also be unregistered directly.
+  assert.equal((await fetch(`${base}/api/servers/${id2}/adopt`, { method: 'POST' })).status, 201);
+  assert.equal((await fetch(`${base}/api/servers/${id2}/registration`, { method: 'DELETE' })).status, 200);
+});

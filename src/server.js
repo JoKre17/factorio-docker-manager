@@ -1528,6 +1528,33 @@ export function createApp({
       return;
     }
 
+    const unregister = /^\/api\/servers\/([a-f0-9]{64})\/registration$/.exec(pathname);
+    if (unregister) {
+      if (request.method !== 'DELETE') {
+        response.writeHead(405, { Allow: 'DELETE', 'Content-Type': 'text/plain; charset=utf-8' });
+        response.end('Method not allowed\n');
+        return;
+      }
+      if ((request.headers['content-length'] && request.headers['content-length'] !== '0')
+        || request.headers['transfer-encoding']) {
+        request.resume();
+        json(response, 400, { error: 'Unregister requests must not include a body.' });
+        return;
+      }
+      try {
+        const { servers } = await inventory();
+        const live = servers.find((item) => item.id === unregister[1]);
+        if (live && live.state === 'running') {
+          throw new RegistrationError('Stop or remove the running container before unregistering it.', 409);
+        }
+        const removed = await registrations.remove(unregister[1]);
+        json(response, 200, { removed });
+      } catch (error) {
+        registrationError(response, error);
+      }
+      return;
+    }
+
     if (request.method !== 'GET') {
       response.writeHead(405, { Allow: 'GET', 'Content-Type': 'text/plain; charset=utf-8' });
       response.end('Method not allowed\n');

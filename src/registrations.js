@@ -161,6 +161,19 @@ export class RegistrationStore {
     });
   }
 
+  async remove(id) {
+    return this.#serialize(async () => {
+      const state = await this.#read();
+      const index = state.registrations.findIndex((entry) => entry.id === id);
+      if (index < 0) {
+        throw new RegistrationError('This server is not registered.', 404);
+      }
+      const [removed] = state.registrations.splice(index, 1);
+      await this.#write({ version: stateVersion, registrations: state.registrations });
+      return removed;
+    });
+  }
+
   async #read() {
     let text;
     try {

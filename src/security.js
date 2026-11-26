@@ -387,6 +387,7 @@ export class AuthManager {
 export function classifyAuditEvent(method, pathname) {
   if (/^\/api\/servers\/[a-f0-9]{64}\/adopt$/.test(pathname)) return 'server.adopt';
   if (/^\/api\/servers\/[a-f0-9]{64}\/review\/[a-f0-9]{64}$/.test(pathname)) return 'server.review';
+  if (/^\/api\/servers\/[a-f0-9]{64}\/registration$/.test(pathname)) return 'server.unregister';
   const op = /^\/api\/servers\/[a-f0-9]{64}\/operations\/([a-z-]+)$/.exec(pathname);
   if (op) return `server.operation.${op[1]}`;
   if (/^\/api\/servers\/[a-f0-9]{64}\/uploads$/.test(pathname)) return 'server.upload';

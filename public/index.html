@@ -1214,6 +1214,13 @@
         button.addEventListener('click', () => reviewServer(server));
         element.append(button);
       }
+      if (server.registrationStatus === 'missing' || server.state !== 'running') {
+        const unregister = document.createElement('button');
+        unregister.type = 'button';
+        unregister.textContent = server.registrationStatus === 'missing' ? 'Forget registration' : 'Unregister';
+        unregister.addEventListener('click', () => unregisterServer(server));
+        element.append(unregister);
+      }
     }
 
     const actionText = {
@@ -1387,6 +1394,23 @@
       } catch (error) {
         status.className = 'error';
         status.textContent = `Unable to register server: ${error.message}`;
+      }
+    }
+
+    async function unregisterServer(server) {
+      if (!confirm(`Remove registration for "${server.name}" from the manager? This only deletes the manager registration record and does not touch any Docker container or host files.`)) {
+        return;
+      }
+      try {
+        const response = await apiFetch(`/api/servers/${server.id}/registration`, { method: 'DELETE' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        status.className = '';
+        status.textContent = `Unregistered ${data.removed.name}. Refreshing inventory...`;
+        await loadServers();
+      } catch (error) {
+        status.className = 'error';
+        status.textContent = `Unable to unregister server: ${error.message}`;
       }
     }
 
