@@ -161,6 +161,32 @@ export class RegistrationStore {
     });
   }
 
+  async replaceRegistration(oldId, newServer) {
+    return this.#serialize(async () => {
+      if (typeof oldId !== 'string' || !/^[a-f0-9]{64}$/.test(oldId)) {
+        throw new RegistrationError('Invalid original server identifier.', 400);
+      }
+      const state = await this.#read();
+      const index = state.registrations.findIndex((entry) => entry.id === oldId);
+      if (index < 0) {
+        throw new RegistrationError('Original registration was not found.', 404);
+      }
+      if (newServer?.id !== oldId && state.registrations.some((entry) => entry.id === newServer?.id)) {
+        throw new RegistrationError('Another registration already uses the new container ID.', 409);
+      }
+      if (state.registrations.some((entry, idx) => idx !== index && entry.name === newServer?.name)) {
+        throw new RegistrationError('Another registration already uses this container name.', 409);
+      }
+      const registration = snapshot(newServer, state.registrations[index].registeredAt);
+      if (!isRegistrationState({ version: stateVersion, registrations: [registration] })) {
+        throw new RegistrationError('Docker returned incomplete registration details.', 503);
+      }
+      state.registrations[index] = registration;
+      await this.#write({ version: stateVersion, registrations: state.registrations });
+      return registration;
+    });
+  }
+
   async remove(id) {
     return this.#serialize(async () => {
       const state = await this.#read();

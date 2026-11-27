@@ -755,6 +755,36 @@ and DNS SRV / Traefik UDP planning constraints.
     retains full explicit `rollback-preview` / `rollback` support while keeping
     the server stopped. Audited as `server.operation.apply-mods`.
 
+## Patch checking & automated upgrades
+
+- `GET /api/servers/{id}/updates`: returns per-server update policy,
+  `failedVersions`, `lastCheckedAt`, and `lastCheck` (including
+  `modCompatibilityWarnings`).
+- `PUT /api/servers/{id}/updates`: updates policy fields (`autoCheckEnabled`,
+  `checkIntervalMinutes` 30–1440, `channel` `'stable' | 'latest' | 'pinned'`,
+  `autoUpgradeEnabled`, `requireZeroPlayers`, `healthTimeoutSeconds` 60–300)
+  persisted atomically in `update-policies.json` (`0600`). Audited as
+  `server.update_policy`.
+- `POST /api/servers/{id}/updates/check`: triggers an immediate check against
+  `https://factorio.com/api/latest-releases` (10 s timeout, 64 KiB cap) and
+  local Docker images, plus live mod compatibility checks. Audited as
+  `server.update_check`.
+- `POST /api/servers/{id}/updates/clear-failed`: removes a blocked version or
+  image digest from `failedVersions`. Audited as `server.update_policy`.
+- `POST /api/servers/{id}/upgrade/preview`: validates target image/version,
+  surfaces mod compatibility warnings and disk space checks, and returns
+  `fingerprint` + `token`. Audited as `server.upgrade_preview`.
+- `POST /api/servers/{id}/operations/upgrade`: requires
+  `{"token", "previewToken", "targetImage", "targetVersion", "confirm": true}`.
+  Pulls/inspects the target image first, gracefully stops if running, creates a
+  protected pre-upgrade backup, recreates the container preserving config/mounts/
+  ports/networks/labels, migrates manager identity (`oldId -> newId`) across all
+  stores and `.manager/` directories, starts the container, and verifies Docker
+  health and startup logs. Failure triggers automatic downgrade to
+  `previousImageId`, pre-upgrade backup restore, restart of the previous version,
+  and recording the failed version in `failedVersions` with
+  `requiresAcknowledgement: true`. Audited as `server.operation.upgrade`.
+
 ## Container integration tests
 
 ```sh

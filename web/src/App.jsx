@@ -57,7 +57,13 @@ function ManagerApp() {
     if (!silent) setServersLoading(true);
     try {
       const data = await apiJson('/api/servers');
-      setServers(data.servers || []);
+      const nextServers = data.servers || [];
+      setServers(nextServers);
+      setSelectedServerId((prevId) => {
+        if (!prevId || nextServers.some((s) => s.id === prevId)) return prevId;
+        const migrated = nextServers.find((s) => s.operation?.previousServerIds?.includes(prevId));
+        return migrated ? migrated.id : prevId;
+      });
       setServersError('');
       lastLoadRef.current = Date.now();
       setLastUpdated(lastLoadRef.current);
@@ -600,6 +606,7 @@ function ManagerApp() {
               onTabChange={setDetailTab}
               onBack={() => selectNav('servers')}
               onRefresh={() => loadServers()}
+              onServerIdChanged={(newId) => setSelectedServerId(newId)}
               busyAction={busyAction}
               actions={actions}
             />

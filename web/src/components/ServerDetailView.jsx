@@ -38,6 +38,7 @@ export function ServerDetailView({
   onTabChange,
   onBack,
   onRefresh,
+  onServerIdChanged,
   busyAction,
   actions,
 }) {
@@ -77,6 +78,12 @@ export function ServerDetailView({
               </span>
               <StateBadge state={server.state} />
               <OwnershipBadge server={server} />
+              {server.updateStatus?.updateAvailable && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-300">
+                  <ArrowUpCircle className="h-3.5 w-3.5" />
+                  Update available: {server.version ?? server.updateStatus.currentVersion ?? 'unknown'} → {server.updateStatus.targetVersion}
+                </span>
+              )}
               <OnlinePlayersPill rcon={rcon} />
             </div>
             <p className="text-xs text-slate-400">
@@ -220,7 +227,14 @@ export function ServerDetailView({
       {activeTab === 'mods' && (
         <ModsTab server={server} busyAction={busyAction} onRefreshServers={onRefresh} />
       )}
-      {activeTab === 'updates' && <UpdatesTab server={server} />}
+      {activeTab === 'updates' && (
+        <UpdatesTab
+          server={server}
+          busyAction={busyAction}
+          onRefreshServers={onRefresh}
+          onServerIdChanged={onServerIdChanged}
+        />
+      )}
     </div>
   );
 }

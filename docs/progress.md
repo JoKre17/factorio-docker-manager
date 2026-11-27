@@ -661,17 +661,20 @@ off-host backup replication remain external operational responsibilities (see
 - **Per-Server Deployment & Rollback (`apply-mods`)**: `POST /api/servers/{id}/mods/preview` and `POST /api/servers/{id}/operations/apply-mods` (requires stopped, verified, undrifted server + `confirm: true` + fresh fingerprint/token) create a verified protected pre-change backup, stage a replacement `mods/` directory preserving `mod-settings.dat` and verifying SHA-256 hashes, swap `mods/` via journaled renames (`recovery.directories: ['mods']`), and keep the server stopped with full explicit rollback support.
 - **SPA UI**: Added `ModLibraryView.jsx` (sidebar **Mod Library**) and upgraded `ModsTab.jsx` with DLC/custom toggles, library deployment picker, compatibility/dependency warnings, and preview diff modal.
 
+## Phase 4 (Feature 17): Patch checking & automated upgrades with health check and auto-rollback
+
+**Implemented** in `src/updates.js`, `src/docker.js`, `src/registrations.js`, `src/backups.js`, `src/operations.js`, `src/retention.js`, `src/config-templates.js`, `src/security.js`, `src/server.js`, `test/updates.test.js`, and `web/src/`:
+
+- **Durable Update Policy & Release Checking (`src/updates.js`)**: `UpdatePolicyStore` persists per-server settings (`autoCheckEnabled`, `checkIntervalMinutes` 30–1440, `channel` `'stable' | 'latest' | 'pinned'`, `autoUpgradeEnabled` opt-in, `requireZeroPlayers`, `healthTimeoutSeconds` 60–300), `lastCheckedAt`, `lastCheck`, and `failedVersions` atomically in `update-policies.json` beside `STATE_FILE` (mode `0600`, fsynced, serialized write queue). `checkLatestReleases()` queries `https://factorio.com/api/latest-releases` with a 10 s timeout and 64 KiB cap (graceful offline fallback + local `inspectImage` comparison) and checks live custom mods against target `factorioVersion` to surface `modCompatibilityWarnings` before upgrading.
+- **Image Inspection, Container Recreation & Identity Migration (`src/docker.js`, `src/registrations.js`, `src/backups.js`, `src/retention.js`, `src/config-templates.js`)**: Added `inspectImage()`, `inspectContainerFull()`, `recreateManagedContainer()` (preserving `Env`, `Entrypoint`, `Cmd`, `User`, `ExposedPorts`, non-stale `Labels`, `HostConfig` mounts/ports/network/restart policy/limits, and custom Docker networks without `v=1`), and `replaceRegistration()` + `migrateServerDataDirectories()` + `migrateServerId()` so Docker's new 64-hex container ID seamlessly inherits all registrations, `.manager/{backups,uploads,restores,worldgen}` directories, manifests, operations, retention policies, config overrides, and update policies.
+- **Managed Upgrade Pipeline, Health/Log Verification & Auto-Rollback (`src/operations.js`, `src/server.js`)**: `POST /api/servers/:id/upgrade/preview` and `POST /api/servers/:id/operations/upgrade` pull and inspect the target image before touching the running container, gracefully stop if running, take a verified protected pre-upgrade backup, durably journal `previousImageId` and `previousContainerSpec`, recreate and start the container, and poll Docker inspect + bounded logs for fatal errors (`Error Util.cpp`, `Failed to load mods`, etc.). Failures automatically stop the bad container, recreate onto `previousImageId`, restore the protected pre-upgrade backup, restart the previous version, record the failed version/digest in `failedVersions`, and require acknowledgement. Added an `unref()`'d periodic scheduler in `createApp` (cleaned up on `server.close()`) gated on `autoUpgradeEnabled`, `failedVersions`, mod compatibility, and RCON `onlineCount === 0`.
+- **SPA UI (`web/src/`)**: Added `"Update available: X -> Y"` amber badges on `ServersOverview.jsx` and `ServerDetailView.jsx`, built `UpdatesTab.jsx` (current vs latest check, mod warnings, 1-click upgrade preview & confirmation modal, automation settings, and blocked version clearing), and added seamless redirect in `App.jsx` when `serverId` changes across container recreation.
+
+Validation: `npm run build:web` passed; `node --check` passed on all JS modules and tests; `git diff --check` passed; `npm test` passed with 141 passing tests, 0 failures, and 2 skips (opt-in real-Docker lifecycle test not configured; device-node creation unavailable), including 5 new tests in `test/updates.test.js` covering policy persistence/offline resilience, mod compatibility pre-checks, end-to-end upgrade + identity/store migration, failed upgrade auto-downgrade + backup restore, and RCON-gated unattended auto-upgrades; `docker build` and `sh test/docker-integration.sh` passed (141 passing, 0 failures, 2 skips inside the container plus HTTP/CSP/startup checks).
+
 ## Next milestone
 
-The ordered, session-sized plan with prerequisites and acceptance criteria is
-in the [feature roadmap](roadmap.md), including the remaining lifecycle phase
-under [Next outlook: lifecycle phases (14–17)](roadmap.md#next-outlook-lifecycle-phases-1417):
-
-1. **Phase 4 (Feature 17): Patch checking & automated upgrades with health
-   check and auto-rollback** — periodic version checks, manual and
-   player/window-gated auto-upgrades with seamless container recreation,
-   post-upgrade health/log verification, and automatic previous-`imageId`
-   downgrade + pre-upgrade backup restore on failure.
+All planned core features (1–13) and lifecycle phases (14–17) in `docs/roadmap.md` are implemented. Ongoing operational work and future enhancements are tracked in [roadmap](roadmap.md) and [security-and-hostnames](security-and-hostnames.md).
 
 For integration tests, create **new isolated containers and new dedicated
 temporary directories for every save and configuration file**. Never reuse

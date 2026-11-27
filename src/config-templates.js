@@ -700,6 +700,22 @@ export class ConfigTemplateStore {
     });
   }
 
+  async migrateServerId(oldId, newId) {
+    if (!/^[a-f0-9]{64}$/.test(oldId ?? '') || !/^[a-f0-9]{64}$/.test(newId ?? '')) {
+      throw new ConfigTemplateError('Invalid server identifier for overrides migration.', 400);
+    }
+    if (oldId === newId) return { migrated: false };
+    return this.#serialize(async () => {
+      const state = await this.#read();
+      const existing = state.overrides[oldId];
+      if (!existing) return { migrated: false };
+      state.overrides[newId] = existing;
+      delete state.overrides[oldId];
+      await this.#write(state);
+      return { migrated: true };
+    });
+  }
+
   async #read() {
     let text;
     try {

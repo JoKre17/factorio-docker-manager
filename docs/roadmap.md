@@ -407,6 +407,16 @@ backups, and incompatibility warnings/blocks surface before server upgrades.
 
 **Prerequisites:** 7, 14, 15 and 16.
 
+**Status: implemented** (`src/updates.js`, `src/docker.js`,
+`src/registrations.js`, `src/backups.js`, `src/operations.js`,
+`src/retention.js`, `src/config-templates.js`, `src/security.js`,
+`src/server.js`, and `web/src/`; durable `update-policies.json`,
+`factorio.com/api/latest-releases` + local image checks, pre-upgrade mod
+compatibility checks, 1-click & RCON-gated unattended upgrades with seamless
+container recreation and identity migration, post-upgrade health/log
+verification, and automatic previous-`imageId` downgrade + pre-upgrade backup
+restore).
+
 Automate Factorio image patch tracking and recoverable server upgrades:
 
 - **Periodic version checks:** poll Docker Hub and/or

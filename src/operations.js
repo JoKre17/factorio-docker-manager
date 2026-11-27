@@ -1,7 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { controlContainer } from './docker.js';
+import {
+  controlContainer,
+  DockerControlError,
+  inspectContainerFull,
+  inspectImage,
+  pullFactorioImage,
+  readContainerLogs,
+  recreateManagedContainer,
+} from './docker.js';
 import { BackupError, newBackupId, rollbackSnapshotSymbol } from './backups.js';
 import {
   assertVersionCompatible,
@@ -14,6 +22,14 @@ import {
 import { evaluateRetention, RetentionError, validateRetentionPolicy } from './retention.js';
 import { ModError } from './mods.js';
 import { controlToken, dataDirectoryFor, hostDataRootFor } from './safety.js';
+import {
+  checkLatestReleases,
+  resolveTargetForChannel,
+  scanLogsForFatalErrors,
+  UpdateError,
+  validateTargetImageReference,
+  validateTargetVersionString,
+} from './updates.js';
 import { generateIsolatedWorld, validateWorldGenRequest, WorldGenError, worldGenLimits } from './worldgen.js';
 
 const actions = ['start', 'stop', 'restart'];
@@ -29,6 +45,7 @@ const journalActions = [
   'update-credentials',
   'prune-backups',
   'apply-mods',
+  'upgrade',
 ];
 const disruptive = new Set([
   'stop',
@@ -41,6 +58,7 @@ const disruptive = new Set([
   'update-credentials',
   'prune-backups',
   'apply-mods',
+  'upgrade',
 ]);
 const rollbackableActions = new Set(['restore', 'select', 'apply-config', 'update-player-lists', 'update-credentials', 'apply-mods']);
 const statuses = ['running', 'succeeded', 'failed', 'uncertain', 'interrupted'];
@@ -220,6 +238,14 @@ export function lifecycleFor(evaluation, record, journalError = null) {
         ? controlToken(server, evaluation.registration, ownership, 'apply-mods')
         : null,
     },
+    upgrade: {
+      available: (blockedReason ?? portConflictReason ?? (['running', ...startableStates].includes(server.state) ? null : `Upgrading needs a running or stopped container; it is ${server.state}.`)) === null,
+      reason: blockedReason ?? portConflictReason ?? (['running', ...startableStates].includes(server.state) ? null : `Upgrading needs a running or stopped container; it is ${server.state}.`),
+      requiresConfirmation: true,
+      token: (blockedReason ?? portConflictReason ?? (['running', ...startableStates].includes(server.state) ? null : `Upgrading needs a running or stopped container; it is ${server.state}.`)) === null
+        ? controlToken(server, evaluation.registration, ownership, 'upgrade')
+        : null,
+    },
     restartPolicyWarning: server.restartPolicy === 'no' ? null
       : `Docker restart policy "${server.restartPolicy ?? 'unknown'}" can restart this container without the manager (for example after a Docker daemon or host restart). The manager does not change it.`,
   };
@@ -238,28 +264,50 @@ export class LifecycleController {
   #configTemplates;
   #retentionPolicies;
   #modLibrary;
+  #registrations;
+  #updatePolicies;
   #now;
   #configuration;
   #restoreProfile;
+  #inspectUnregisteredServer;
+  #fetchReleasesFn;
+  #checkRconPlayersFn;
+  #announceRconFn;
   #worldGenLimits;
   #worldGenHooks;
   #statfsFn;
+  #upgradePollMs;
+  #upgradeNoHealthcheckWaitMs;
+  #upgradeHealthTimeoutMsOverride;
   #dataMutationId = null;
 
   constructor({ socketPath, journalPath, evaluate, stopTimeoutSeconds = 60, requestMarginMs = 30000, settleMs = 2000,
-    backups = null, configTemplates = null, retentionPolicies = null, modLibrary = null, nowFn = () => new Date(),
+    backups = null, configTemplates = null, retentionPolicies = null, modLibrary = null,
+    registrations = null, updatePolicies = null, nowFn = () => new Date(),
     configuration = async () => null, restoreProfile = async () => null,
-    worldGenLimits: wgLimits = worldGenLimits, worldGenHooks = null, statfsFn } = {}) {
+    inspectUnregisteredServer = async () => null, fetchReleasesFn = null,
+    checkRconPlayersFn = null, announceRconFn = null,
+    worldGenLimits: wgLimits = worldGenLimits, worldGenHooks = null, statfsFn,
+    upgradePollMs = 1500, upgradeNoHealthcheckWaitMs = 4000, upgradeHealthTimeoutMsOverride = null } = {}) {
     this.#backups = backups;
     this.#configTemplates = configTemplates;
     this.#retentionPolicies = retentionPolicies;
     this.#modLibrary = modLibrary;
+    this.#registrations = registrations;
+    this.#updatePolicies = updatePolicies;
     this.#now = nowFn;
     this.#configuration = configuration;
     this.#restoreProfile = restoreProfile;
+    this.#inspectUnregisteredServer = inspectUnregisteredServer;
+    this.#fetchReleasesFn = fetchReleasesFn;
+    this.#checkRconPlayersFn = checkRconPlayersFn;
+    this.#announceRconFn = announceRconFn;
     this.#worldGenLimits = { ...worldGenLimits, ...wgLimits };
     this.#worldGenHooks = worldGenHooks;
     this.#statfsFn = statfsFn;
+    this.#upgradePollMs = upgradePollMs;
+    this.#upgradeNoHealthcheckWaitMs = upgradeNoHealthcheckWaitMs;
+    this.#upgradeHealthTimeoutMsOverride = upgradeHealthTimeoutMsOverride;
     this.#socketPath = socketPath;
     this.#journal = new Journal(journalPath);
     this.#evaluate = evaluate;
@@ -268,9 +316,30 @@ export class LifecycleController {
     this.#settle = settleMs;
   }
 
+  isDataMutationActive() {
+    return this.#dataMutationId !== null;
+  }
+
+  #findRecord(id, stored) {
+    if (this.#latest.has(id)) return this.#latest.get(id);
+    if (stored[id]) return stored[id];
+    for (const candidate of this.#latest.values()) {
+      if (Array.isArray(candidate?.previousServerIds) && candidate.previousServerIds.includes(id)) {
+        return candidate;
+      }
+    }
+    for (const candidate of Object.values(stored)) {
+      if (Array.isArray(candidate?.previousServerIds) && candidate.previousServerIds.includes(id)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
   #effective(id, stored) {
-    const record = this.#latest.get(id) ?? stored[id] ?? null;
-    if (record?.status === 'running' && !this.#active.has(id)) {
+    const record = this.#findRecord(id, stored);
+    const activeKey = record?.serverId ?? id;
+    if (record?.status === 'running' && !this.#active.has(id) && !this.#active.has(activeKey)) {
       return { ...record, status: 'interrupted', phase: 'interrupted',
         message: record.action === 'backup'
           ? `The manager stopped or restarted during this backup. No recovery point was replaced, but an incomplete staging directory (incomplete-${record.backupId}) may remain and is not a usable backup. The server was not started.`
@@ -280,6 +349,8 @@ export class LifecycleController {
               ? 'The manager stopped or restarted while updating configuration. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original config directory is available.'
               : record.action === 'apply-mods'
                 ? 'The manager stopped or restarted while deploying mod changes. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original mods directory is available.'
+                : record.action === 'upgrade'
+                  ? 'The manager stopped or restarted during a Factorio upgrade. Inspect Docker containers, image ID, and the protected pre-upgrade backup before acknowledging or proceeding.'
                 : record.action === 'prune-backups'
                 ? 'The manager stopped or restarted during backup retention pruning. Some deletion candidates may have been removed while others remain; inspect the backup list, then acknowledge.'
                 : ['restore', 'rollback', 'select'].includes(record.action)
@@ -292,7 +363,7 @@ export class LifecycleController {
   // Clients render acknowledgement from this single server-side flag.
   #view(record) {
     if (!record) return null;
-    const { recoveryHistory, ...visible } = record;
+    const { recoveryHistory, previousContainerSpec, ...visible } = record;
     const rollbackRestoreIds = new Set(
       Object.values(recoveryHistory ?? {})
         .filter((historical) => rollbackableActions.has(historical?.action) && historical.recovery
@@ -315,7 +386,7 @@ export class LifecycleController {
       const { operations } = await this.#journal.read();
       return { error: null, get: (id) => this.#view(this.#effective(id, operations)) };
     } catch (error) {
-      return { error: error.message, get: (id) => this.#view(this.#latest.get(id) ?? null) };
+      return { error: error.message, get: (id) => this.#view(this.#findRecord(id, {})) };
     }
   }
 
@@ -327,18 +398,20 @@ export class LifecycleController {
     if (this.#active.has(id)) throw new OperationError('An operation is still running for this server.', 409);
     const { operations } = await this.#journal.read();
     const record = this.#effective(id, operations);
+    const targetId = record?.serverId ?? id;
+    if (this.#active.has(targetId)) throw new OperationError('An operation is still running for this server.', 409);
     if (!blocking(record) || record.id !== operationId) {
       throw new OperationError('There is no matching unacknowledged operation result.', 409);
     }
     const updated = { ...record, acknowledged: true };
     delete updated.journalUnresolved;
     await this.#journal.update((current) => {
-      if (this.#active.has(id) || (current[id] && current[id].id !== operationId)) {
+      if (this.#active.has(targetId) || (current[targetId] && current[targetId].id !== operationId)) {
         throw new OperationError('The operation changed while acknowledging; refresh and retry.', 409);
       }
-      return { ...current, [id]: updated };
+      return { ...current, [targetId]: updated };
     });
-    this.#latest.set(id, updated);
+    this.#latest.set(targetId, updated);
     return this.#view(updated);
   }
 
@@ -353,7 +426,7 @@ export class LifecycleController {
     }
     if (this.#active.has(id)) throw new OperationError('Another operation is already running for this server.', 409);
     const mutatesData = [
-      'backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups', 'apply-mods',
+      'backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups', 'apply-mods', 'upgrade',
     ].includes(action);
     if (mutatesData && this.#dataMutationId) {
       throw new OperationError('Another backup is already running; restore, rollback, selection, world generation, configuration apply and backup retention are serialized with backups.', 409);
@@ -419,6 +492,14 @@ export class LifecycleController {
           throw new OperationError('A current mod preview fingerprint is required.', 400);
         }
         record.backupId = newBackupId(this.#now());
+      }
+      if (action === 'upgrade') {
+        if (typeof requestBody.previewToken !== 'string' || typeof requestBody.targetImage !== 'string') {
+          throw new OperationError('A current upgrade preview fingerprint and targetImage are required.', 400);
+        }
+        record.backupId = newBackupId(this.#now());
+        record.previousServerId = id;
+        record.previousServerIds = [id];
       }
       let playerListsParams = null;
       if (action === 'update-player-lists') {
@@ -511,6 +592,20 @@ export class LifecycleController {
             throw new OperationError('The mod preview, live mods, mod library or server state changed; preview again.', 409);
           }
           record.message = 'The mod deployment preview and stopped server were revalidated; creating a protected pre-change backup.';
+        } else if (action === 'upgrade') {
+          context = await this.#upgradeContext(evaluation, requestBody);
+          const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+            action, context.targetImage, context.preview.fingerprint);
+          if (requestBody.previewToken !== context.preview.fingerprint || token !== expected) {
+            throw new OperationError('The upgrade preview, mods, image or server state changed; preview again.', 409);
+          }
+          record.targetImage = context.targetImage;
+          record.targetVersion = context.targetVersion;
+          record.previousImage = evaluation.server.image;
+          record.previousImageId = evaluation.server.imageId;
+          record.previousVersion = evaluation.server.version;
+          record.autoUpgrade = Boolean(requestBody.autoUpgrade);
+          record.message = `Revalidated upgrade preview to ${context.targetVersion ?? context.targetImage}; pulling target image.`;
         } else if (action === 'update-player-lists') {
           const entry = lifecycle.playerLists;
           if (!entry.available) throw new OperationError(entry.reason, 409);
@@ -857,6 +952,622 @@ export class LifecycleController {
     };
   }
 
+  async previewUpgrade(id, body = {}) {
+    if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+      throw new UpdateError('Upgrade preview request body must be a JSON object.', 400);
+    }
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) throw new OperationError('The adopted container is missing.', 404);
+    const blocked = previousBlock(await this.current(id));
+    if (blocked) throw new OperationError(blocked, 409);
+    const context = await this.#upgradeContext(evaluation, body ?? {});
+    return {
+      ...context.preview,
+      token: restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+        'upgrade', context.targetImage, context.preview.fingerprint),
+    };
+  }
+
+  async #upgradeContext(evaluation, body = {}) {
+    const lifecycle = lifecycleFor(evaluation, null);
+    if (!lifecycle.upgrade.available) {
+      throw new OperationError(lifecycle.upgrade.reason, 409);
+    }
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !this.#registrations || !location) {
+      throw new OperationError('The verified server data mapping or registration store is unavailable; upgrade is blocked.', 409);
+    }
+    const profile = await this.#restoreProfile(evaluation.server);
+    if (!profile || !profile.loadingMode || profile.fingerprint !== await this.#configuration(evaluation.server)) {
+      throw new OperationError('The upstream container configuration is unavailable or unsupported; upgrade is blocked.', 409);
+    }
+
+    const updateState = this.#updatePolicies
+      ? await this.#updatePolicies.getServerState(evaluation.server.id)
+      : { policy: { channel: 'stable', requireZeroPlayers: true, healthTimeoutSeconds: 150 }, failedVersions: [], lastCheck: null };
+
+    let targetImage = body.targetImage !== undefined && body.targetImage !== null && body.targetImage !== ''
+      ? validateTargetImageReference(body.targetImage)
+      : null;
+    let targetVersion = body.targetVersion !== undefined
+      ? validateTargetVersionString(body.targetVersion)
+      : null;
+
+    if (!targetImage && targetVersion) {
+      targetImage = `factoriotools/factorio:${targetVersion}`;
+    }
+
+    if (!targetImage) {
+      const channel = body.channel ?? updateState.policy.channel;
+      if (channel === 'pinned') {
+        throw new OperationError('Update channel is pinned; specify targetVersion or targetImage explicitly or change the update channel.', 409);
+      }
+      const cached = updateState.lastCheck;
+      if (cached && cached.channel === channel && cached.currentImageId === evaluation.server.imageId
+        && cached.updateAvailable && cached.targetImage) {
+        targetImage = validateTargetImageReference(cached.targetImage);
+        targetVersion = targetVersion ?? cached.targetVersion ?? null;
+      } else {
+        const releases = await checkLatestReleases({ fetchReleasesFn: this.#fetchReleasesFn, nowFn: this.#now });
+        let localImage = null;
+        try {
+          const inspected = await inspectImage(this.#socketPath, evaluation.server.image);
+          localImage = { ...inspected, imageRef: evaluation.server.image };
+        } catch {
+          localImage = null;
+        }
+        const resolved = resolveTargetForChannel({
+          server: evaluation.server,
+          channel,
+          releases,
+          localImage,
+        });
+        if (!resolved.updateAvailable || !resolved.targetImage) {
+          throw new OperationError(resolved.reason || 'No newer Factorio update is available for this channel.', 409);
+        }
+        targetImage = validateTargetImageReference(resolved.targetImage);
+        targetVersion = targetVersion ?? resolved.targetVersion ?? null;
+      }
+    }
+
+    let modCompatibilityWarnings = [];
+    let compatibilityWarnings = [];
+    let dependencyWarnings = [];
+    try {
+      const modsInfo = await this.#backups.inspectServerMods({
+        view: location.view,
+        child: location.child,
+        serverVersion: targetVersion ?? evaluation.server.version,
+        modLibrary: this.#modLibrary,
+      });
+      compatibilityWarnings = modsInfo.compatibilityWarnings ?? [];
+      dependencyWarnings = modsInfo.dependencyWarnings ?? [];
+      modCompatibilityWarnings = [...compatibilityWarnings, ...dependencyWarnings];
+    } catch (error) {
+      throw new OperationError(`Unable to verify live mods before upgrade: ${error.message}`, 409);
+    }
+
+    const disk = await this.#backups.diskStatus(location.view);
+    if (disk.availableBytes !== null && disk.availableBytes < disk.reserveBytes) {
+      throw new OperationError(disk.warningMessage || 'Insufficient free disk space for pre-upgrade backup.', 507);
+    }
+
+    const failedVersionBlocked = Boolean(
+      (targetVersion && updateState.failedVersions.includes(targetVersion))
+      || (targetImage && updateState.failedVersions.includes(targetImage)),
+    );
+    const warnings = [];
+    if (failedVersionBlocked) {
+      warnings.push(`Version ${targetVersion ?? targetImage} previously failed post-upgrade verification and was auto-rolled back.`);
+    }
+    if (disk.lowDiskWarning && disk.warningMessage) {
+      warnings.push(disk.warningMessage);
+    }
+    if (profile.loadingMode.generateNewSave) {
+      warnings.push('GENERATE_NEW_SAVE=true is configured; automatic save rollback on failure requires GENERATE_NEW_SAVE=false.');
+    }
+    for (const mw of modCompatibilityWarnings) {
+      warnings.push(mw.message);
+    }
+
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      serverId: evaluation.server.id,
+      registration: evaluation.registration,
+      mappingFingerprint: evaluation.ownership.mappingFingerprint,
+      profileFingerprint: profile.fingerprint,
+      currentImage: evaluation.server.image,
+      currentImageId: evaluation.server.imageId,
+      currentState: evaluation.server.state,
+      targetImage,
+      targetVersion,
+    })).digest('hex');
+
+    return {
+      location,
+      profile,
+      configuration: profile.fingerprint,
+      targetImage,
+      targetVersion,
+      policy: updateState.policy,
+      autoUpgrade: Boolean(body.autoUpgrade),
+      preview: {
+        serverId: evaluation.server.id,
+        currentVersion: evaluation.server.version ?? null,
+        currentImage: evaluation.server.image,
+        currentImageId: evaluation.server.imageId,
+        targetVersion,
+        targetImage,
+        modCompatibilityWarnings,
+        compatibilityWarnings,
+        dependencyWarnings,
+        failedVersionBlocked,
+        warnings,
+        backupRequired: true,
+        requiresStop: evaluation.server.state === 'running',
+        disk,
+        fingerprint,
+      },
+    };
+  }
+
+  async #migrateServerIdentity(oldId, newId, record, { view, newServerSnapshot }) {
+    if (oldId === newId) return;
+    this.#active.add(newId);
+    await this.#registrations.replaceRegistration(oldId, newServerSnapshot);
+    await this.#backups.migrateServerDataDirectories(view, oldId, newId);
+    await this.#retentionPolicies?.migrateServerId(oldId, newId);
+    await this.#configTemplates?.migrateServerId(oldId, newId);
+    await this.#updatePolicies?.migrateServerId(oldId, newId);
+
+    const prevIds = Array.isArray(record.previousServerIds) ? [...record.previousServerIds] : [];
+    if (!prevIds.includes(oldId)) prevIds.push(oldId);
+    record.previousServerIds = prevIds;
+    record.serverId = newId;
+    record.newServerId = newId;
+    if (record.recovery) {
+      record.recovery = { ...record.recovery, serverId: newId };
+    }
+    if (record.recoveryHistory && typeof record.recoveryHistory === 'object') {
+      for (const historical of Object.values(record.recoveryHistory)) {
+        if (historical && typeof historical === 'object') {
+          historical.serverId = newId;
+          if (historical.recovery) historical.recovery.serverId = newId;
+        }
+      }
+    }
+    await this.#journal.update((current) => {
+      const next = { ...current };
+      delete next[oldId];
+      next[newId] = { ...record };
+      return next;
+    });
+    this.#latest.delete(oldId);
+    this.#latest.set(newId, { ...record });
+  }
+
+  async #upgrade(id, record, before, context) {
+    const trackedIds = new Set([id]);
+    const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    // 1. Pull target image and verify metadata BEFORE stopping or mutating the running server.
+    record.phase = 'pulling-image';
+    record.message = `Pulling target Factorio image ${context.targetImage} before modifying the server.`;
+    await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+    let pulledImage;
+    try {
+      await pullFactorioImage(this.#socketPath, context.targetImage);
+      pulledImage = await inspectImage(this.#socketPath, context.targetImage);
+    } catch (error) {
+      return {
+        status: 'failed',
+        finalServerId: id,
+        trackedIds: [...trackedIds],
+        message: `Upgrade aborted before stopping the server: unable to pull or inspect ${context.targetImage} (${error.message}).`,
+      };
+    }
+
+    const pulledVersion = typeof pulledImage.labels?.['factorio.version'] === 'string' && pulledImage.labels['factorio.version']
+      ? pulledImage.labels['factorio.version'].trim()
+      : null;
+    if (context.targetVersion && pulledVersion && pulledVersion !== context.targetVersion) {
+      return {
+        status: 'failed',
+        finalServerId: id,
+        trackedIds: [...trackedIds],
+        message: `Upgrade aborted before stopping the server: pulled image ${context.targetImage} reports factorio.version "${pulledVersion}", expected "${context.targetVersion}".`,
+      };
+    }
+    const targetVersion = pulledVersion ?? context.targetVersion ?? null;
+    if (pulledImage.id === before.server.imageId && context.targetImage === before.server.image) {
+      return {
+        status: 'failed',
+        finalServerId: id,
+        trackedIds: [...trackedIds],
+        message: `Target image ${context.targetImage} has the same digest (${pulledImage.id.slice(0, 19)}) as the current container; no upgrade was performed.`,
+      };
+    }
+
+    // 2. If running, verify RCON zero-players for unattended auto-upgrades, notify, and stop gracefully.
+    let activeEvaluation = before;
+    if (before.server.state === 'running') {
+      if (context.autoUpgrade && context.policy.requireZeroPlayers) {
+        if (!this.#checkRconPlayersFn) {
+          return {
+            status: 'failed',
+            finalServerId: id,
+            trackedIds: [...trackedIds],
+            message: 'Unattended auto-upgrade skipped: local RCON zero-player verification is unavailable.',
+          };
+        }
+        let rconStatus;
+        try {
+          rconStatus = await this.#checkRconPlayersFn(id, before);
+        } catch (error) {
+          rconStatus = { available: false, reason: error.message };
+        }
+        if (!rconStatus?.available || rconStatus.onlineCount !== 0) {
+          return {
+            status: 'failed',
+            finalServerId: id,
+            trackedIds: [...trackedIds],
+            message: rconStatus?.available
+              ? `Unattended auto-upgrade skipped because ${rconStatus.onlineCount} player(s) are currently online.`
+              : `Unattended auto-upgrade skipped because RCON player check failed (${rconStatus?.reason ?? 'unavailable'}).`,
+          };
+        }
+      }
+
+      if (this.#announceRconFn) {
+        await this.#announceRconFn(
+          id,
+          before,
+          `Server upgrading to Factorio ${targetVersion ?? context.targetImage}; stopping shortly.`,
+        ).catch(() => {});
+      }
+
+      const stopped = await this.#step(id, 'stop', record, before.server);
+      if (stopped.status !== 'succeeded' || stopped.after?.state !== 'exited' || stopped.after?.exitCode !== 0) {
+        return {
+          status: stopped.status === 'uncertain' ? 'uncertain' : 'failed',
+          forced: stopped.forced,
+          finalServerId: id,
+          trackedIds: [...trackedIds],
+          message: `Upgrade aborted during graceful stop: ${stopped.message}`,
+        };
+      }
+      activeEvaluation = await this.#evaluate(id);
+      if (!activeEvaluation.registration || !activeEvaluation.server
+        || !stoppedStates.has(activeEvaluation.server.state)
+        || activeEvaluation.ownership.status !== 'verified'
+        || activeEvaluation.ownership.conflicts.length
+        || activeEvaluation.drift.length
+        || !same(activeEvaluation.registration, before.registration)) {
+        return {
+          status: 'uncertain',
+          finalServerId: id,
+          trackedIds: [...trackedIds],
+          message: 'Container state, ownership or registration changed while stopping for upgrade; container remains stopped.',
+        };
+      }
+    }
+
+    // 3. Create verified protected pre-upgrade backup.
+    record.phase = 'backing-up';
+    record.message = 'Creating protected pre-upgrade backup before recreating the container.';
+    await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+    const backupOutcome = await this.#backup(
+      id,
+      record,
+      activeEvaluation,
+      { location: context.location, configuration: context.configuration },
+      true,
+    );
+    if (backupOutcome.status !== 'succeeded') {
+      return {
+        status: backupOutcome.status,
+        finalServerId: id,
+        trackedIds: [...trackedIds],
+        message: `Upgrade aborted because the protected pre-upgrade backup failed: ${backupOutcome.message}`,
+      };
+    }
+
+    record.preChangeBackupId = record.backupId;
+    record.targetImageId = pulledImage.id;
+    record.targetVersion = targetVersion;
+
+    // 4. Inspect full container spec and persist durably BEFORE removing the old container.
+    let oldSpec;
+    try {
+      oldSpec = await inspectContainerFull(this.#socketPath, id);
+      if (oldSpec.State?.Running) {
+        return {
+          status: 'failed',
+          finalServerId: id,
+          trackedIds: [...trackedIds],
+          message: 'The container started unexpectedly before recreation; upgrade aborted.',
+        };
+      }
+    } catch (error) {
+      return {
+        status: 'uncertain',
+        finalServerId: id,
+        trackedIds: [...trackedIds],
+        message: `Could not capture container specification before recreation (${error.message}); protected backup ${record.preChangeBackupId} was preserved.`,
+      };
+    }
+
+    record.previousContainerSpec = oldSpec;
+    record.phase = 'recreating';
+    record.message = `Protected backup ${record.preChangeBackupId} verified; recreating container on ${context.targetImage}.`;
+    await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+
+    let currentId = id;
+    const performRollback = async (errorExcerpt) => {
+      record.phase = 'rolling-back';
+      record.message = `Upgrade verification failed (${errorExcerpt}); automatically downgrading to ${record.previousVersion ?? record.previousImageId} and restoring backup ${record.preChangeBackupId}.`;
+      await this.#journal.update((current) => ({ ...current, [currentId]: { ...current[currentId], ...record } }));
+
+      if (currentId !== id) {
+        try {
+          await controlContainer(this.#socketPath, currentId, 'stop', {
+            graceSeconds: this.#grace,
+            timeoutMs: (this.#grace * 1000) + this.#margin,
+          });
+        } catch {
+          // Container may already be exited or failed to start; verify via inspect below.
+        }
+      }
+
+      let restoredId;
+      try {
+        const specForRollback = currentId === id
+          ? oldSpec
+          : await inspectContainerFull(this.#socketPath, currentId).catch(() => oldSpec);
+        const recreatedOld = await recreateManagedContainer(this.#socketPath, specForRollback, {
+          name: before.server.name,
+          newImage: record.previousImageId,
+          managedImageLabel: record.previousImage,
+        });
+        restoredId = recreatedOld.id;
+        trackedIds.add(restoredId);
+      } catch (rollbackCreateErr) {
+        return {
+          status: 'uncertain',
+          finalServerId: currentId,
+          trackedIds: [...trackedIds],
+          upgradeResult: {
+            rolledBack: false,
+            failedVersion: targetVersion,
+            failedImage: context.targetImage,
+            failedImageId: pulledImage.id,
+            restoredVersion: record.previousVersion,
+            restoredImageId: record.previousImageId,
+            errorExcerpt,
+          },
+          message: `Upgrade failed (${errorExcerpt}) and automatic downgrade container recreation failed (${rollbackCreateErr.message}). Protected backup ${record.preChangeBackupId} and previous imageId ${record.previousImageId} are recorded in the journal.`,
+        };
+      }
+
+      try {
+        const restoredSnapshot = await this.#inspectUnregisteredServer(restoredId);
+        if (!restoredSnapshot) {
+          throw new OperationError('Downgraded container was not visible in Docker inventory.', 503);
+        }
+        await this.#migrateServerIdentity(currentId, restoredId, record, {
+          view: context.location.view,
+          newServerSnapshot: restoredSnapshot,
+        });
+        currentId = restoredId;
+
+        const restoredEval = await this.#evaluate(restoredId);
+        const restoredProfile = await this.#restoreProfile(restoredEval.server);
+        if (!restoredEval.server || !restoredProfile) {
+          throw new OperationError('Downgraded container profile could not be verified before backup restore.', 409);
+        }
+        const restorePreview = await this.#backups.previewRestore({
+          view: context.location.view,
+          child: context.location.child,
+          serverId: restoredId,
+          backupId: record.preChangeBackupId,
+          loadingMode: restoredProfile.loadingMode,
+          imageId: record.previousImageId,
+        });
+        await this.#backups.restore({
+          view: context.location.view,
+          child: context.location.child,
+          serverId: restoredId,
+          backupId: record.preChangeBackupId,
+          operationId: record.id,
+          loadingMode: restoredProfile.loadingMode,
+          imageId: record.previousImageId,
+          expectedFingerprint: restorePreview.fingerprint,
+          preChangeBackupId: record.preChangeBackupId,
+          recheck: async () => {},
+          onState: async (state) => {
+            if (state.recovery) record.recovery = state.recovery;
+            record.rollbackRecoveryState = state;
+            await this.#journal.update((current) => ({ ...current, [restoredId]: { ...current[restoredId], ...record } }));
+          },
+        });
+
+        await controlContainer(this.#socketPath, restoredId, 'start', {
+          graceSeconds: this.#grace,
+          timeoutMs: this.#margin,
+        });
+        if (this.#settle) await sleepMs(this.#settle);
+        const verifyRestored = await inspectContainerFull(this.#socketPath, restoredId);
+        if (!verifyRestored.State?.Running) {
+          throw new OperationError(`Downgraded container exited with code ${verifyRestored.State?.ExitCode}.`, 409);
+        }
+
+        await this.#updatePolicies?.addFailedVersion(
+          restoredId,
+          [targetVersion, pulledImage.id].filter(Boolean),
+        );
+      } catch (restoreErr) {
+        await this.#updatePolicies?.addFailedVersion(
+          currentId,
+          [targetVersion, pulledImage.id].filter(Boolean),
+        ).catch(() => {});
+        return {
+          status: 'uncertain',
+          finalServerId: currentId,
+          trackedIds: [...trackedIds],
+          upgradeResult: {
+            rolledBack: false,
+            failedVersion: targetVersion,
+            failedImage: context.targetImage,
+            failedImageId: pulledImage.id,
+            restoredVersion: record.previousVersion,
+            restoredImageId: record.previousImageId,
+            restoredBackupId: record.preChangeBackupId,
+            errorExcerpt,
+          },
+          message: `Upgrade failed (${errorExcerpt}); container was recreated on ${record.previousImageId}, but pre-upgrade backup restore or restart failed (${restoreErr.message}).`,
+        };
+      }
+
+      return {
+        status: 'failed',
+        finalServerId: restoredId,
+        trackedIds: [...trackedIds],
+        upgradeResult: {
+          rolledBack: true,
+          failedVersion: targetVersion,
+          failedImage: context.targetImage,
+          failedImageId: pulledImage.id,
+          restoredVersion: record.previousVersion,
+          restoredImage: record.previousImage,
+          restoredImageId: record.previousImageId,
+          restoredBackupId: record.preChangeBackupId,
+          errorExcerpt,
+        },
+        message: `Upgrade to ${targetVersion ?? context.targetImage} failed (${errorExcerpt}). Automatically downgraded container to ${record.previousVersion ?? record.previousImageId}, restored pre-upgrade backup ${record.preChangeBackupId}, and restarted the previous version.`,
+      };
+    };
+
+    let newId;
+    try {
+      const recreated = await recreateManagedContainer(this.#socketPath, oldSpec, {
+        name: before.server.name,
+        newImage: context.targetImage,
+      });
+      newId = recreated.id;
+      trackedIds.add(newId);
+      const newSnapshot = await this.#inspectUnregisteredServer(newId);
+      if (!newSnapshot) {
+        throw new OperationError('Recreated container was not found in Docker discovery.', 503);
+      }
+      await this.#migrateServerIdentity(id, newId, record, {
+        view: context.location.view,
+        newServerSnapshot: newSnapshot,
+      });
+      currentId = newId;
+    } catch (error) {
+      return performRollback(`container recreation failed: ${error.message}`);
+    }
+
+    // 5. Start the upgraded container.
+    record.phase = 'starting';
+    record.message = `Starting upgraded container ${newId.slice(0, 12)} on ${context.targetImage}.`;
+    await this.#journal.update((current) => ({ ...current, [newId]: { ...current[newId], ...record } }));
+    try {
+      await controlContainer(this.#socketPath, newId, 'start', {
+        graceSeconds: this.#grace,
+        timeoutMs: this.#margin,
+      });
+    } catch (error) {
+      return performRollback(`failed to start upgraded container: ${error.message}`);
+    }
+
+    // 6. Post-upgrade health & startup log verification.
+    record.phase = 'verifying-health';
+    record.message = `Verifying container health and startup logs for ${targetVersion ?? context.targetImage}.`;
+    await this.#journal.update((current) => ({ ...current, [newId]: { ...current[newId], ...record } }));
+
+    const healthTimeoutMs = this.#upgradeHealthTimeoutMsOverride ?? (context.policy.healthTimeoutSeconds * 1000);
+    const startMs = Date.now();
+    const deadline = startMs + healthTimeoutMs;
+    let verificationPassed = false;
+    let verificationError = null;
+
+    while (Date.now() < deadline) {
+      let details;
+      try {
+        details = await inspectContainerFull(this.#socketPath, newId);
+      } catch (error) {
+        verificationError = `Unable to inspect upgraded container: ${error.message}`;
+        break;
+      }
+
+      const logs = await readContainerLogs(this.#socketPath, newId, AbortSignal.timeout(5000)).catch(() => ({ text: '' }));
+      const fatalLog = scanLogsForFatalErrors(logs.text);
+      if (fatalLog) {
+        verificationError = fatalLog;
+        break;
+      }
+
+      if (!details.State?.Running) {
+        verificationError = `Container exited unexpectedly with code ${details.State?.ExitCode ?? 'unknown'}`;
+        break;
+      }
+
+      const healthStatus = details.State?.Health?.Status ?? null;
+      if (healthStatus === 'unhealthy') {
+        verificationError = 'Docker healthcheck reported unhealthy';
+        break;
+      }
+      if (healthStatus === 'healthy') {
+        verificationPassed = true;
+        break;
+      }
+      if (healthStatus === null && (Date.now() - startMs) >= Math.min(healthTimeoutMs, this.#upgradeNoHealthcheckWaitMs)) {
+        verificationPassed = true;
+        break;
+      }
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await sleepMs(Math.min(this.#upgradePollMs, remaining));
+    }
+
+    if (!verificationPassed) {
+      return performRollback(verificationError || `Container did not pass health verification within ${Math.round(healthTimeoutMs / 1000)} s`);
+    }
+
+    if (this.#updatePolicies) {
+      const existingUpdate = await this.#updatePolicies.getServerState(newId).catch(() => null);
+      if (existingUpdate?.lastCheck) {
+        await this.#updatePolicies.recordCheckResult(newId, {
+          ...existingUpdate.lastCheck,
+          serverId: newId,
+          currentVersion: targetVersion,
+          currentImage: context.targetImage,
+          currentImageId: pulledImage.id,
+          updateAvailable: false,
+          reason: `Upgraded to ${targetVersion ?? context.targetImage}.`,
+        }).catch(() => {});
+      }
+    }
+
+    return {
+      status: 'succeeded',
+      finalServerId: newId,
+      trackedIds: [...trackedIds],
+      upgradeResult: {
+        rolledBack: false,
+        previousVersion: record.previousVersion,
+        previousImage: record.previousImage,
+        previousImageId: record.previousImageId,
+        newVersion: targetVersion,
+        newImage: context.targetImage,
+        newImageId: pulledImage.id,
+        preUpgradeBackupId: record.preChangeBackupId,
+      },
+      message: `Upgraded server to ${targetVersion ?? context.targetImage} (${pulledImage.id.slice(0, 19)}), verified container health/logs, and retained protected pre-upgrade backup ${record.preChangeBackupId}.`,
+    };
+  }
+
   async #execute(id, action, record, before, context, lockOwner) {
     let outcome;
     try {
@@ -865,6 +1576,7 @@ export class LifecycleController {
       else if (action === 'generate') outcome = await this.#generate(id, record, before, context);
       else if (action === 'apply-config') outcome = await this.#applyConfig(id, record, before, context);
       else if (action === 'apply-mods') outcome = await this.#applyMods(id, record, before, context);
+      else if (action === 'upgrade') outcome = await this.#upgrade(id, record, before, context);
       else if (action === 'update-player-lists') outcome = await this.#updatePlayerLists(id, record, before, context);
       else if (action === 'update-credentials') outcome = await this.#updateCredentials(id, record, before, context);
       else if (action === 'select') outcome = await this.#select(id, record, before, context);
@@ -876,13 +1588,18 @@ export class LifecycleController {
       console.error('Lifecycle operation failed unexpectedly:', error.message);
       outcome = { status: 'uncertain', message: 'The operation could not be verified.' };
     }
+    const finalId = outcome.finalServerId ?? record.serverId ?? id;
     if (outcome.status === 'succeeded' && ['start', 'restart'].includes(action) && record.selection) {
       record.selection.hasStarted = true;
     }
-    const final = { ...record, status: outcome.status, phase: 'finished', message: outcome.message,
+    const final = { ...record, serverId: finalId, status: outcome.status, phase: 'finished', message: outcome.message,
       finishedAt: this.#now().toISOString() };
     if (outcome.upload) final.generatedUpload = outcome.upload;
     if (outcome.pruneResult) final.pruneResult = outcome.pruneResult;
+    if (outcome.upgradeResult) final.upgradeResult = outcome.upgradeResult;
+    if (outcome.status === 'succeeded' && action === 'upgrade' && final.selection) {
+      final.selection = { ...final.selection, invalidated: true };
+    }
     if (outcome.status === 'succeeded' && action === 'restore' && final.selection) {
       final.selection = { ...final.selection, invalidated: true };
       final.message += ' The previous selection needs explicit review before another start.';
@@ -894,9 +1611,17 @@ export class LifecycleController {
         final.message += ' The selection state was returned to its pre-operation state.';
       }
     }
-    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups', 'apply-mods'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
+    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups', 'apply-mods', 'upgrade'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
     try {
-      await this.#journal.update((current) => ({ ...current, [id]: final }));
+      await this.#journal.update((current) => {
+        const next = { ...current };
+        if (finalId !== id) delete next[id];
+        for (const oldId of final.previousServerIds ?? []) {
+          if (oldId !== finalId) delete next[oldId];
+        }
+        next[finalId] = final;
+        return next;
+      });
     } catch (error) {
       // The durable record still says "running"; stay blocked until acknowledgement saves a result.
       final.journalUnresolved = true;
@@ -910,8 +1635,16 @@ export class LifecycleController {
         : 'The final result could not be saved durably. Controls stay blocked until it is acknowledged and saved.'];
       console.error('Operation journal update failed:', error.message);
     }
-    this.#latest.set(id, final);
+    if (finalId !== id) this.#latest.delete(id);
+    for (const oldId of final.previousServerIds ?? []) {
+      if (oldId !== finalId) this.#latest.delete(oldId);
+    }
+    this.#latest.set(finalId, final);
+    for (const tracked of outcome.trackedIds ?? [id, finalId]) {
+      this.#active.delete(tracked);
+    }
     this.#active.delete(id);
+    this.#active.delete(finalId);
     if (lockOwner && this.#dataMutationId === lockOwner) this.#dataMutationId = null;
   }
 

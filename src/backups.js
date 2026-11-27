@@ -3481,4 +3481,104 @@ export class BackupStore {
       await closeAll(tx?.handles ?? []);
     }
   }
+
+  async #rewriteManifestServerId(entryDir, oldId, newId) {
+    let manifest;
+    try {
+      manifest = await readManifest(entryDir);
+    } catch {
+      return;
+    }
+    if (!manifest || typeof manifest !== 'object' || manifest.serverId !== oldId) return;
+    const updated = { ...manifest, serverId: newId };
+    const tempName = `.manifest-${randomBytes(8).toString('hex')}.tmp`;
+    let writer;
+    try {
+      writer = await open(descriptorPath(entryDir, tempName), createFlags, 0o600);
+      await writer.writeFile(`${JSON.stringify(updated, null, 2)}\n`, 'utf8');
+      await writer.sync();
+      await writer.close();
+      writer = undefined;
+      await rename(descriptorPath(entryDir, tempName), descriptorPath(entryDir, manifestName));
+      await entryDir.sync();
+    } catch (error) {
+      await writer?.close().catch(() => {});
+      await unlink(descriptorPath(entryDir, tempName)).catch(() => {});
+      throw error;
+    }
+  }
+
+  async migrateServerDataDirectories(view, oldId, newId) {
+    if (typeof oldId !== 'string' || !/^[a-f0-9]{64}$/.test(oldId)
+      || typeof newId !== 'string' || !/^[a-f0-9]{64}$/.test(newId)) {
+      throw fail('Invalid server identifier for data directory migration.');
+    }
+    if (!view || oldId === newId) return { migrated: [] };
+
+    const handles = [];
+    const migrated = [];
+    try {
+      const root = await openDir(null, view);
+      handles.push(root);
+      const rootStat = await root.stat();
+      if (rootStat.uid !== process.geteuid() || (rootStat.mode & 0o077)) {
+        throw fail('The dedicated data view permissions changed; identity migration was blocked.');
+      }
+      const mount = await mountId(root);
+      const managerDir = await openDir(root, '.manager', { mount, optional: true, privateDir: true });
+      if (!managerDir) return { migrated };
+      handles.push(managerDir);
+
+      for (const category of ['backups', 'uploads', 'restores', 'worldgen']) {
+        const categoryDir = await openDir(managerDir, category, { mount, optional: true, privateDir: true });
+        if (!categoryDir) continue;
+        handles.push(categoryDir);
+
+        const oldDir = await openDir(categoryDir, oldId, { mount, optional: true, privateDir: true });
+        if (!oldDir) continue;
+        await oldDir.close();
+
+        const existingTarget = await openDir(categoryDir, newId, { mount, optional: true, privateDir: true });
+        if (existingTarget) {
+          await existingTarget.close();
+          throw fail(`Target .manager/${category}/${newId} directory already exists; identity migration was blocked.`);
+        }
+
+        await rename(descriptorPath(categoryDir, oldId), descriptorPath(categoryDir, newId));
+        await categoryDir.sync();
+        migrated.push(category);
+
+        if (category === 'backups' || category === 'uploads') {
+          const migratedDir = await openDir(categoryDir, newId, { mount, privateDir: true });
+          try {
+            const listing = await opendir(descriptorPath(migratedDir));
+            const childNames = [];
+            try {
+              for await (const entry of listing) {
+                if (entry.isDirectory()) childNames.push(entry.name);
+              }
+            } finally {
+              await listing.close().catch(() => {});
+            }
+            for (const childName of childNames) {
+              const entryDir = await openDir(migratedDir, childName, { mount, optional: true, privateDir: true });
+              if (!entryDir) continue;
+              try {
+                await this.#rewriteManifestServerId(entryDir, oldId, newId);
+              } finally {
+                await entryDir.close().catch(() => {});
+              }
+            }
+          } finally {
+            await migratedDir.close().catch(() => {});
+          }
+        }
+      }
+      return { migrated };
+    } catch (error) {
+      throw describe(error);
+    } finally {
+      await closeAll(handles);
+    }
+  }
 }

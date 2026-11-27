@@ -523,3 +523,48 @@ Traefik UDP constraints.
   `mod-settings.dat` and verifying SHA-256 hashes, swaps `mods/` via journaled
   renames (`recovery.directories: ['mods']`), and keeps the server stopped with
   explicit `rollback-preview` / `rollback` support.
+
+## Patch Checking & Automated Upgrades with Auto-Rollback (Phase 4)
+
+- **Durable update policy store (`src/updates.js`)**:
+  `UpdatePolicyStore` persists per-server settings (`autoCheckEnabled`,
+  `checkIntervalMinutes` 30–1440, `channel` `'stable' | 'latest' | 'pinned'`,
+  `autoUpgradeEnabled` opt-in, `requireZeroPlayers`, `healthTimeoutSeconds`
+  60–300), `lastCheckedAt`, `lastCheck`, and `failedVersions` atomically in
+  `update-policies.json` beside `STATE_FILE` (mode `0600`, fsynced, serialized
+  write queue). `checkLatestReleases()` queries
+  `https://factorio.com/api/latest-releases` with a strict 10 s timeout and
+  64 KiB cap (falling back gracefully when offline and inspecting local
+  `factoriotools/factorio` images via `inspectImage`).
+- **Seamless container recreation & identity migration (`src/docker.js`, `src/registrations.js`, `src/backups.js`, `src/operations.js`)**:
+  `recreateManagedContainer()` extracts the inspected container's configuration
+  (`Env`, `Entrypoint`, `Cmd`, `User`, `ExposedPorts`, `Labels` excluding stale
+  `factorio.version`, `HostConfig` mounts/ports/network/restart policy/limits,
+  and custom Docker networks), removes the stopped old container without
+  `v=1` (preserving mounts), and creates the replacement container under the
+  same name. Because Docker assigns a new 64-hex container ID,
+  `migrateServerIdentity()` atomically migrates registrations
+  (`replaceRegistration` preserving `registeredAt`), `.manager/{backups,uploads,restores,worldgen}/<id>`
+  (updating `manifest.serverId`), `operations.json`, `retention-policies.json`,
+  `config-templates.json`, and `update-policies.json` from `oldId` to `newId`.
+- **Managed upgrade pipeline & automatic downgrade (`src/operations.js`, `src/server.js`)**:
+  `POST /api/servers/{id}/upgrade/preview` checks adoption, ownership, drift,
+  upstream profile, disk space, and live custom mod compatibility against the
+  target Factorio version. `POST /api/servers/{id}/operations/upgrade` pulls
+  and verifies the target image before touching the running container, stops
+  gracefully (with RCON 0-player verification for unattended auto-upgrades),
+  creates a protected pre-upgrade backup, durably records `previousImageId` and
+  `previousContainerSpec`, recreates and starts the new container, and polls
+  Docker health and bounded container logs for fatal Factorio/mod errors. On
+  non-zero exit, `unhealthy` status, fatal log errors, or timeout, it
+  automatically stops the failed container, recreates the container pinned to
+  `previousImageId`, restores the protected pre-upgrade backup (since Factorio
+  saves are forward-compatible only), restarts the previous version, records the
+  bad version/imageId in `failedVersions` to prevent retry loops, and requires
+  operator acknowledgement.
+- **Unattended scheduler**: an `unref()`'d periodic `setInterval` in
+  `createApp` (cleaned up on `server.close()`) checks adopted servers on their
+  configured interval and triggers unattended upgrades only when
+  `autoUpgradeEnabled === true`, the target is not in `failedVersions`, no
+  incompatible mods are detected, no other operation/data mutation is active,
+  and `requireZeroPlayers` passes via local RCON (`onlineCount === 0`).

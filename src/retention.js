@@ -373,4 +373,22 @@ export class RetentionPolicyStore {
       return { backupId, protected: isProtected, protectedBackupIds };
     });
   }
+
+  async migrateServerId(oldId, newId) {
+    if (!serverIdPattern.test(oldId ?? '') || !serverIdPattern.test(newId ?? '')) {
+      throw new RetentionError('Invalid server identifier for retention migration.', 400);
+    }
+    if (oldId === newId) return { migrated: false };
+    return this.#update((state) => {
+      const existing = state.servers[oldId];
+      if (!existing) return { migrated: false };
+      state.servers[newId] = {
+        policy: validateRetentionPolicy(existing.policy),
+        protectedBackupIds: [...existing.protectedBackupIds],
+        updatedAt: new Date().toISOString(),
+      };
+      delete state.servers[oldId];
+      return { migrated: true };
+    });
+  }
 }

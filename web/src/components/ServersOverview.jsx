@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Archive,
   ArrowRight,
+  ArrowUpCircle,
   Check,
   Network,
   Play,
@@ -142,6 +143,12 @@ export function ServersOverview({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <StateBadge state={server.state} />
                       <OwnershipBadge server={server} />
+                      {server.updateStatus?.updateAvailable && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-300">
+                          <ArrowUpCircle className="h-3.5 w-3.5" />
+                          Update available: {server.version ?? server.updateStatus.currentVersion ?? 'unknown'} → {server.updateStatus.targetVersion}
+                        </span>
+                      )}
                       <ServerRconPill server={server} />
                     </div>
                   </div>

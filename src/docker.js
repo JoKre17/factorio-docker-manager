@@ -4,6 +4,16 @@ import { extractContainerNetworking } from './networking.js';
 import { resolveRconTargetsFromDetails } from './rcon.js';
 
 const factorioImage = /^(?:(?:docker\.io|index\.docker\.io)\/)?factoriotools\/factorio(?::[^/]+|@sha256:[a-f0-9]{64})?$/i;
+const imageIdPattern = /^sha256:[a-f0-9]{64}$/;
+
+function isManagedFactorioImage(image, labels = null) {
+  if (typeof image !== 'string') return false;
+  if (factorioImage.test(image)) return true;
+  if (imageIdPattern.test(image) && factorioImage.test(labels?.['factorio-docker-manager.managed-image'] ?? '')) {
+    return true;
+  }
+  return false;
+}
 
 function dockerGet(socketPath, path, signal) {
   return new Promise((resolve, reject) => {
@@ -60,7 +70,7 @@ export async function discoverInventory(socketPath, { selfId } = {}) {
 
   const networkProfiles = new Map();
   const candidates = containers.filter((container) => (
-    typeof container.Image === 'string' && factorioImage.test(container.Image)
+    isManagedFactorioImage(container.Image, container.Labels)
     && container.Labels?.['factorio-docker-manager.role'] !== 'worldgen'
   ));
   const candidateIds = new Set(candidates.map((container) => container.Id));
@@ -171,7 +181,7 @@ export async function inspectContainerRconTargets(socketPath, id) {
     throw new TypeError('Invalid container ID for RCON target inspection');
   }
   const details = await dockerGet(socketPath, `/containers/${id}/json`);
-  if (!details || details.Id !== id || !factorioImage.test(details.Config?.Image ?? '')) {
+  if (!details || details.Id !== id || !isManagedFactorioImage(details.Config?.Image ?? '', details.Config?.Labels)) {
     throw new Error('Container is missing or is not a Factorio candidate.');
   }
   return {
@@ -274,7 +284,7 @@ export async function readContainerLogs(socketPath, id, signal) {
     if (status) throw new Error(`Docker container inspection unavailable (HTTP ${status[1]}).`);
     throw error;
   }
-  if (!details || details.Id !== id || !factorioImage.test(details.Config?.Image ?? '')
+  if (!details || details.Id !== id || !isManagedFactorioImage(details.Config?.Image ?? '', details.Config?.Labels)
     || typeof details.Config?.Tty !== 'boolean') {
     throw new Error('Container is missing, is not a Factorio candidate, or has invalid Docker details.');
   }
@@ -740,4 +750,218 @@ export async function removeStoppedFactorioContainer(socketPath, id, { timeoutMs
       { status, definitive: status >= 400 && status < 500 },
     );
   }
+}
+
+export async function inspectImage(socketPath, imageRef, { timeoutMs = 10000 } = {}) {
+  if (typeof imageRef !== 'string' || (!factorioImage.test(imageRef) && !imageIdPattern.test(imageRef)) || /[\0\r\n]/.test(imageRef)) {
+    throw new TypeError('Invalid Factorio image reference or ID');
+  }
+  const { status, buffer } = await dockerRequest(socketPath, {
+    method: 'GET',
+    path: `/images/${encodeURIComponent(imageRef)}/json`,
+    timeoutMs,
+    maxBytes: 2 * 1024 * 1024,
+  });
+  if (status !== 200) {
+    const detail = parseDockerErrorMessage(buffer);
+    throw new DockerControlError(
+      `Docker image inspection failed for "${imageRef}" (HTTP ${status})${detail ? ` (${detail.slice(0, 200)})` : ''}.`,
+      { status, definitive: status >= 400 && status < 500 },
+    );
+  }
+  let parsed;
+  try { parsed = JSON.parse(buffer.toString('utf8')); } catch { parsed = null; }
+  if (!parsed || typeof parsed.Id !== 'string' || !parsed.Id) {
+    throw new DockerControlError('Docker returned invalid image inspection details.');
+  }
+  return {
+    id: parsed.Id,
+    labels: parsed.Config?.Labels && typeof parsed.Config.Labels === 'object' ? { ...parsed.Config.Labels } : {},
+    repoTags: Array.isArray(parsed.RepoTags) ? [...parsed.RepoTags] : [],
+  };
+}
+
+export async function inspectContainerFull(socketPath, id, { timeoutMs = 10000 } = {}) {
+  if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) {
+    throw new TypeError('Invalid container ID for inspection');
+  }
+  const { status, buffer } = await dockerRequest(socketPath, {
+    method: 'GET',
+    path: `/containers/${id}/json`,
+    timeoutMs,
+    maxBytes: 2 * 1024 * 1024,
+  });
+  if (status !== 200) {
+    const detail = parseDockerErrorMessage(buffer);
+    throw new DockerControlError(
+      `Docker container inspection failed (HTTP ${status})${detail ? ` (${detail.slice(0, 200)})` : ''}.`,
+      { status, definitive: status >= 400 && status < 500 },
+    );
+  }
+  let details;
+  try { details = JSON.parse(buffer.toString('utf8')); } catch { details = null; }
+  if (!details || details.Id !== id || !details.Config || !details.HostConfig
+    || !isManagedFactorioImage(details.Config.Image ?? '', details.Config.Labels)) {
+    throw new DockerControlError('Container is missing, is not a Factorio candidate, or has invalid Docker details.');
+  }
+  return details;
+}
+
+const preservedHostConfigKeys = [
+  'Binds',
+  'PortBindings',
+  'NetworkMode',
+  'RestartPolicy',
+  'ExtraHosts',
+  'Dns',
+  'CapDrop',
+  'SecurityOpt',
+  'ReadonlyRootfs',
+  'Tmpfs',
+  'Memory',
+  'NanoCpus',
+  'PidsLimit',
+  'LogConfig',
+];
+
+export async function recreateManagedContainer(socketPath, oldContainerSpec, {
+  name,
+  newImage,
+  managedImageLabel = null,
+  timeoutMs = 15000,
+} = {}) {
+  const oldId = oldContainerSpec?.Id;
+  if (typeof oldId !== 'string' || !/^[a-f0-9]{64}$/.test(oldId)) {
+    throw new TypeError('Invalid original container specification for recreation');
+  }
+  const resolvedName = typeof name === 'string' && name
+    ? name.replace(/^\//, '')
+    : (typeof oldContainerSpec?.Name === 'string' ? oldContainerSpec.Name.replace(/^\//, '') : '');
+  if (!/^[a-z0-9][a-z0-9_.-]{0,62}$/.test(resolvedName)) {
+    throw new TypeError('Invalid container name for recreation');
+  }
+  if (typeof newImage !== 'string' || (!factorioImage.test(newImage) && !imageIdPattern.test(newImage)) || /[\0\r\n]/.test(newImage)) {
+    throw new TypeError('Invalid target Factorio image for container recreation');
+  }
+
+  const oldConfig = oldContainerSpec.Config ?? {};
+  const oldHostConfig = oldContainerSpec.HostConfig ?? {};
+  const labels = oldConfig.Labels && typeof oldConfig.Labels === 'object' && !Array.isArray(oldConfig.Labels)
+    ? { ...oldConfig.Labels }
+    : {};
+  delete labels['factorio.version'];
+  if (imageIdPattern.test(newImage)) {
+    const fallbackRef = factorioImage.test(managedImageLabel ?? '')
+      ? managedImageLabel
+      : (factorioImage.test(oldConfig.Image ?? '') ? oldConfig.Image : 'factoriotools/factorio:stable');
+    labels['factorio-docker-manager.managed-image'] = fallbackRef;
+  } else {
+    delete labels['factorio-docker-manager.managed-image'];
+  }
+
+  const hostConfig = {};
+  for (const key of preservedHostConfigKeys) {
+    if (oldHostConfig[key] !== undefined && oldHostConfig[key] !== null) {
+      hostConfig[key] = structuredClone(oldHostConfig[key]);
+    }
+  }
+  if (Array.isArray(oldHostConfig.Mounts) && oldHostConfig.Mounts.length > 0) {
+    hostConfig.Mounts = structuredClone(oldHostConfig.Mounts);
+  } else if ((!Array.isArray(hostConfig.Binds) || hostConfig.Binds.length === 0) && Array.isArray(oldContainerSpec.Mounts)) {
+    const derivedBinds = oldContainerSpec.Mounts
+      .filter((m) => m && m.Destination && (m.Type === 'bind' ? m.Source : (m.Type === 'volume' && m.Name)))
+      .map((m) => `${m.Type === 'volume' ? m.Name : m.Source}:${m.Destination}:${m.RW === false ? 'ro' : 'rw'}`);
+    if (derivedBinds.length > 0) {
+      hostConfig.Binds = derivedBinds;
+    }
+  }
+
+  const body = {
+    Image: newImage,
+    Labels: labels,
+    HostConfig: hostConfig,
+  };
+  if (Array.isArray(oldConfig.Env)) body.Env = [...oldConfig.Env];
+  if (Array.isArray(oldConfig.Entrypoint)) body.Entrypoint = [...oldConfig.Entrypoint];
+  if (Array.isArray(oldConfig.Cmd)) body.Cmd = [...oldConfig.Cmd];
+  if (typeof oldConfig.User === 'string' && oldConfig.User.length > 0) body.User = oldConfig.User;
+  if (oldConfig.ExposedPorts && typeof oldConfig.ExposedPorts === 'object' && !Array.isArray(oldConfig.ExposedPorts)) {
+    body.ExposedPorts = structuredClone(oldConfig.ExposedPorts);
+  }
+
+  const oldNetworks = oldContainerSpec.NetworkSettings?.Networks;
+  const customNetworks = [];
+  if (oldNetworks && typeof oldNetworks === 'object' && !Array.isArray(oldNetworks)) {
+    const shortOldId = oldId.slice(0, 12);
+    for (const [netName, netConfig] of Object.entries(oldNetworks)) {
+      if (['bridge', 'host', 'none', 'default'].includes(netName)) continue;
+      if (!netConfig || typeof netConfig !== 'object') continue;
+      const endpoint = {};
+      if (Array.isArray(netConfig.Aliases)) {
+        const aliases = netConfig.Aliases.filter((alias) => typeof alias === 'string' && alias !== shortOldId && alias !== oldId);
+        if (aliases.length > 0) endpoint.Aliases = aliases;
+      }
+      customNetworks.push([netName, endpoint]);
+    }
+  }
+  const primaryCustomNet = customNetworks.find(([netName]) => netName === hostConfig.NetworkMode) ?? customNetworks[0] ?? null;
+  if (primaryCustomNet) {
+    body.NetworkingConfig = {
+      EndpointsConfig: {
+        [primaryCustomNet[0]]: primaryCustomNet[1],
+      },
+    };
+  }
+
+  // Remove the old stopped container WITHOUT v=1 or force=1 so volumes/binds stay untouched.
+  const delRes = await dockerRequest(socketPath, {
+    method: 'DELETE',
+    path: `/containers/${oldId}`,
+    timeoutMs,
+  });
+  if (delRes.status !== 204 && delRes.status !== 404) {
+    const detail = parseDockerErrorMessage(delRes.buffer);
+    throw new DockerControlError(
+      `Docker refused to remove the stopped container during recreation (HTTP ${delRes.status})${detail ? ` (${detail.slice(0, 200)})` : ''}.`,
+      { status: delRes.status, definitive: delRes.status >= 400 && delRes.status < 500 },
+    );
+  }
+
+  const createRes = await dockerRequest(socketPath, {
+    method: 'POST',
+    path: `/containers/create?name=${encodeURIComponent(resolvedName)}`,
+    body,
+    timeoutMs,
+  });
+  if (createRes.status !== 201) {
+    const detail = parseDockerErrorMessage(createRes.buffer);
+    throw new DockerControlError(
+      `Docker failed to create the replacement container (HTTP ${createRes.status})${detail ? ` (${detail.slice(0, 200)})` : ''}.`,
+      { status: createRes.status, definitive: createRes.status >= 400 && createRes.status < 500 },
+    );
+  }
+  let created;
+  try { created = JSON.parse(createRes.buffer.toString('utf8')); } catch { created = null; }
+  if (!created || typeof created.Id !== 'string' || !/^[a-f0-9]{64}$/.test(created.Id)) {
+    throw new DockerControlError('Docker returned an invalid container ID after recreation.');
+  }
+
+  for (const [netName, endpoint] of customNetworks) {
+    if (primaryCustomNet && netName === primaryCustomNet[0]) continue;
+    const connectRes = await dockerRequest(socketPath, {
+      method: 'POST',
+      path: `/networks/${encodeURIComponent(netName)}/connect`,
+      body: { Container: created.Id, EndpointConfig: endpoint },
+      timeoutMs,
+    });
+    if (connectRes.status !== 200 && connectRes.status !== 204) {
+      const detail = parseDockerErrorMessage(connectRes.buffer);
+      throw new DockerControlError(
+        `Docker failed to reattach network "${netName}" to recreated container (HTTP ${connectRes.status})${detail ? ` (${detail.slice(0, 200)})` : ''}.`,
+        { status: connectRes.status, definitive: false },
+      );
+    }
+  }
+
+  return { id: created.Id };
 }

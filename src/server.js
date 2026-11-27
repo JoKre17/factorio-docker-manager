@@ -8,6 +8,7 @@ import {
   discoverInventory,
   DockerControlError,
   inspectContainerRconTargets,
+  inspectImage,
   inspectSaveFolderConfiguration,
   inspectUpstreamRestoreProfile,
   readContainerLogs,
@@ -49,6 +50,13 @@ import {
 } from './security.js';
 import { listUploads, stageUpload, uploadMaxBytes, UploadError, validUploadName } from './uploads.js';
 import { MOD_MAX_BYTES, ModError, ModLibraryStore, validModName, validModVersion } from './mods.js';
+import {
+  checkLatestReleases,
+  defaultUpdatePolicy,
+  resolveTargetForChannel,
+  UpdateError,
+  UpdatePolicyStore,
+} from './updates.js';
 import { WorldGenError, worldGenLimits } from './worldgen.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -163,7 +171,30 @@ function json(response, status, value, headers = {}) {
   response.end(JSON.stringify(value));
 }
 
-async function withRegistration(server, registration, containers, ownershipContext, operations, networkProfiles) {
+function summarizeUpdateStatus(entry) {
+  const policy = entry?.policy ?? defaultUpdatePolicy;
+  const lastCheck = entry?.lastCheck ?? null;
+  return {
+    channel: policy.channel,
+    autoCheckEnabled: policy.autoCheckEnabled,
+    autoUpgradeEnabled: policy.autoUpgradeEnabled,
+    requireZeroPlayers: policy.requireZeroPlayers,
+    checkIntervalMinutes: policy.checkIntervalMinutes,
+    healthTimeoutSeconds: policy.healthTimeoutSeconds,
+    lastCheckedAt: entry?.lastCheckedAt ?? null,
+    updateAvailable: Boolean(lastCheck?.updateAvailable),
+    currentVersion: lastCheck?.currentVersion ?? null,
+    targetVersion: lastCheck?.targetVersion ?? null,
+    targetImage: lastCheck?.targetImage ?? null,
+    modCompatibilityWarningsCount: Array.isArray(lastCheck?.modCompatibilityWarnings)
+      ? lastCheck.modCompatibilityWarnings.length
+      : 0,
+    failedVersions: entry?.failedVersions ?? [],
+    error: lastCheck?.error ?? null,
+  };
+}
+
+async function withRegistration(server, registration, containers, ownershipContext, operations, networkProfiles, updateStates = {}) {
   const networking = buildServerNetworking(server, containers, networkProfiles);
   if (!registration) {
     return { ...server, networking, adopted: false, registrationStatus: 'discovered' };
@@ -183,6 +214,7 @@ async function withRegistration(server, registration, containers, ownershipConte
     reviewToken: drift.length && !ownership.conflicts.length && !hasPortConflict ? reviewToken(server, registration, ownership) : null,
     lifecycle,
     operation: operations.get(server.id),
+    updateStatus: summarizeUpdateStatus(updateStates[server.id]),
     managementBlocked: lifecycle.blockedReason !== null || hasPortConflict,
     managementBlockReason: lifecycle.blockedReason
       ?? lifecycle.portConflictReason
@@ -190,12 +222,12 @@ async function withRegistration(server, registration, containers, ownershipConte
   };
 }
 
-async function mergeInventory(servers, registrations, containers, ownershipContext, operations, networkProfiles) {
+async function mergeInventory(servers, registrations, containers, ownershipContext, operations, networkProfiles, updateStates = {}) {
   const byId = new Map(registrations.map((registration) => [registration.id, registration]));
   const inventory = await Promise.all(servers.map((server) => {
     const registration = byId.get(server.id);
     byId.delete(server.id);
-    return withRegistration(server, registration, containers, ownershipContext, operations, networkProfiles);
+    return withRegistration(server, registration, containers, ownershipContext, operations, networkProfiles, updateStates);
   }));
 
   for (const registration of byId.values()) {
@@ -219,6 +251,7 @@ async function mergeInventory(servers, registrations, containers, ownershipConte
       adopted: true,
       registrationStatus: 'missing',
       operation: operations.get(registration.id),
+      updateStatus: summarizeUpdateStatus(updateStates[registration.id]),
       managementBlocked: true,
       managementBlockReason: 'The registered container is missing; replacements are not adopted automatically.',
     });
@@ -244,6 +277,7 @@ export function createApp({
   operationsFilePath = join(dirname(stateFilePath), 'operations.json'),
   configTemplatesFilePath = join(dirname(stateFilePath), 'config-templates.json'),
   retentionFilePath = join(dirname(stateFilePath), 'retention-policies.json'),
+  updatePoliciesFilePath = join(dirname(stateFilePath), 'update-policies.json'),
   serverTemplatesFilePath = join(dirname(stateFilePath), 'server-templates.json'),
   traefikTemplateFilePath = process.env.TRAEFIK_TEMPLATE_FILE || null,
   auditFilePath = join(dirname(stateFilePath), 'audit.jsonl'),
@@ -271,6 +305,12 @@ export function createApp({
   staticDir = null,
   rconEnabled = parseOptionalBoolean('RCON_ENABLED', process.env.RCON_ENABLED, false),
   rconTimeoutMs = 5000,
+  fetchReleasesFn = null,
+  enableUpdateScheduler = true,
+  updateSchedulerIntervalMs = 60_000,
+  upgradePollMs = 1500,
+  upgradeNoHealthcheckWaitMs = 4000,
+  upgradeHealthTimeoutMsOverride = null,
 } = {}) {
   const rconIsEnabled = Boolean(rconEnabled);
   const resolvedStaticDir = resolveStaticRoot(staticDir);
@@ -280,6 +320,7 @@ export function createApp({
   const registrations = new RegistrationStore(stateFilePath);
   const configTemplates = new ConfigTemplateStore(configTemplatesFilePath);
   const retentionPolicies = new RetentionPolicyStore(retentionFilePath);
+  const updatePolicies = new UpdatePolicyStore(updatePoliciesFilePath, { nowFn });
   const serverTemplates = new ServerTemplateStore(serverTemplatesFilePath);
   let activeLogs = 0;
   let activeSaves = 0;
@@ -291,6 +332,7 @@ export function createApp({
   let activeRconRequests = 0;
   let activeModUploads = 0;
   let activeModLists = 0;
+  let activeUpdateChecks = 0;
   let creatingServer = false;
   const backups = new BackupStore({
     limits: backupLimitOverrides,
@@ -321,13 +363,246 @@ export function createApp({
     const server = { ...found, mappingFingerprint: ownership.mappingFingerprint, networking };
     return { registration, server, ownership, ownershipContext, networking, drift: driftFor(server, registration) };
   }
+  async function inspectUnregisteredServer(targetId) {
+    const { servers, containers, ownershipContext, networkProfiles } = await inventory();
+    const found = servers.find((item) => item.id === targetId);
+    if (!found) return null;
+    const ownership = await ownershipFor(found, containers, ownershipContext);
+    const networking = buildServerNetworking(found, containers, networkProfiles);
+    return { ...found, mappingFingerprint: ownership.mappingFingerprint, networking };
+  }
+  async function checkRconPlayersForServer(id, evaluation) {
+    if (!rconIsEnabled) {
+      return { available: false, reason: 'Local RCON is disabled (set RCON_ENABLED=1 to enable).' };
+    }
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!location) {
+      return { available: false, reason: 'Dedicated data mapping is unavailable to read rconpw.' };
+    }
+    const [password, targetInfo] = await Promise.all([
+      backups.readRconPassword({ view: location.view, child: location.child }),
+      inspectContainerRconTargets(dockerSocketPath, id),
+    ]);
+    if (!targetInfo.running || targetInfo.targets.length === 0) {
+      return { available: false, reason: 'No private loopback or Docker bridge RCON endpoint is available.' };
+    }
+    const statusResult = await runRconStatus({
+      targets: targetInfo.targets,
+      password,
+      timeoutMs: rconTimeoutMs,
+    });
+    return { available: true, ...statusResult };
+  }
+  async function announceRconForServer(id, evaluation, message) {
+    if (!rconIsEnabled) return;
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!location) return;
+    const [password, targetInfo] = await Promise.all([
+      backups.readRconPassword({ view: location.view, child: location.child }),
+      inspectContainerRconTargets(dockerSocketPath, id),
+    ]);
+    if (!targetInfo.running || targetInfo.targets.length === 0) return;
+    const sanitized = sanitizeRconAnnouncement(message);
+    await runRconCommand({
+      targets: targetInfo.targets,
+      password,
+      command: sanitized.wireMessage,
+      timeoutMs: rconTimeoutMs,
+    });
+  }
   const lifecycle = new LifecycleController({
     socketPath: dockerSocketPath, journalPath: operationsFilePath, evaluate, stopTimeoutSeconds, requestMarginMs, settleMs,
-    backups, configTemplates, retentionPolicies, modLibrary, nowFn,
+    backups, configTemplates, retentionPolicies, modLibrary, registrations, updatePolicies, nowFn,
     configuration: (server) => inspectSaveFolderConfiguration(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
     restoreProfile: (server) => inspectUpstreamRestoreProfile(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
+    inspectUnregisteredServer,
+    fetchReleasesFn,
+    checkRconPlayersFn: checkRconPlayersForServer,
+    announceRconFn: announceRconForServer,
     worldGenLimits: worldGenLimitOverrides, worldGenHooks, statfsFn,
+    upgradePollMs, upgradeNoHealthcheckWaitMs, upgradeHealthTimeoutMsOverride,
   });
+
+  async function checkServerUpdate(id, { channelOverride = null } = {}) {
+    const evalResult = await evaluate(id);
+    if (!evalResult.registration) {
+      throw new UpdateError('Only explicitly adopted servers support update checks.', 404);
+    }
+    if (!evalResult.server) {
+      throw new UpdateError('The registered container is missing.', 409);
+    }
+    const state = await updatePolicies.getServerState(id);
+    const channel = channelOverride ?? state.policy.channel;
+    const releases = await checkLatestReleases({ fetchReleasesFn, nowFn });
+
+    let localImage = null;
+    const candidateTag = channel === 'latest'
+      ? 'factoriotools/factorio:latest'
+      : (channel === 'stable' ? 'factoriotools/factorio:stable' : evalResult.server.image);
+    for (const ref of [...new Set([candidateTag, evalResult.server.image].filter(Boolean))]) {
+      try {
+        const inspected = await inspectImage(dockerSocketPath, ref);
+        localImage = { ...inspected, imageRef: ref };
+        break;
+      } catch {
+        // Image reference not pulled locally.
+      }
+    }
+
+    const resolved = resolveTargetForChannel({
+      server: evalResult.server,
+      channel,
+      releases,
+      localImage,
+    });
+
+    if (resolved.targetImage && (!localImage || localImage.imageRef !== resolved.targetImage)) {
+      try {
+        const targetInspected = await inspectImage(dockerSocketPath, resolved.targetImage);
+        resolved.targetImageId = targetInspected.id;
+      } catch {
+        // Target image has not been pulled yet.
+      }
+    }
+
+    let modCompatibilityWarnings = [];
+    const location = dataDirectoryFor(evalResult.server, evalResult.ownershipContext);
+    if (location && evalResult.ownership?.status === 'verified' && !evalResult.ownership.conflicts.length && !evalResult.drift.length) {
+      try {
+        const modsInfo = await backups.inspectServerMods({
+          view: location.view,
+          child: location.child,
+          serverVersion: resolved.targetVersion ?? evalResult.server.version,
+          modLibrary,
+        });
+        modCompatibilityWarnings = [
+          ...(modsInfo.compatibilityWarnings ?? []),
+          ...(modsInfo.dependencyWarnings ?? []),
+        ];
+      } catch {
+        // Best-effort mod compatibility preview during check; previewUpgrade enforces strictly.
+      }
+    }
+
+    const checkedAt = nowFn().toISOString();
+    const checkResult = {
+      serverId: id,
+      checkedAt,
+      channel,
+      currentVersion: evalResult.server.version ?? null,
+      currentImage: evalResult.server.image,
+      currentImageId: evalResult.server.imageId,
+      targetVersion: resolved.targetVersion,
+      targetImage: resolved.targetImage,
+      targetImageId: resolved.targetImageId,
+      updateAvailable: resolved.updateAvailable,
+      source: resolved.source,
+      reason: resolved.reason,
+      releases: {
+        stable: releases.stable,
+        experimental: releases.experimental,
+        error: releases.error,
+      },
+      modCompatibilityWarnings,
+      error: releases.error,
+    };
+    return updatePolicies.recordCheckResult(id, checkResult);
+  }
+
+  let runningUpdateTick = false;
+  async function runScheduledUpdateChecks() {
+    if (runningUpdateTick) return;
+    runningUpdateTick = true;
+    try {
+      const [adopted, allStates, opRecords] = await Promise.all([
+        registrations.list().catch(() => []),
+        updatePolicies.listAll().catch(() => ({})),
+        lifecycle.records().catch(() => ({ get: () => null })),
+      ]);
+      const nowMs = nowFn().getTime();
+      for (const reg of adopted) {
+        let entry = allStates[reg.id] ?? {
+          policy: { ...defaultUpdatePolicy },
+          failedVersions: [],
+          lastCheckedAt: null,
+          lastCheck: null,
+        };
+        if (!entry.policy.autoCheckEnabled) continue;
+
+        const lastMs = entry.lastCheckedAt ? Date.parse(entry.lastCheckedAt) : Number.NaN;
+        const intervalMs = entry.policy.checkIntervalMinutes * 60_000;
+        const isDue = !Number.isFinite(lastMs) || (nowMs - lastMs) >= intervalMs;
+        if (isDue) {
+          try {
+            entry = await checkServerUpdate(reg.id);
+          } catch {
+            continue;
+          }
+        }
+
+        if (!entry.policy.autoUpgradeEnabled || entry.policy.channel === 'pinned') continue;
+        if (!entry.lastCheck?.updateAvailable || !entry.lastCheck.targetImage) continue;
+
+        const targetVer = entry.lastCheck.targetVersion;
+        const targetImg = entry.lastCheck.targetImage;
+        const targetImgId = entry.lastCheck.targetImageId;
+        if ((targetVer && entry.failedVersions.includes(targetVer))
+          || (targetImg && entry.failedVersions.includes(targetImg))
+          || (targetImgId && entry.failedVersions.includes(targetImgId))) {
+          continue;
+        }
+        if (entry.lastCheck.modCompatibilityWarnings?.some((w) => w.status === 'incompatible')) {
+          continue;
+        }
+        if (lifecycle.isDataMutationActive()) continue;
+
+        let evaluation;
+        try {
+          evaluation = await evaluate(reg.id);
+        } catch {
+          continue;
+        }
+        if (!evaluation.registration || !evaluation.server) continue;
+        const lc = lifecycleFor(evaluation, opRecords.get(reg.id), opRecords.error);
+        if (!lc.upgrade.available) continue;
+
+        if (evaluation.server.state === 'running' && entry.policy.requireZeroPlayers) {
+          const rcon = await checkRconPlayersForServer(reg.id, evaluation).catch(() => ({ available: false }));
+          if (!rcon?.available || rcon.onlineCount !== 0) continue;
+        }
+
+        try {
+          const preview = await lifecycle.previewUpgrade(reg.id, {
+            targetImage: targetImg,
+            targetVersion: targetVer,
+          });
+          if (preview.failedVersionBlocked) continue;
+          if (preview.modCompatibilityWarnings?.some((w) => w.status === 'incompatible')) continue;
+          await lifecycle.request(reg.id, 'upgrade', {
+            token: preview.token,
+            previewToken: preview.fingerprint,
+            targetImage: preview.targetImage,
+            targetVersion: preview.targetVersion,
+            confirm: true,
+            autoUpgrade: true,
+          });
+          auditLog.record({
+            event: 'server.auto_upgrade',
+            actor: 'scheduler',
+            method: 'INTERNAL',
+            path: `/api/servers/${reg.id}/operations/upgrade`,
+            status: 202,
+            serverId: reg.id,
+            detail: `Auto-upgrade started to ${preview.targetVersion ?? preview.targetImage}`,
+          });
+        } catch {
+          // Safe fail-closed skip until next interval.
+        }
+      }
+    } finally {
+      runningUpdateTick = false;
+    }
+  }
   const server = createServer(async (request, response) => {
     const rawUrl = request.url ?? '';
     const queryIndex = rawUrl.indexOf('?');
@@ -1623,7 +1898,224 @@ export function createApp({
       return;
     }
 
-    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|apply-config|update-player-lists|update-credentials|prune-backups|apply-mods|acknowledge)$/.exec(request.url ?? '');
+    const updatesRoute = /^\/api\/servers\/([a-f0-9]{64})\/updates$/.exec(pathname);
+    if (updatesRoute) {
+      if (!['GET', 'PUT'].includes(request.method)) {
+        response.writeHead(405, { Allow: 'GET, PUT', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        const stored = await registrations.list();
+        if (!stored.some((item) => item.id === updatesRoute[1])) {
+          throw new UpdateError('Only explicitly adopted servers have update settings.', 404);
+        }
+        if (request.method === 'GET') {
+          const state = await updatePolicies.getServerState(updatesRoute[1]);
+          json(response, 200, {
+            serverId: updatesRoute[1],
+            ...state,
+            defaults: defaultUpdatePolicy,
+            rconEnabled: rconIsEnabled,
+          });
+          return;
+        }
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new UpdateError('Update policy requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 8192) throw new UpdateError('Update policy request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new UpdateError('Update policy request requires a JSON object body.', 400);
+        }
+        const state = await updatePolicies.setServerPolicy(updatesRoute[1], body);
+        json(response, 200, {
+          serverId: updatesRoute[1],
+          ...state,
+          defaults: defaultUpdatePolicy,
+          rconEnabled: rconIsEnabled,
+        });
+      } catch (error) {
+        const headers = request.method === 'PUT' && !request.complete ? { Connection: 'close' } : {};
+        if (request.method === 'PUT') request.resume();
+        const known = error instanceof UpdateError || error instanceof RegistrationError;
+        if (!known) console.error('Update policy request failed:', error.message);
+        if (!response.destroyed) {
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'Update settings could not be accessed.',
+          }, headers);
+        }
+      }
+      return;
+    }
+
+    const updatesCheckRoute = /^\/api\/servers\/([a-f0-9]{64})\/updates\/check$/.exec(pathname);
+    if (updatesCheckRoute) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeUpdateChecks >= 4) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        json(response, 503, { error: 'Too many update checks in progress; retry shortly.' }, headers);
+        return;
+      }
+      activeUpdateChecks++;
+      try {
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 4096) throw new UpdateError('Update check request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        const rawText = Buffer.concat(chunks).toString('utf8').trim();
+        let body = {};
+        if (rawText.length > 0) {
+          if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+            throw new UpdateError('Update check requests must be JSON.', 400);
+          }
+          try { body = JSON.parse(rawText); } catch { body = null; }
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new UpdateError('Update check body must be a JSON object.', 400);
+          }
+        }
+        const channelOverride = body.channel !== undefined ? body.channel : null;
+        if (channelOverride !== null && !['stable', 'latest', 'pinned'].includes(channelOverride)) {
+          throw new UpdateError('Update channel must be stable, latest, or pinned.', 400);
+        }
+        const state = await checkServerUpdate(updatesCheckRoute[1], { channelOverride });
+        json(response, 200, {
+          serverId: updatesCheckRoute[1],
+          ...state,
+          defaults: defaultUpdatePolicy,
+          rconEnabled: rconIsEnabled,
+        });
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof UpdateError || error instanceof RegistrationError;
+        if (!known) console.error('Update check failed:', error.message);
+        if (!response.destroyed) {
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'Update check failed.',
+          }, headers);
+        }
+      } finally {
+        activeUpdateChecks--;
+      }
+      return;
+    }
+
+    const updatesClearFailedRoute = /^\/api\/servers\/([a-f0-9]{64})\/updates\/clear-failed$/.exec(pathname);
+    if (updatesClearFailedRoute) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new UpdateError('Clear failed version requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 2048) throw new UpdateError('Clear failed version request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.version !== 'string') {
+          throw new UpdateError('A JSON object with a "version" string is required.', 400);
+        }
+        const stored = await registrations.list();
+        if (!stored.some((item) => item.id === updatesClearFailedRoute[1])) {
+          throw new UpdateError('Only explicitly adopted servers have update settings.', 404);
+        }
+        const state = await updatePolicies.clearFailedVersion(updatesClearFailedRoute[1], body.version);
+        json(response, 200, {
+          serverId: updatesClearFailedRoute[1],
+          ...state,
+          defaults: defaultUpdatePolicy,
+          rconEnabled: rconIsEnabled,
+        });
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof UpdateError || error instanceof RegistrationError;
+        if (!known) console.error('Clear failed version request failed:', error.message);
+        if (!response.destroyed) {
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'Could not clear failed version.',
+          }, headers);
+        }
+      }
+      return;
+    }
+
+    const upgradePreviewRoute = /^\/api\/servers\/([a-f0-9]{64})\/upgrade\/preview$/.exec(pathname);
+    if (upgradePreviewRoute) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeRecoveryPreviews >= 1) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        json(response, 503, { error: 'Another preview is already running; retry shortly.' }, headers);
+        return;
+      }
+      activeRecoveryPreviews++;
+      try {
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 8192) throw new UpdateError('Upgrade preview request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        const rawText = Buffer.concat(chunks).toString('utf8').trim();
+        let body = {};
+        if (rawText.length > 0) {
+          if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+            throw new UpdateError('Upgrade preview requests must be JSON.', 400);
+          }
+          try { body = JSON.parse(rawText); } catch { body = null; }
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new UpdateError('Upgrade preview body must be a JSON object.', 400);
+          }
+        }
+        json(response, 200, await lifecycle.previewUpgrade(upgradePreviewRoute[1], body));
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof OperationError || error instanceof BackupError
+          || error instanceof ModError || error instanceof UpdateError;
+        if (!known) console.error('Upgrade preview failed:', error.message);
+        if (!response.destroyed) {
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'Upgrade preview is unavailable.',
+          }, headers);
+        }
+      } finally {
+        activeRecoveryPreviews--;
+      }
+      return;
+    }
+
+    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|apply-config|update-player-lists|update-credentials|prune-backups|apply-mods|upgrade|acknowledge)$/.exec(request.url ?? '');
     if (operation) {
       if (request.method !== 'POST') {
         response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
@@ -1672,7 +2164,7 @@ export function createApp({
         const known = error instanceof OperationError || error instanceof RegistrationError
           || error instanceof BackupError || error instanceof WorldGenError
           || error instanceof ConfigTemplateError || error instanceof RetentionError
-          || error instanceof ModError;
+          || error instanceof ModError || error instanceof UpdateError;
         if (!known) console.error('Lifecycle request failed:', error.message);
         if (!response.destroyed) json(response, known ? error.statusCode : 503, {
           error: known ? error.message : 'Docker inspection failed; no operation was started.',
@@ -2388,12 +2880,15 @@ export function createApp({
 
     if (pathname === '/api/servers') {
       try {
-        const [{ servers, containers, ownershipContext, networkProfiles }, adopted, operations] = await Promise.all([
+        const [{ servers, containers, ownershipContext, networkProfiles }, adopted, operations, updateStates] = await Promise.all([
           inventory(),
           registrations.list(),
           lifecycle.records(),
+          updatePolicies.listAll().catch(() => ({})),
         ]);
-        json(response, 200, { servers: await mergeInventory(servers, adopted, containers, ownershipContext, operations, networkProfiles) });
+        json(response, 200, {
+          servers: await mergeInventory(servers, adopted, containers, ownershipContext, operations, networkProfiles, updateStates),
+        });
       } catch (error) {
         console.error('Server inventory failed:', error.message);
         if (error instanceof RegistrationError) {
@@ -2408,6 +2903,24 @@ export function createApp({
     response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     response.end('Not found\n');
   });
+
+  let updateTimer = null;
+  if (enableUpdateScheduler && dockerSocketPath) {
+    updateTimer = setInterval(() => {
+      runScheduledUpdateChecks().catch((error) => {
+        console.error('Scheduled update check failed:', error.message);
+      });
+    }, updateSchedulerIntervalMs);
+    updateTimer.unref?.();
+    server.on('close', () => {
+      if (updateTimer) {
+        clearInterval(updateTimer);
+        updateTimer = null;
+      }
+    });
+  }
+
   server.auditLog = auditLog;
+  server.runScheduledUpdateChecks = runScheduledUpdateChecks;
   return server;
 }

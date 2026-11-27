@@ -12,6 +12,7 @@ export const ACTION_LABELS = Object.freeze({
   'update-credentials': 'Update server credentials',
   'prune-backups': 'Prune expired backups',
   'apply-mods': 'Apply mod changes',
+  upgrade: 'Upgrade Factorio',
   acknowledge: 'Acknowledge result',
 });
 
