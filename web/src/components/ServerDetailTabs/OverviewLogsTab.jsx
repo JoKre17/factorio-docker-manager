@@ -1,15 +1,31 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, HardDrive, Network, RefreshCw, ShieldAlert, Terminal, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  HardDrive,
+  History,
+  Network,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Terminal,
+  Trash2,
+} from 'lucide-react';
 import { apiJson } from '../../api.js';
 import { RconControlsCard } from '../RconStatus.jsx';
+import { formatLocalTime } from '../../utils/format.js';
 
-export function OverviewLogsTab({ server, busyAction, actions }) {
+export function OverviewLogsTab({ server, busyAction, actions, wideMode = false }) {
   const [logsText, setLogsText] = useState('');
   const [logsTruncated, setLogsTruncated] = useState(false);
   const [logsUpdatedAt, setLogsUpdatedAt] = useState(null);
   const [logsLoading, setLogsLoading] = useState(false);
   const [logsError, setLogsError] = useState('');
   const abortRef = useRef(null);
+
+  const [historyData, setHistoryData] = useState(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
 
   const loadLogs = useCallback(async () => {
     if (!server || server.registrationStatus === 'missing') return;
@@ -34,10 +50,31 @@ export function OverviewLogsTab({ server, busyAction, actions }) {
     }
   }, [server?.id, server?.registrationStatus]);
 
+  const loadHistory = useCallback(async () => {
+    if (!server?.adopted) {
+      setHistoryData(null);
+      return;
+    }
+    setHistoryLoading(true);
+    setHistoryError('');
+    try {
+      const data = await apiJson(`/api/servers/${server.id}/history`);
+      setHistoryData(data);
+    } catch (err) {
+      setHistoryError(err.message);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [server?.id, server?.adopted]);
+
   useEffect(() => {
     loadLogs();
     return () => abortRef.current?.abort();
   }, [loadLogs]);
+
+  useEffect(() => {
+    loadHistory();
+  }, [loadHistory, server?.operation?.id, server?.operation?.status]);
 
   const net = server.networking;
   const formatEndpoint = (ep) =>
@@ -47,236 +84,333 @@ export function OverviewLogsTab({ server, busyAction, actions }) {
     (ep) => ep.role === 'game' && ep.protocol === 'udp' && ep.hostPort !== null,
   );
 
-  return (
-    <div className="space-y-6">
-      <RconControlsCard server={server} />
+  const canRollbackNow = (
+    server.state === 'exited'
+    && server.ownership?.status === 'verified'
+    && !(server.drift?.length)
+  );
 
-      {/* Status & Ownership Grid */}
-      <div className="grid gap-4 md:grid-cols-2">
-        <div className="card space-y-3 p-5">
-          <h3 className="text-sm font-semibold text-slate-100">Container Diagnostics</h3>
-          <dl className="grid grid-cols-2 gap-y-2 text-xs">
-            <dt className="text-slate-400">Docker State</dt>
-            <dd className="font-medium text-slate-100">{server.state}</dd>
-            <dt className="text-slate-400">Docker Health</dt>
-            <dd className="text-slate-200">{server.health ?? 'not available'}</dd>
-            <dt className="text-slate-400">Factorio Readiness</dt>
-            <dd className="text-amber-300">not verified</dd>
-            <dt className="text-slate-400">Exit Code</dt>
-            <dd className="font-mono text-slate-200">{server.exitCode === null ? '—' : server.exitCode}</dd>
-            <dt className="text-slate-400">Restart Policy</dt>
-            <dd className="text-slate-200">{server.restartPolicy ?? 'unknown'}</dd>
-            <dt className="text-slate-400">Image</dt>
-            <dd className="truncate font-mono text-slate-200" title={server.image}>{server.image}</dd>
-          </dl>
-          {server.lifecycle?.restartPolicyWarning && (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-200">
-              {server.lifecycle.restartPolicyWarning}
-            </div>
-          )}
+  const statusPillClass = (status) => {
+    if (status === 'succeeded') return 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300';
+    if (status === 'running') return 'border-amber-500/30 bg-amber-500/15 text-amber-300';
+    return 'border-red-500/30 bg-red-500/15 text-red-300';
+  };
+
+  const logsCard = (
+    <div className={`card overflow-hidden ${wideMode ? '2xl:sticky 2xl:top-6' : ''}`}>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#2a3441] px-5 py-3.5">
+        <div className="flex items-center gap-2">
+          <Terminal className="h-4 w-4 text-amber-400" />
+          <h3 className="text-sm font-semibold text-slate-100">Docker Container Logs</h3>
         </div>
-
-        <div className="card space-y-3 p-5">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-100">Ownership, Drift &amp; Mounts</h3>
-            {server.reviewToken && (
-              <button
-                type="button"
-                disabled={busyAction}
-                onClick={() => actions.reviewDrift(server)}
-                className="btn-primary btn-sm"
-              >
-                Review &amp; Accept Drift
-              </button>
-            )}
-          </div>
-
-          <p className="text-xs text-slate-300">
-            {server.adopted
-              ? server.managementBlockReason
-              : 'This container is discovered only. Adopt it to record its snapshot and enable verified checks.'}
-          </p>
-
-          {server.ownership && (
-            <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-2.5 text-xs">
-              <span className="text-slate-400">Ownership: </span>
-              <strong className={server.ownership.status === 'verified' ? 'text-emerald-300' : 'text-amber-300'}>
-                {server.ownership.status}
-              </strong>
-              {[...(server.ownership.conflicts ?? []), ...(server.ownership.issues ?? [])].length > 0 && (
-                <p className="mt-1 text-red-300">
-                  {[...server.ownership.conflicts, ...server.ownership.issues].join(' ')}
-                </p>
-              )}
-            </div>
-          )}
-
-          {server.drift?.length > 0 && (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-100">
-              <div className="font-semibold">Changes since registration:</div>
-              <ul className="mt-1 list-disc space-y-0.5 pl-4 font-mono text-[11px]">
-                {server.drift.map((change, idx) => (
-                  <li key={idx}>
-                    {change.field}: {JSON.stringify(change.previous)} → {JSON.stringify(change.current)}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          <div>
-            <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-400">
-              <HardDrive className="h-3.5 w-3.5" />
-              <span>Mounts</span>
-            </div>
-            {server.mounts?.length ? (
-              <ul className="space-y-1 text-xs font-mono text-slate-300">
-                {server.mounts.map((mount, idx) => (
-                  <li key={idx} className="break-all rounded bg-[#0f1419] px-2.5 py-1.5">
-                    {mount.type}: {mount.name ?? mount.source} → {mount.destination}
-                    {mount.readWrite ? '' : ' (read-only)'}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="text-xs text-slate-500">No mounts</p>
-            )}
-          </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => { setLogsText(''); setLogsUpdatedAt(null); setLogsError(''); }}
+            className="btn-ghost btn-sm"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Clear
+          </button>
+          <button
+            type="button"
+            disabled={logsLoading || server.registrationStatus === 'missing'}
+            onClick={loadLogs}
+            className="btn-secondary btn-sm"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${logsLoading ? 'animate-spin' : ''}`} />
+            {logsLoading ? 'Loading...' : 'Refresh Logs'}
+          </button>
         </div>
       </div>
 
-      {/* Networking & Endpoints Breakdown */}
-      <div className="card space-y-4 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Network className="h-4 w-4 text-amber-400" />
-            <h3 className="text-sm font-semibold text-slate-100">Endpoints &amp; Networking</h3>
-          </div>
-          <span className="rounded-md border border-[#2a3441] bg-[#0f1419] px-2.5 py-0.5 text-xs text-slate-300">
-            Mode: <strong>{net?.networkMode ?? server.networkMode ?? 'unknown'}</strong>
-            {net?.isHostNetwork ? ' (host network namespace)' : ''}
-          </span>
+      <div className="border-b border-[#2a3441] bg-[#1e2631]/40 px-5 py-2 text-xs text-slate-400">
+        Logs may contain credentials or sensitive information. Bounded snapshot (latest 200 lines / up to 256 KiB).
+        {logsTruncated && <span className="ml-2 font-medium text-amber-300">Output truncated to recent bytes.</span>}
+        {logsUpdatedAt && <span className="ml-2 text-slate-300">Updated {logsUpdatedAt.toLocaleTimeString()}</span>}
+      </div>
+
+      {logsError && (
+        <div className="m-4 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
+          Unable to load logs: {logsError}
         </div>
+      )}
 
-        <div className="grid gap-4 md:grid-cols-3 text-xs">
-          <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-3">
-            <div className="mb-1.5 font-semibold text-slate-300">Configured Endpoints</div>
-            <ul className="space-y-1 font-mono text-slate-400">
-              {net?.configured?.length
-                ? net.configured.map((ep, idx) => <li key={idx}>{formatEndpoint(ep)}</li>)
-                : <li>None</li>}
-            </ul>
-          </div>
+      <pre className={`overflow-auto bg-[#0f1419] p-4 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap break-words ${wideMode ? 'max-h-[44rem]' : 'max-h-96'}`}>
+        {server.registrationStatus === 'missing'
+          ? 'Logs unavailable because the registered container is missing.'
+          : logsLoading && !logsText
+            ? 'Loading recent logs...'
+            : logsText || '(no log output returned)'}
+      </pre>
+    </div>
+  );
 
-          <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-3">
-            <div className="mb-1.5 font-semibold text-slate-300">Published (Live)</div>
-            <ul className="space-y-1 font-mono text-slate-400">
-              {net?.published?.length
-                ? net.published.map((ep, idx) => <li key={idx}>{formatEndpoint(ep)}</li>)
-                : <li>{server.state === 'running' ? 'None' : `None (container ${server.state})`}</li>}
-            </ul>
-          </div>
-
-          <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-3">
-            <div className="mb-1.5 font-semibold text-slate-300">Advertised Endpoints</div>
-            <ul className="space-y-1 text-slate-400">
-              {net?.advertised?.endpoints?.length
-                ? net.advertised.endpoints.map((ep, idx) => (
-                  <li key={idx} className="font-mono">{ep.address} (reachability unverified)</li>
-                ))
-                : <li>Unknown (external reachability not verified)</li>}
-            </ul>
+  const historyCard = server.adopted ? (
+    <div className="card overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#2a3441] px-5 py-3.5">
+        <div className="flex items-center gap-2">
+          <History className="h-4 w-4 text-amber-400" />
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">Server Activity &amp; Rollback History</h3>
+            <p className="text-xs text-slate-400">
+              Recent actions performed on this server. Changes that replaced server files include a rollback point to restore the prior state.
+            </p>
           </div>
         </div>
+        <button type="button" onClick={loadHistory} disabled={historyLoading} className="btn-secondary btn-sm">
+          <RefreshCw className={`h-3.5 w-3.5 ${historyLoading ? 'animate-spin' : ''}`} />
+          Refresh
+        </button>
+      </div>
 
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          {net?.rcon?.exposed ? (
-            <div className="flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-red-200">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
-              <div>
-                <div className="font-semibold">RCON Privacy Warning</div>
-                <ul className="mt-1 list-disc pl-4">
-                  {(net.rcon.warnings || []).map((w, idx) => <li key={idx}>{w}</li>)}
+      {historyError && (
+        <div className="m-4 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
+          Unable to load history: {historyError}
+        </div>
+      )}
+
+      {!historyLoading && (!historyData?.entries || historyData.entries.length === 0) ? (
+        <div className="p-5 text-xs text-slate-400">No recorded operations or audit events yet for this server.</div>
+      ) : (
+        <div className="max-h-96 divide-y divide-[#2a3441] overflow-y-auto">
+          {(historyData?.entries || []).map((entry) => (
+            <div key={entry.id} className="flex flex-wrap items-start justify-between gap-3 px-5 py-3 text-xs hover:bg-[#1e2631]/40">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-slate-100">{entry.label}</span>
+                  <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase ${statusPillClass(entry.status)}`}>
+                    {entry.status}
+                  </span>
+                  {entry.timestamp && (
+                    <span className="text-[11px] text-slate-400">{formatLocalTime(entry.timestamp)}</span>
+                  )}
+                  {entry.directories?.length > 0 && (
+                    <span className="rounded bg-[#0f1419] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                      {entry.directories.join(', ')}
+                    </span>
+                  )}
+                </div>
+                {entry.message && (
+                  <p className="text-slate-300 line-clamp-2">{entry.message}</p>
+                )}
+              </div>
+
+              {entry.rollbackAvailable && (
+                <div className="flex shrink-0 flex-col items-end gap-1">
+                  <button
+                    type="button"
+                    disabled={busyAction || !canRollbackNow}
+                    onClick={() => actions.previewRollback(server, entry.rollbackId, entry)}
+                    className="btn-secondary btn-sm"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Roll back before this change
+                  </button>
+                  {!canRollbackNow && (
+                    <span className="text-[10px] text-amber-300/90">
+                      {server.state !== 'exited' ? 'Stop server to roll back' : 'Verify ownership & clear drift to roll back'}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  return (
+    <div className={wideMode ? 'grid gap-6 2xl:grid-cols-12' : 'space-y-6'}>
+      <div className={wideMode ? 'space-y-6 2xl:col-span-7' : 'space-y-6'}>
+        <RconControlsCard server={server} />
+
+        {/* Status & Ownership Grid */}
+        <div className="grid gap-4 md:grid-cols-2">
+          <div className="card space-y-3 p-5">
+            <h3 className="text-sm font-semibold text-slate-100">Container Diagnostics</h3>
+            <dl className="grid grid-cols-2 gap-y-2 text-xs">
+              <dt className="text-slate-400">Docker State</dt>
+              <dd className="font-medium text-slate-100">{server.state}</dd>
+              <dt className="text-slate-400">Docker Health</dt>
+              <dd className="text-slate-200">{server.health ?? 'not available'}</dd>
+              <dt className="text-slate-400">Factorio Readiness</dt>
+              <dd className="text-amber-300">not verified</dd>
+              <dt className="text-slate-400">Exit Code</dt>
+              <dd className="font-mono text-slate-200">{server.exitCode === null ? '—' : server.exitCode}</dd>
+              <dt className="text-slate-400">Restart Policy</dt>
+              <dd className="text-slate-200">{server.restartPolicy ?? 'unknown'}</dd>
+              <dt className="text-slate-400">Image</dt>
+              <dd className="truncate font-mono text-slate-200" title={server.image}>{server.image}</dd>
+            </dl>
+            {server.lifecycle?.restartPolicyWarning && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-200">
+                {server.lifecycle.restartPolicyWarning}
+              </div>
+            )}
+          </div>
+
+          <div className="card space-y-3 p-5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-100">Ownership, Drift &amp; Mounts</h3>
+              {server.reviewToken && (
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => actions.reviewDrift(server)}
+                  className="btn-primary btn-sm"
+                >
+                  Review &amp; Accept Drift
+                </button>
+              )}
+            </div>
+
+            <p className="text-xs text-slate-300">
+              {server.adopted
+                ? server.managementBlockReason
+                : 'This container is discovered only. Adopt it to record its snapshot and enable verified checks.'}
+            </p>
+
+            {server.ownership && (
+              <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-2.5 text-xs">
+                <span className="text-slate-400">Ownership: </span>
+                <strong className={server.ownership.status === 'verified' ? 'text-emerald-300' : 'text-amber-300'}>
+                  {server.ownership.status}
+                </strong>
+                {[...(server.ownership.conflicts ?? []), ...(server.ownership.issues ?? [])].length > 0 && (
+                  <p className="mt-1 text-red-300">
+                    {[...server.ownership.conflicts, ...server.ownership.issues].join(' ')}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {server.drift?.length > 0 && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-100">
+                <div className="font-semibold">Changes since registration:</div>
+                <ul className="mt-1 list-disc space-y-0.5 pl-4 font-mono text-[11px]">
+                  {server.drift.map((change, idx) => (
+                    <li key={idx}>
+                      {change.field}: {JSON.stringify(change.previous)} → {JSON.stringify(change.current)}
+                    </li>
+                  ))}
                 </ul>
               </div>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-emerald-200">
-              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-              <span>RCON ({net?.rcon?.port ?? 27015}/tcp): private (unpublished or loopback-only)</span>
-            </div>
-          )}
+            )}
 
-          {gameUdpEp && (
-            <div className="rounded-lg border border-[#2a3441] bg-[#0f1419] px-3 py-2 text-slate-300">
-              <span className="text-slate-400">DNS SRV hint: </span>
-              <code className="font-mono text-amber-300">
-                _factorio._udp.&lt;hostname&gt; IN SRV 0 5 {gameUdpEp.hostPort} &lt;target-host&gt;.
-              </code>
+            <div>
+              <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-400">
+                <HardDrive className="h-3.5 w-3.5" />
+                <span>Mounts</span>
+              </div>
+              {server.mounts?.length ? (
+                <ul className="space-y-1 text-xs font-mono text-slate-300">
+                  {server.mounts.map((mount, idx) => (
+                    <li key={idx} className="break-all rounded bg-[#0f1419] px-2.5 py-1.5">
+                      {mount.type}: {mount.name ?? mount.source} → {mount.destination}
+                      {mount.readWrite ? '' : ' (read-only)'}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-slate-500">No mounts</p>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {historyCard}
+
+        {/* Networking & Endpoints Breakdown */}
+        <div className="card space-y-4 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Network className="h-4 w-4 text-amber-400" />
+              <h3 className="text-sm font-semibold text-slate-100">Endpoints &amp; Networking</h3>
+            </div>
+            <span className="rounded-md border border-[#2a3441] bg-[#0f1419] px-2.5 py-0.5 text-xs text-slate-300">
+              Mode: <strong>{net?.networkMode ?? server.networkMode ?? 'unknown'}</strong>
+              {net?.isHostNetwork ? ' (host network namespace)' : ''}
+            </span>
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-3 text-xs">
+            <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-3">
+              <div className="mb-1.5 font-semibold text-slate-300">Configured Endpoints</div>
+              <ul className="space-y-1 font-mono text-slate-400">
+                {net?.configured?.length
+                  ? net.configured.map((ep, idx) => <li key={idx}>{formatEndpoint(ep)}</li>)
+                  : <li>None</li>}
+              </ul>
+            </div>
+
+            <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-3">
+              <div className="mb-1.5 font-semibold text-slate-300">Published (Live)</div>
+              <ul className="space-y-1 font-mono text-slate-400">
+                {net?.published?.length
+                  ? net.published.map((ep, idx) => <li key={idx}>{formatEndpoint(ep)}</li>)
+                  : <li>{server.state === 'running' ? 'None' : `None (container ${server.state})`}</li>}
+              </ul>
+            </div>
+
+            <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-3">
+              <div className="mb-1.5 font-semibold text-slate-300">Advertised Endpoints</div>
+              <ul className="space-y-1 text-slate-400">
+                {net?.advertised?.endpoints?.length
+                  ? net.advertised.endpoints.map((ep, idx) => (
+                    <li key={idx} className="font-mono">{ep.address} (reachability unverified)</li>
+                  ))
+                  : <li>Unknown (external reachability not verified)</li>}
+              </ul>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            {net?.rcon?.exposed ? (
+              <div className="flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-red-200">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                <div>
+                  <div className="font-semibold">RCON Privacy Warning</div>
+                  <ul className="mt-1 list-disc pl-4">
+                    {(net.rcon.warnings || []).map((w, idx) => <li key={idx}>{w}</li>)}
+                  </ul>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-emerald-200">
+                <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                <span>RCON ({net?.rcon?.port ?? 27015}/tcp): private (unpublished or loopback-only)</span>
+              </div>
+            )}
+
+            {gameUdpEp && (
+              <div className="rounded-lg border border-[#2a3441] bg-[#0f1419] px-3 py-2 text-slate-300">
+                <span className="text-slate-400">DNS SRV hint: </span>
+                <code className="font-mono text-amber-300">
+                  _factorio._udp.&lt;hostname&gt; IN SRV 0 5 {gameUdpEp.hostPort} &lt;target-host&gt;.
+                </code>
+              </div>
+            )}
+          </div>
+
+          {net?.conflicts?.length > 0 && (
+            <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-200">
+              <div className="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle className="h-4 w-4 text-red-400" />
+                <span>Port Conflicts</span>
+              </div>
+              <ul className="mt-1 list-disc pl-5">
+                {net.conflicts.map((c, idx) => <li key={idx}>{c.message}</li>)}
+              </ul>
             </div>
           )}
         </div>
-
-        {net?.conflicts?.length > 0 && (
-          <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-200">
-            <div className="flex items-center gap-1.5 font-semibold">
-              <AlertTriangle className="h-4 w-4 text-red-400" />
-              <span>Port Conflicts</span>
-            </div>
-            <ul className="mt-1 list-disc pl-5">
-              {net.conflicts.map((c, idx) => <li key={idx}>{c.message}</li>)}
-            </ul>
-          </div>
-        )}
       </div>
 
       {/* Docker Logs Viewer */}
-      <div className="card overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#2a3441] px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <Terminal className="h-4 w-4 text-amber-400" />
-            <h3 className="text-sm font-semibold text-slate-100">Docker Container Logs</h3>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => { setLogsText(''); setLogsUpdatedAt(null); setLogsError(''); }}
-              className="btn-ghost btn-sm"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Clear
-            </button>
-            <button
-              type="button"
-              disabled={logsLoading || server.registrationStatus === 'missing'}
-              onClick={loadLogs}
-              className="btn-secondary btn-sm"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${logsLoading ? 'animate-spin' : ''}`} />
-              {logsLoading ? 'Loading...' : 'Refresh Logs'}
-            </button>
-          </div>
-        </div>
-
-        <div className="border-b border-[#2a3441] bg-[#1e2631]/40 px-5 py-2 text-xs text-slate-400">
-          Logs may contain credentials or sensitive information. Bounded snapshot (latest 200 lines / up to 256 KiB).
-          {logsTruncated && <span className="ml-2 font-medium text-amber-300">Output truncated to recent bytes.</span>}
-          {logsUpdatedAt && <span className="ml-2 text-slate-300">Updated {logsUpdatedAt.toLocaleTimeString()}</span>}
-        </div>
-
-        {logsError && (
-          <div className="m-4 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
-            Unable to load logs: {logsError}
-          </div>
-        )}
-
-        <pre className="max-h-96 overflow-auto bg-[#0f1419] p-4 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap break-words">
-          {server.registrationStatus === 'missing'
-            ? 'Logs unavailable because the registered container is missing.'
-            : logsLoading && !logsText
-              ? 'Loading recent logs...'
-              : logsText || '(no log output returned)'}
-        </pre>
+      <div className={wideMode ? '2xl:col-span-5' : ''}>
+        {logsCard}
       </div>
     </div>
   );

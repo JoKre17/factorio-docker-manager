@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Download, FileArchive, Play, RefreshCw, Sparkles, Upload } from 'lucide-react';
 import { apiJson, liveSaveDownloadUrl, uploadSaveZip } from '../../api.js';
+import { ConfigVisualEditor } from '../ConfigVisualEditor.jsx';
 import { ConfirmModal } from '../ConfirmModal.jsx';
 import { GuidedSaveModal } from '../GuidedSaveModal.jsx';
 import { RconControlsCard } from '../RconStatus.jsx';
 import { useToast } from '../Toast.jsx';
+import { computeSparseOverrides, deepMerge } from '../../utils/configDiff.js';
 import { WORLDGEN_PRESETS, formatBytes, formatLocalTime } from '../../utils/format.js';
 
 export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }) {
@@ -32,8 +34,11 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
   const [preset, setPreset] = useState('');
   const [seed, setSeed] = useState('');
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [mapGenText, setMapGenText] = useState('');
-  const [mapSettingsText, setMapSettingsText] = useState('');
+  const [worldSettingsTab, setWorldSettingsTab] = useState('map-gen');
+  const [wgDefaults, setWgDefaults] = useState({ 'map-gen-settings.json': null, 'map-settings.json': null });
+  const [wgDefaultsLoading, setWgDefaultsLoading] = useState(false);
+  const [wgMapGenOverrides, setWgMapGenOverrides] = useState({});
+  const [wgMapSettingsOverrides, setWgMapSettingsOverrides] = useState({});
   const [generating, setGenerating] = useState(false);
 
   const loadSaves = useCallback(async () => {
@@ -69,6 +74,52 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
     loadSaves();
     loadUploads();
   }, [loadSaves, loadUploads]);
+
+  const loadWorldGenDefaults = useCallback(async () => {
+    if (!server?.adopted || server.ownership?.status !== 'verified' || server.drift?.length) return;
+    if (wgDefaults['map-gen-settings.json'] && wgDefaults['map-settings.json']) return;
+    setWgDefaultsLoading(true);
+    try {
+      const [mg, ms] = await Promise.all([
+        apiJson(`/api/servers/${server.id}/config/defaults?targetFile=map-gen-settings.json`).catch(() => null),
+        apiJson(`/api/servers/${server.id}/config/defaults?targetFile=map-settings.json`).catch(() => null),
+      ]);
+      setWgDefaults({
+        'map-gen-settings.json': mg,
+        'map-settings.json': ms,
+      });
+    } finally {
+      setWgDefaultsLoading(false);
+    }
+  }, [server?.id, server?.adopted, server?.ownership?.status, server?.drift?.length, wgDefaults]);
+
+  useEffect(() => {
+    if (advancedOpen) {
+      loadWorldGenDefaults();
+    }
+  }, [advancedOpen, loadWorldGenDefaults]);
+
+  async function handleLoadLiveWorldSettings() {
+    try {
+      await loadWorldGenDefaults();
+      const [mgCur, msCur, mgDef, msDef] = await Promise.all([
+        apiJson(`/api/servers/${server.id}/config/current?targetFile=map-gen-settings.json`),
+        apiJson(`/api/servers/${server.id}/config/current?targetFile=map-settings.json`),
+        wgDefaults['map-gen-settings.json']
+          ? Promise.resolve(wgDefaults['map-gen-settings.json'])
+          : apiJson(`/api/servers/${server.id}/config/defaults?targetFile=map-gen-settings.json`),
+        wgDefaults['map-settings.json']
+          ? Promise.resolve(wgDefaults['map-settings.json'])
+          : apiJson(`/api/servers/${server.id}/config/defaults?targetFile=map-settings.json`),
+      ]);
+      setWgDefaults({ 'map-gen-settings.json': mgDef, 'map-settings.json': msDef });
+      setWgMapGenOverrides(mgCur?.exists && mgCur.content ? computeSparseOverrides(mgDef?.defaults || {}, mgCur.content) : {});
+      setWgMapSettingsOverrides(msCur?.exists && msCur.content ? computeSparseOverrides(msDef?.defaults || {}, msCur.content) : {});
+      pushToast('Loaded differences from server live map-gen-settings.json and map-settings.json.', { tone: 'success' });
+    } catch (err) {
+      pushToast(`Unable to load live world settings: ${err.message}`, { tone: 'error' });
+    }
+  }
 
   async function handleUpload() {
     if (!selectedFile) {
@@ -131,12 +182,11 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
       }
       body.seed = Number(seed.trim());
     }
-    try {
-      if (mapGenText.trim()) body.mapGenSettings = JSON.parse(mapGenText.trim());
-      if (mapSettingsText.trim()) body.mapSettings = JSON.parse(mapSettingsText.trim());
-    } catch (err) {
-      pushToast(`Invalid settings JSON: ${err.message}`, { tone: 'error' });
-      return null;
+    if (Object.keys(wgMapGenOverrides).length > 0) {
+      body.mapGenSettings = deepMerge(wgDefaults['map-gen-settings.json']?.defaults || {}, wgMapGenOverrides);
+    }
+    if (Object.keys(wgMapSettingsOverrides).length > 0) {
+      body.mapSettings = deepMerge(wgDefaults['map-settings.json']?.defaults || {}, wgMapSettingsOverrides);
     }
     return body;
   }
@@ -198,6 +248,7 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
   }
 
   const activeTarget = server.operation?.selection?.target || null;
+  const activeUploadId = server.operation?.selection?.uploadId || null;
   const canGuidedStopOrBackup = Boolean(
     server.lifecycle?.backup?.available
     || (server.state === 'running' && server.lifecycle?.actions?.stop?.available),
@@ -368,9 +419,10 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
         <div className="card flex flex-col overflow-hidden">
           <div className="flex items-center justify-between border-b border-[#2a3441] px-5 py-3.5">
             <div>
-              <h3 className="text-sm font-semibold text-slate-100">Staged Uploads ({uploads.length})</h3>
+              <h3 className="text-sm font-semibold text-slate-100">Staged Uploads &amp; Generated Worlds ({uploads.length})</h3>
               <p className="text-xs text-slate-400">
-                {incompleteUploads} incomplete or unrecognized item(s).
+                Activating an item installs it as <code className="font-mono text-slate-300">{activeTarget || server.saveName || 'the configured SAVE_NAME'}</code> (keeping all other live saves untouched with a protected backup) and keeps the staged archive here for start-time hash verification.{' '}
+                {incompleteUploads > 0 ? `(${incompleteUploads} incomplete/unrecognized item(s)).` : ''}
               </p>
             </div>
             <button type="button" onClick={loadUploads} disabled={uploadsLoading} className="btn-secondary btn-sm">
@@ -389,25 +441,43 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
             </div>
           ) : (
             <div className="divide-y divide-[#2a3441]">
-              {uploads.map((upload) => (
-                <div key={upload.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs">
-                  <div>
-                    <div className="font-mono font-medium text-slate-100">{upload.name ?? upload.id}</div>
-                    <div className="text-slate-400">Status: {upload.status}</div>
+              {uploads.map((upload) => {
+                const isActiveUpload = activeUploadId === upload.id;
+                return (
+                  <div key={upload.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-medium text-slate-100">{upload.name ?? upload.id}</span>
+                        {isActiveUpload ? (
+                          <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                            Active (installed as {activeTarget || 'configured save'})
+                          </span>
+                        ) : (
+                          <span className="rounded-full border border-[#2a3441] bg-[#0f1419] px-2 py-0.5 text-[11px] text-slate-400">
+                            {upload.status === 'staged-unverified' ? 'Staged (ready to activate)' : upload.status}
+                          </span>
+                        )}
+                      </div>
+                      {isActiveUpload && (
+                        <div className="text-[11px] text-slate-400">
+                          Kept in staging so the manager can verify the save hash before starting the server.
+                        </div>
+                      )}
+                    </div>
+                    {upload.status === 'staged-unverified' && (
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={() => openActivationPreview(upload)}
+                        className={isActiveUpload ? 'btn-secondary btn-sm' : 'btn-primary btn-sm'}
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        {isActiveUpload ? 'Re-install as active save' : 'Preview & Activate'}
+                      </button>
+                    )}
                   </div>
-                  {upload.status === 'staged-unverified' && (
-                    <button
-                      type="button"
-                      disabled={busyAction}
-                      onClick={() => openActivationPreview(upload)}
-                      className="btn-primary btn-sm"
-                    >
-                      <Play className="h-3.5 w-3.5" />
-                      Preview &amp; Activate
-                    </button>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -467,37 +537,87 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
           <button
             type="button"
             onClick={() => setAdvancedOpen((o) => !o)}
-            className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-xs font-medium text-slate-300 hover:text-amber-300"
+            className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-medium text-slate-300 hover:text-amber-300"
           >
-            {advancedOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-            <span>Advanced JSON Settings (map-gen-settings.json &amp; map-settings.json)</span>
+            <span className="flex items-center gap-2">
+              {advancedOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+              <span>World Generation Settings (map-gen-settings.json &amp; map-settings.json)</span>
+            </span>
+            {(Object.keys(wgMapGenOverrides).length > 0 || Object.keys(wgMapSettingsOverrides).length > 0) && (
+              <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">
+                Customized
+              </span>
+            )}
           </button>
           {advancedOpen && (
-            <div className="grid gap-4 border-t border-[#2a3441] p-4 md:grid-cols-2">
-              <div>
-                <label htmlFor="wg-map-gen" className="mb-1 block text-xs text-slate-400">
-                  map-gen-settings.json (optional JSON object)
-                </label>
-                <textarea
-                  id="wg-map-gen"
-                  rows={5}
-                  value={mapGenText}
-                  onChange={(e) => setMapGenText(e.target.value)}
-                  className="input-field font-mono text-xs"
-                />
+            <div className="space-y-4 border-t border-[#2a3441] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex rounded-lg border border-[#2a3441] bg-[#161c24] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setWorldSettingsTab('map-gen')}
+                    className={`rounded-md px-3 py-1.5 font-mono ${
+                      worldSettingsTab === 'map-gen' ? 'bg-amber-500 text-slate-950 font-medium' : 'text-slate-300 hover:text-slate-100'
+                    }`}
+                  >
+                    map-gen-settings.json
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWorldSettingsTab('map-settings')}
+                    className={`rounded-md px-3 py-1.5 font-mono ${
+                      worldSettingsTab === 'map-settings' ? 'bg-amber-500 text-slate-950 font-medium' : 'text-slate-300 hover:text-slate-100'
+                    }`}
+                  >
+                    map-settings.json
+                  </button>
+                </div>
+
+                <button type="button" onClick={handleLoadLiveWorldSettings} className="btn-secondary btn-sm">
+                  Load from server&apos;s live config
+                </button>
               </div>
-              <div>
-                <label htmlFor="wg-map-settings" className="mb-1 block text-xs text-slate-400">
-                  map-settings.json (optional complete JSON object)
-                </label>
-                <textarea
-                  id="wg-map-settings"
-                  rows={5}
-                  value={mapSettingsText}
-                  onChange={(e) => setMapSettingsText(e.target.value)}
-                  className="input-field font-mono text-xs"
+
+              {wgDefaultsLoading && !wgDefaults['map-gen-settings.json'] ? (
+                <div className="p-4 text-center text-xs text-slate-400">Loading official world-generation defaults from container...</div>
+              ) : worldSettingsTab === 'map-gen' ? (
+                <ConfigVisualEditor
+                  targetFile="map-gen-settings.json"
+                  baseline={wgDefaults['map-gen-settings.json']?.defaults || {}}
+                  comments={wgDefaults['map-gen-settings.json']?.comments || {}}
+                  overrides={wgMapGenOverrides}
+                  onChangeOverrides={setWgMapGenOverrides}
+                  spaceAgeControls={wgDefaults['map-gen-settings.json']?.spaceAgeControls || []}
+                  allowCombinedImport
+                  onCombinedImport={(res) => {
+                    if (res.mapGenSettings) {
+                      setWgMapGenOverrides(computeSparseOverrides(wgDefaults['map-gen-settings.json']?.defaults || {}, res.mapGenSettings));
+                    }
+                    if (res.mapSettings) {
+                      setWgMapSettingsOverrides(computeSparseOverrides(wgDefaults['map-settings.json']?.defaults || {}, res.mapSettings));
+                    }
+                    pushToast(res.summary, { tone: 'success' });
+                  }}
                 />
-              </div>
+              ) : (
+                <ConfigVisualEditor
+                  targetFile="map-settings.json"
+                  baseline={wgDefaults['map-settings.json']?.defaults || {}}
+                  comments={wgDefaults['map-settings.json']?.comments || {}}
+                  overrides={wgMapSettingsOverrides}
+                  onChangeOverrides={setWgMapSettingsOverrides}
+                  allowCombinedImport
+                  onCombinedImport={(res) => {
+                    if (res.mapGenSettings) {
+                      setWgMapGenOverrides(computeSparseOverrides(wgDefaults['map-gen-settings.json']?.defaults || {}, res.mapGenSettings));
+                    }
+                    if (res.mapSettings) {
+                      setWgMapSettingsOverrides(computeSparseOverrides(wgDefaults['map-settings.json']?.defaults || {}, res.mapSettings));
+                    }
+                    pushToast(res.summary, { tone: 'success' });
+                  }}
+                />
+              )}
             </div>
           )}
         </div>
@@ -549,18 +669,18 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
 
       <ConfirmModal
         open={Boolean(activateModal)}
-        title="Activate uploaded save (fixed-name mode)"
+        title="Activate staged save (fixed SAVE_NAME slot)"
         message={
           activateModal
-            ? `Activate ${activateModal.preview.uploadName} as ${activateModal.preview.target} on ${server.name}?\n\n${activateModal.preview.warning}\n\nA protected backup and explicit rollback are created. The server remains stopped.`
+            ? `Install staged archive "${activateModal.preview.uploadName}" into this server's configured active save slot (${activateModal.preview.target})?\n\nOther .zip files in /factorio/saves remain untouched. A protected pre-change backup and explicit rollback point are created first, and the server remains stopped.`
             : ''
         }
         details={
           activateModal
-            ? `Upload SHA-256: ${activateModal.preview.uploadSha256}\nCurrent fixed-save SHA-256: ${activateModal.preview.currentSha256}`
+            ? `Staged archive SHA-256: ${activateModal.preview.uploadSha256}\nCurrent ${activateModal.preview.target} SHA-256: ${activateModal.preview.currentSha256}\nMode note: Because this container uses fixed SAVE_NAME mode (${activateModal.preview.target}), the active file is copied into ${activateModal.preview.target} and the staged entry stays listed so the manager can verify its hash on start.`
             : null
         }
-        confirmLabel="Activate Save"
+        confirmLabel="Install as Active Save"
         tone="amber"
         busy={activating}
         onCancel={() => setActivateModal(null)}

@@ -19,6 +19,7 @@ import {
   validateOverrides,
   validatePlayerListsInput,
 } from './config-templates.js';
+import { isContainerBundledMod, readServerConfigDefaults } from './config-defaults.js';
 import { evaluateRetention, RetentionError, validateRetentionPolicy } from './retention.js';
 import { ModError } from './mods.js';
 import { controlToken, dataDirectoryFor, hostDataRootFor } from './safety.js';
@@ -61,6 +62,62 @@ const disruptive = new Set([
   'upgrade',
 ]);
 const rollbackableActions = new Set(['restore', 'select', 'apply-config', 'update-player-lists', 'update-credentials', 'apply-mods']);
+const MAX_ACTION_HISTORY = 25;
+
+function describeActionLabel(entry) {
+  const action = entry?.action;
+  if (action === 'apply-config') {
+    return entry?.targetFile ? `Update ${entry.targetFile}` : 'Update configuration';
+  }
+  if (action === 'update-credentials') return 'Update server credentials';
+  if (action === 'update-player-lists') return 'Update player lists';
+  if (action === 'apply-mods') return 'Deploy mod changes';
+  if (action === 'select') return 'Activate save file';
+  if (action === 'restore') {
+    return entry?.targetBackupId ? `Restore backup ${entry.targetBackupId}` : 'Restore backup';
+  }
+  if (action === 'rollback') return 'Roll back previous change';
+  if (action === 'backup') return 'Create offline backup';
+  if (action === 'generate') return entry?.worldName ? `Generate world (${entry.worldName})` : 'Generate new world';
+  if (action === 'upgrade') {
+    return entry?.targetVersion ? `Upgrade Factorio to ${entry.targetVersion}` : 'Upgrade Factorio image';
+  }
+  if (action === 'prune-backups') return 'Prune old backups';
+  if (action === 'start') return 'Start server';
+  if (action === 'stop') return 'Stop server';
+  if (action === 'restart') return 'Restart server';
+  return action || 'Operation';
+}
+
+function summarizeHistoryItem(record) {
+  return {
+    id: record.id,
+    action: record.action,
+    label: describeActionLabel(record),
+    status: record.status,
+    startedAt: record.startedAt ?? null,
+    finishedAt: record.finishedAt ?? record.startedAt ?? null,
+    message: record.message ?? '',
+    targetFile: record.targetFile ?? null,
+    backupId: record.preChangeBackupId ?? record.targetBackupId ?? record.backupId ?? null,
+    rollbackOf: record.rollbackOf ?? null,
+    directories: record.recovery?.directories ?? record.directories ?? null,
+  };
+}
+
+function auditEventLabel(entry) {
+  const event = entry?.event ?? '';
+  if (event === 'server.adopt') return 'Adopted server';
+  if (event === 'server.create') return 'Created server container';
+  if (event === 'server.review') return 'Reviewed container drift';
+  if (event === 'config.overrides.save') return 'Saved configuration draft';
+  if (event === 'config.overrides.delete') return 'Deleted configuration draft';
+  if (event === 'retention.policy.save') return 'Updated backup retention policy';
+  if (event === 'updates.policy.save') return 'Updated auto-update policy';
+  if (event === 'rcon.save') return 'Triggered remote RCON save';
+  if (event === 'rcon.announce') return 'Sent RCON announcement';
+  return null;
+}
 const statuses = ['running', 'succeeded', 'failed', 'uncertain', 'interrupted'];
 const configFields = ['id', 'name', 'image', 'imageId', 'version', 'restartPolicy', 'restartRetries', 'networkMode',
   'mounts', 'portBindings', 'mappingFingerprint'];
@@ -363,7 +420,7 @@ export class LifecycleController {
   // Clients render acknowledgement from this single server-side flag.
   #view(record) {
     if (!record) return null;
-    const { recoveryHistory, previousContainerSpec, ...visible } = record;
+    const { recoveryHistory, actionHistory, previousContainerSpec, ...visible } = record;
     const rollbackRestoreIds = new Set(
       Object.values(recoveryHistory ?? {})
         .filter((historical) => rollbackableActions.has(historical?.action) && historical.recovery
@@ -374,9 +431,36 @@ export class LifecycleController {
       && typeof record.id === 'string' && /^[a-f0-9-]{36}$/.test(record.id)) rollbackRestoreIds.add(record.id);
     if (record.status !== 'running' && record.action === 'rollback' && record.recovery
       && typeof record.rollbackOf === 'string' && /^[a-f0-9-]{36}$/.test(record.rollbackOf)) rollbackRestoreIds.add(record.rollbackOf);
+
+    const historyById = new Map(
+      (Array.isArray(actionHistory) ? actionHistory : [])
+        .filter((item) => item && typeof item.id === 'string')
+        .map((item) => [item.id, item]),
+    );
+    const rollbackTargets = [...rollbackRestoreIds].map((restoreId) => {
+      let src = null;
+      if (record.id === restoreId) {
+        src = record;
+      } else if (record.action === 'rollback' && record.rollbackOf === restoreId) {
+        src = recoveryHistory?.[restoreId] ?? historyById.get(restoreId) ?? record;
+      } else {
+        src = recoveryHistory?.[restoreId] ?? historyById.get(restoreId) ?? null;
+      }
+      return {
+        id: restoreId,
+        action: src?.action ?? 'restore',
+        label: src?.label ?? describeActionLabel(src ?? { action: 'restore' }),
+        message: src?.message ?? '',
+        directories: src?.recovery?.directories ?? src?.directories ?? null,
+        finishedAt: src?.finishedAt ?? src?.startedAt ?? null,
+        backupId: src?.preChangeBackupId ?? src?.targetBackupId ?? src?.backupId ?? null,
+      };
+    }).sort((a, b) => (Date.parse(b.finishedAt || 0) || 0) - (Date.parse(a.finishedAt || 0) || 0));
+
     return {
       ...visible,
       rollbackRestoreIds: [...rollbackRestoreIds],
+      rollbackTargets,
       needsAcknowledgement: blocking(record),
     };
   }
@@ -465,9 +549,18 @@ export class LifecycleController {
       if (rollbackableActions.has(currentOperation?.action) && currentOperation.recovery) {
         const restored = { ...currentOperation };
         delete restored.recoveryHistory;
+        delete restored.actionHistory;
         recoveryHistory[currentOperation.id] = restored;
       }
       if (Object.keys(recoveryHistory).length) record.recoveryHistory = recoveryHistory;
+      const actionHistory = Array.isArray(currentOperation?.actionHistory)
+        ? currentOperation.actionHistory.map((item) => ({ ...item }))
+        : [];
+      if (currentOperation && currentOperation.status !== 'running'
+        && !actionHistory.some((item) => item?.id === currentOperation.id)) {
+        actionHistory.unshift(summarizeHistoryItem(currentOperation));
+      }
+      if (actionHistory.length) record.actionHistory = actionHistory.slice(0, MAX_ACTION_HISTORY);
       if (action === 'backup') {
         if (requestBody.protected !== undefined && typeof requestBody.protected !== 'boolean') {
           throw new OperationError('Backup protected flag must be a boolean.', 400);
@@ -481,11 +574,14 @@ export class LifecycleController {
         }
       }
       if (action === 'apply-config') {
-        if (typeof requestBody.templateId !== 'string' || typeof requestBody.previewToken !== 'string') {
-          throw new OperationError('A current configuration preview and template ID are required.', 400);
+        const hasTemplateId = typeof requestBody.templateId === 'string' && requestBody.templateId.length > 0;
+        const hasTargetFile = typeof requestBody.targetFile === 'string' && supportedConfigFiles.includes(requestBody.targetFile);
+        if ((!hasTemplateId && !hasTargetFile) || typeof requestBody.previewToken !== 'string') {
+          throw new OperationError('A current configuration preview and template ID or targetFile are required.', 400);
         }
         record.backupId = newBackupId(this.#now());
-        record.templateId = requestBody.templateId;
+        record.templateId = hasTemplateId ? requestBody.templateId : null;
+        if (hasTargetFile) record.targetFile = requestBody.targetFile;
       }
       if (action === 'apply-mods') {
         if (typeof requestBody.previewToken !== 'string') {
@@ -887,9 +983,116 @@ export class LifecycleController {
     };
   }
 
+  async readConfigDefaults(id, targetFile = 'server-settings.json') {
+    if (typeof targetFile !== 'string' || !supportedConfigFiles.includes(targetFile)) {
+      throw new ConfigTemplateError(
+        `Unsupported target config file "${targetFile}". Supported files: ${supportedConfigFiles.join(', ')}.`,
+        400,
+      );
+    }
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) {
+      throw new OperationError('The adopted container is missing.', 404);
+    }
+    if (evaluation.ownership.status !== 'verified' || evaluation.ownership.conflicts.length || evaluation.drift.length) {
+      throw new OperationError('Reading default configuration requires verified ownership and an undrifted container.', 409);
+    }
+    const loaded = await readServerConfigDefaults({
+      socketPath: this.#socketPath,
+      server: evaluation.server,
+      targetFile,
+    });
+    return {
+      serverId: id,
+      serverName: evaluation.server.name,
+      ...loaded,
+    };
+  }
+
+  async readServerHistory(id, { auditEntries = [] } = {}) {
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration) {
+      throw new OperationError('The container is not adopted.', 404);
+    }
+    const { operations } = await this.#journal.read();
+    const record = this.#effective(id, operations);
+    const view = this.#view(record);
+    const rollbackById = new Map((view?.rollbackTargets ?? []).map((target) => [target.id, target]));
+    const trackedIds = new Set([id, ...(Array.isArray(record?.previousServerIds) ? record.previousServerIds : [])]);
+
+    const seenOpIds = new Set();
+    const entries = [];
+    const addOperationEntry = (item) => {
+      if (!item || typeof item.id !== 'string' || seenOpIds.has(item.id)) return;
+      seenOpIds.add(item.id);
+      const rollbackTarget = rollbackById.get(item.id) ?? null;
+      entries.push({
+        id: item.id,
+        source: 'operation',
+        action: item.action,
+        label: item.label ?? describeActionLabel(item),
+        status: item.status ?? 'unknown',
+        timestamp: item.finishedAt ?? item.startedAt ?? null,
+        startedAt: item.startedAt ?? null,
+        finishedAt: item.finishedAt ?? null,
+        message: item.message ?? '',
+        targetFile: item.targetFile ?? null,
+        backupId: item.backupId ?? item.preChangeBackupId ?? item.targetBackupId ?? null,
+        rollbackOf: item.rollbackOf ?? null,
+        directories: item.directories ?? item.recovery?.directories ?? null,
+        rollbackAvailable: Boolean(rollbackTarget),
+        rollbackId: rollbackTarget?.id ?? null,
+        rollbackDirectories: rollbackTarget?.directories ?? null,
+      });
+    };
+
+    if (record) addOperationEntry(summarizeHistoryItem(record));
+    for (const item of Array.isArray(record?.actionHistory) ? record.actionHistory : []) {
+      addOperationEntry(item);
+    }
+    for (const item of Object.values(record?.recoveryHistory ?? {})) {
+      if (item && typeof item === 'object') addOperationEntry(summarizeHistoryItem(item));
+    }
+
+    for (const audit of Array.isArray(auditEntries) ? auditEntries : []) {
+      if (!audit || !trackedIds.has(audit.serverId)) continue;
+      const friendlyLabel = auditEventLabel(audit);
+      if (!friendlyLabel) continue;
+      entries.push({
+        id: `audit-${audit.timestamp}-${audit.event}`,
+        source: 'audit',
+        action: audit.event,
+        label: friendlyLabel,
+        status: Number.isInteger(audit.status) && audit.status >= 400 ? 'failed' : 'succeeded',
+        timestamp: audit.timestamp ?? null,
+        startedAt: audit.timestamp ?? null,
+        finishedAt: audit.timestamp ?? null,
+        message: audit.detail ?? `${audit.method ?? 'ACTION'} ${audit.path ?? ''}`.trim(),
+        targetFile: null,
+        backupId: null,
+        rollbackOf: null,
+        directories: null,
+        rollbackAvailable: false,
+        rollbackId: null,
+        rollbackDirectories: null,
+      });
+    }
+
+    entries.sort((a, b) => (Date.parse(b.timestamp || 0) || 0) - (Date.parse(a.timestamp || 0) || 0));
+    return {
+      serverId: id,
+      entries: entries.slice(0, 40),
+      rollbackTargets: view?.rollbackTargets ?? [],
+    };
+  }
+
   async previewConfigApply(id, body = {}) {
-    if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.templateId !== 'string') {
-      throw new ConfigTemplateError('A valid templateId is required for configuration preview.', 400);
+    const hasTemplateId = body && typeof body === 'object' && !Array.isArray(body)
+      && typeof body.templateId === 'string' && body.templateId.length > 0;
+    const hasTargetFile = body && typeof body === 'object' && !Array.isArray(body)
+      && typeof body.targetFile === 'string' && body.targetFile.length > 0;
+    if (!hasTemplateId && !hasTargetFile) {
+      throw new ConfigTemplateError('A valid templateId or targetFile is required for configuration preview.', 400);
     }
     const evaluation = await this.#evaluate(id);
     if (!evaluation.registration || !evaluation.server) throw new OperationError('The adopted container is missing.', 404);
@@ -1364,6 +1567,11 @@ export class LifecycleController {
         if (!restoredEval.server || !restoredProfile) {
           throw new OperationError('Downgraded container profile could not be verified before backup restore.', 409);
         }
+        const restoreBundledCheck = (name) => isContainerBundledMod({
+          socketPath: this.#socketPath,
+          server: restoredEval.server,
+          modName: name,
+        });
         const restorePreview = await this.#backups.previewRestore({
           view: context.location.view,
           child: context.location.child,
@@ -1371,6 +1579,7 @@ export class LifecycleController {
           backupId: record.preChangeBackupId,
           loadingMode: restoredProfile.loadingMode,
           imageId: record.previousImageId,
+          isBundledMod: restoreBundledCheck,
         });
         await this.#backups.restore({
           view: context.location.view,
@@ -1382,6 +1591,7 @@ export class LifecycleController {
           imageId: record.previousImageId,
           expectedFingerprint: restorePreview.fingerprint,
           preChangeBackupId: record.preChangeBackupId,
+          isBundledMod: restoreBundledCheck,
           recheck: async () => {},
           onState: async (state) => {
             if (state.recovery) record.recovery = state.recovery;
@@ -1884,8 +2094,34 @@ export class LifecycleController {
     if (!profile || !profile.loadingMode || profile.fingerprint !== await this.#configuration(evaluation.server)) {
       throw new OperationError('The upstream container configuration is unavailable or unsupported; configuration apply was blocked.', 409);
     }
-    const template = await this.#configTemplates.getTemplate(body.templateId);
-    assertVersionCompatible(template, evaluation.server);
+    let template;
+    if (typeof body.templateId === 'string' && body.templateId.length > 0) {
+      template = await this.#configTemplates.getTemplate(body.templateId);
+      assertVersionCompatible(template, evaluation.server);
+    } else {
+      if (!supportedConfigFiles.includes(body.targetFile)) {
+        throw new ConfigTemplateError(
+          `Unsupported target config file. Supported files: ${supportedConfigFiles.join(', ')}.`,
+          400,
+        );
+      }
+      const loaded = await readServerConfigDefaults({
+        socketPath: this.#socketPath,
+        server: evaluation.server,
+        targetFile: body.targetFile,
+      });
+      const contentSha256 = createHash('sha256').update(JSON.stringify(loaded.defaults), 'utf8').digest('hex');
+      template = {
+        id: null,
+        name: `Official Factorio defaults (${body.targetFile})`,
+        targetFile: body.targetFile,
+        factorioVersion: evaluation.server.version ?? '0.0.0',
+        imageId: evaluation.server.imageId,
+        content: loaded.defaults,
+        contentSha256,
+        secretPlaceholders: [],
+      };
+    }
     if (template.targetFile === 'server-settings.json'
       && profile.serverSettingsFile !== '/factorio/config/server-settings.json') {
       throw new OperationError(
@@ -1897,7 +2133,7 @@ export class LifecycleController {
     if (overrides === undefined) {
       const saved = await this.#configTemplates.getServerOverrides(evaluation.server.id);
       const entry = saved[template.targetFile];
-      overrides = entry?.templateId === template.id ? entry.overrides : {};
+      overrides = entry && entry.templateId === template.id ? entry.overrides : {};
     }
     const validOverrides = validateOverrides(overrides);
     const preview = await this.#backups.previewConfigApply({
@@ -2177,6 +2413,11 @@ export class LifecycleController {
       view: location.view, child: location.child, serverId: evaluation.server.id, backupId,
       loadingMode: profile.loadingMode,
       imageId: evaluation.server.imageId,
+      isBundledMod: (name) => isContainerBundledMod({
+        socketPath: this.#socketPath,
+        server: evaluation.server,
+        modName: name,
+      }),
     });
     return { location, profile, configuration: profile.fingerprint, preview };
   }
@@ -2318,6 +2559,11 @@ export class LifecycleController {
         imageId: before.server.imageId,
         expectedFingerprint: context.preview.fingerprint,
         preChangeBackupId: record.preChangeBackupId,
+        isBundledMod: (name) => isContainerBundledMod({
+          socketPath: this.#socketPath,
+          server: before.server,
+          modName: name,
+        }),
         recheck: () => this.#recheckRestore(id, before, context),
         onState: (state) => this.#persistRestoreState(id, record, state),
       });
@@ -2353,6 +2599,11 @@ export class LifecycleController {
         view: context.location.view, child: context.location.child, serverId: id,
         backupId: record.preChangeBackupId, loadingMode: context.profile.loadingMode,
         imageId: before.server.imageId, uploadId: record.uploadId,
+        isBundledMod: (name) => isContainerBundledMod({
+          socketPath: this.#socketPath,
+          server: before.server,
+          modName: name,
+        }),
       };
       const restorePreview = await this.#backups.previewRestore(options);
       await this.#recheckRestore(id, before, context);

@@ -191,6 +191,68 @@ export async function inspectContainerRconTargets(socketPath, id) {
   };
 }
 
+/**
+ * Read a single small regular file from `/opt/factorio/data/...` inside a container
+ * via Docker's `/containers/:id/archive` endpoint without `docker exec`.
+ */
+export async function readContainerFileFromArchive(socketPath, containerId, filePath, { maxBytes = 512 * 1024 } = {}) {
+  if (typeof containerId !== 'string' || !/^[a-f0-9]{64}$/.test(containerId)) {
+    throw new TypeError('Invalid container ID for archive read');
+  }
+  if (typeof filePath !== 'string' || !filePath.startsWith('/opt/factorio/data/')
+    || filePath.includes('..') || filePath.includes('\0') || filePath.includes('\\')) {
+    throw new Error('Invalid container config path for archive read');
+  }
+  const path = `/containers/${containerId}/archive?path=${encodeURIComponent(filePath)}`;
+  const archive = await new Promise((resolve, reject) => {
+    const req = request({ socketPath, path, method: 'GET' }, (response) => {
+      if (response.statusCode !== 200) {
+        reject(new Error(`Docker API returned HTTP ${response.statusCode} for ${path}`));
+        response.destroy();
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      const limit = maxBytes + 64 * 1024;
+      response.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > limit) {
+          response.destroy(new Error(`Container archive response exceeded ${limit} bytes`));
+        } else {
+          chunks.push(chunk);
+        }
+      });
+      response.on('error', reject);
+      response.on('aborted', () => reject(new Error(`Docker archive transfer interrupted for ${path}`)));
+      response.on('end', () => resolve(Buffer.concat(chunks)));
+    });
+    const timer = setTimeout(() => req.destroy(new Error(`Docker archive read timed out for ${filePath}`)), 5000);
+    req.on('close', () => clearTimeout(timer));
+    req.on('error', reject);
+    req.end();
+  });
+
+  if (archive.length < 512) {
+    throw new Error(`Truncated tar archive returned for ${filePath}`);
+  }
+  const typeflag = archive[156];
+  if (typeflag !== 0 && typeflag !== 0x30) {
+    throw new Error(`Container path ${filePath} is not a regular file in archive`);
+  }
+  const sizeField = archive.subarray(124, 136).toString('ascii').replace(/[\0\s]+$/g, '').trim();
+  if (!/^[0-7]+$/.test(sizeField)) {
+    throw new Error(`Invalid tar header size for ${filePath}`);
+  }
+  const fileSize = Number.parseInt(sizeField, 8);
+  if (!Number.isSafeInteger(fileSize) || fileSize < 0 || fileSize > maxBytes) {
+    throw new Error(`Container archive file ${filePath} exceeds ${maxBytes}-byte limit`);
+  }
+  if (512 + fileSize > archive.length) {
+    throw new Error(`Truncated tar payload for ${filePath}`);
+  }
+  return archive.subarray(512, 512 + fileSize).toString('utf8');
+}
+
 const saveEnvironmentKeys = new Set([
   'PATH', 'PORT', 'RCON_PORT', 'SAVES', 'PRESET', 'CONFIG', 'MODS', 'SCENARIOS', 'SCRIPTOUTPUT',
   'PUID', 'PGID', 'DLC_SPACE_AGE', 'VERSION', 'SHA256', 'LOAD_LATEST_SAVE', 'GENERATE_NEW_SAVE',

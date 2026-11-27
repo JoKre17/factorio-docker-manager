@@ -10,7 +10,7 @@ const MiB = 1024 * 1024;
 export const MOD_MAX_BYTES = uploadMaxBytes;
 export const MOD_INFO_MAX_BYTES = 512 * 1024;
 export const MOD_LIBRARY_MAX_ENTRIES = 1000;
-export const BUNDLED_DLC_MODS = Object.freeze(['base', 'elevated-rails', 'quality', 'space-age']);
+export const BUNDLED_DLC_MODS = Object.freeze(['base', 'elevated-rails', 'quality', 'recycler', 'space-age']);
 export const BUNDLED_DLC_MOD_SET = new Set(BUNDLED_DLC_MODS);
 
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;

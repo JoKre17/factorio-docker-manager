@@ -34,7 +34,6 @@ const backupIdPattern = /^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{16}$/;
 const stagingPrefix = 'incomplete-';
 const manifestName = 'manifest.json';
 const smallModFiles = new Set(['mod-list.json', 'mod-settings.dat']);
-const bundledFactorioMods = new Set(['base', 'elevated-rails', 'quality', 'space-age']);
 const rollbackSnapshot = Symbol('rollbackSnapshot');
 export const rollbackSnapshotSymbol = rollbackSnapshot;
 const configApplyPlan = Symbol('configApplyPlan');
@@ -833,7 +832,7 @@ export class BackupStore {
     return scanned.signature;
   }
 
-  async #restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId = null }) {
+  async #restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId = null, isBundledMod = async () => false }) {
     const context = await this.#open(view, serverId, false);
     if (!context.directory) {
       await closeAll(context.handles);
@@ -884,11 +883,12 @@ export class BackupStore {
         }
         presentHashes.push(required.name);
       }
-      for (const name of manifest.mods.enabled.filter((mod) => !bundledFactorioMods.has(mod))) {
+      for (const name of manifest.mods.enabled) {
+        if (BUNDLED_DLC_MOD_SET.has(name)) continue;
         const prefix = `${name}_`;
-        if (!hashOnly.some((file) => file.name.startsWith(prefix) && /\.zip$/i.test(file.name))) {
-          throw fail(`Enabled mod "${name}" has no archived hash in this backup; restore was blocked.`);
-        }
+        if (hashOnly.some((file) => file.name.startsWith(prefix) && /\.zip$/i.test(file.name))) continue;
+        if (await isBundledMod(name)) continue;
+        throw fail(`Enabled mod "${name}" has no archived hash in this backup; restore was blocked.`);
       }
 
       const saveNames = manifest.saves.map((file) => file.name);
@@ -1239,7 +1239,7 @@ export class BackupStore {
   }
 
   async restore({ view, child, serverId, backupId, operationId, loadingMode, imageId, uploadId = null, expectedFingerprint, preChangeBackupId,
-    recheck = async () => {}, onState = async () => {} }) {
+    isBundledMod = async () => false, recheck = async () => {}, onState = async () => {} }) {
     let input;
     let tx;
     let stage;
@@ -1249,7 +1249,7 @@ export class BackupStore {
     const names = ['saves', 'config', 'mods'];
     const identity = [];
     try {
-      input = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId });
+      input = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId, isBundledMod });
       if (input.fingerprint !== expectedFingerprint) {
         throw fail('The backup, live data or upstream loading mode changed after preview; no live data was changed.');
       }
@@ -1328,7 +1328,7 @@ export class BackupStore {
       }
       input.stagedMtimes = stagedMtimes;
 
-      const fresh = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId });
+      const fresh = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId, isBundledMod });
       try {
         if (fresh.fingerprint !== expectedFingerprint) {
           throw fail('Live data or the selected backup changed during staging; the server remains untouched.');
@@ -1391,7 +1391,7 @@ export class BackupStore {
       await recheck();
       await this.#verifyInstalledData(view, child, input);
       await recheck();
-      const verified = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId });
+      const verified = await this.#restoreInputs({ view, child, serverId, backupId, loadingMode, imageId, uploadId, isBundledMod });
       try {
         await this.#closeRestoreInputs(verified);
       } catch (error) {

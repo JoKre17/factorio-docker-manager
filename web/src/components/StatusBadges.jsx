@@ -96,6 +96,10 @@ export function OperationBanner({ server, onAcknowledge, onPreviewRollback, busy
     !(server.drift?.length)
       ? op.rollbackRestoreIds
       : [];
+  const rollbackTargetsById = new Map((op.rollbackTargets || []).map((target) => [target.id, target]));
+  const rollbackTargets = rollbackIds.map((restoreId) => (
+    rollbackTargetsById.get(restoreId) ?? { id: restoreId, label: `Change (${restoreId.slice(0, 8)})` }
+  ));
 
   const tone = isRunning
     ? 'border-amber-500/40 bg-amber-500/10 text-amber-100'
@@ -130,15 +134,15 @@ export function OperationBanner({ server, onAcknowledge, onPreviewRollback, busy
               Acknowledge result
             </button>
           )}
-          {rollbackIds.map((restoreId) => (
+          {rollbackTargets.map((target) => (
             <button
-              key={restoreId}
+              key={target.id}
               type="button"
               disabled={busyAction}
-              onClick={() => onPreviewRollback?.(server, restoreId)}
+              onClick={() => onPreviewRollback?.(server, target.id, target)}
               className="btn-secondary btn-sm"
             >
-              Preview rollback ({restoreId.slice(0, 8)})
+              Roll back before: {target.label}
             </button>
           ))}
         </div>

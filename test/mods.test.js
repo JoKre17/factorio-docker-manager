@@ -331,7 +331,7 @@ test('unit: safe mod ZIP info.json parsing supports stored/deflate and rejects z
   );
 
   // Bundled DLC spoofing rejected
-  for (const dlc of ['base', 'elevated-rails', 'quality', 'space-age']) {
+  for (const dlc of ['base', 'elevated-rails', 'quality', 'recycler', 'space-age']) {
     await assert.rejects(
       checkBytes(makeModZip({ ...storedInfo, name: dlc })),
       /reserved for bundled Factorio DLC/,

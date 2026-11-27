@@ -1455,6 +1455,46 @@ export function createApp({
       return;
     }
 
+    const configDefaults = /^\/api\/servers\/([a-f0-9]{64})\/config\/defaults$/.exec(pathname);
+    if (configDefaults) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        const targetFile = new URL(rawUrl, 'http://localhost').searchParams.get('targetFile') || 'server-settings.json';
+        json(response, 200, await lifecycle.readConfigDefaults(configDefaults[1], targetFile));
+      } catch (error) {
+        const known = error instanceof OperationError || error instanceof BackupError || error instanceof ConfigTemplateError;
+        if (!known) console.error('Default config read failed:', error.message);
+        json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Default configuration could not be read.',
+        });
+      }
+      return;
+    }
+
+    const serverHistory = /^\/api\/servers\/([a-f0-9]{64})\/history$/.exec(pathname);
+    if (serverHistory) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      try {
+        const audit = await auditLog.readRecent(200).catch(() => ({ entries: [] }));
+        json(response, 200, await lifecycle.readServerHistory(serverHistory[1], { auditEntries: audit.entries || [] }));
+      } catch (error) {
+        const known = error instanceof OperationError || error instanceof BackupError;
+        if (!known) console.error('Server history read failed:', error.message);
+        json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Server history could not be read.',
+        });
+      }
+      return;
+    }
+
     const configCurrent = /^\/api\/servers\/([a-f0-9]{64})\/config\/current$/.exec(pathname);
     if (configCurrent) {
       if (request.method !== 'GET') {

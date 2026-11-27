@@ -5,7 +5,9 @@ import {
   Cog,
   FileCode2,
   LogOut,
+  Maximize2,
   Menu,
+  Minimize2,
   PlusCircle,
   ScrollText,
   Server,
@@ -41,6 +43,25 @@ function ManagerApp() {
   routeRef.current = route;
   const { nav, selectedServerId, detailTab } = route;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [wideMode, setWideMode] = useState(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage?.getItem('fdm.layoutMode') === 'wide';
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleWideMode = useCallback(() => {
+    setWideMode((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage?.setItem('fdm.layoutMode', next ? 'wide' : 'compact');
+      } catch {
+        // Ignore storage errors in restricted contexts.
+      }
+      return next;
+    });
+  }, []);
 
   const navigate = useCallback((next, { replace = false } = {}) => {
     const resolved = typeof next === 'function' ? next(routeRef.current) : next;
@@ -317,7 +338,7 @@ function ManagerApp() {
       return runOperation(server, 'acknowledge', { operationId });
     },
 
-    async previewRollback(server, restoreOperationId) {
+    async previewRollback(server, restoreOperationId, targetInfo = null) {
       setBusyAction(true);
       try {
         const preview = await apiJson(
@@ -326,10 +347,13 @@ function ManagerApp() {
         const currentState = (preview.currentState ?? [])
           .map((entry) => `${entry.name}: ${entry.state} (${entry.fileCount} files, ${entry.totalBytes.toLocaleString()} bytes)`)
           .join('\n');
+        const label = targetInfo?.label || 'previous change';
+        const stamp = targetInfo?.timestamp || targetInfo?.finishedAt;
+        const whenText = stamp ? ` (applied ${new Date(stamp).toLocaleString()})` : '';
         setModalConfig({
-          title: `Roll back restore — ${server.name}`,
-          message: `Roll back restore ${restoreOperationId} for ${server.name}?\n\nThe manager will preserve and verify current directories under the restore recovery path, then restore original directory identities from ${preview.backupId}. Any change after this preview makes rollback fail closed.`,
-          details: `Current directories:\n${currentState || 'State unavailable'}`,
+          title: `Roll back "${label}" — ${server.name}`,
+          message: `Restore ${server.name} to its exact state before "${label}"${whenText}?\n\nCurrent directories will be preserved under the restore recovery path, then original directories from backup ${preview.backupId} will be restored. Any change after this preview makes rollback fail closed.`,
+          details: `Current directories:\n${currentState || 'State unavailable'}\nOperation ID: ${restoreOperationId}`,
           confirmLabel: 'Execute Rollback',
           tone: 'danger',
           onConfirm: async () => {
@@ -556,6 +580,20 @@ function ManagerApp() {
       </div>
 
       <div className="space-y-3 border-t border-[#2a3441] pt-4">
+        <button
+          type="button"
+          onClick={toggleWideMode}
+          className="btn-secondary w-full btn-sm justify-between"
+          title="Toggle full-width dashboard layout"
+        >
+          <span className="flex items-center gap-2">
+            {wideMode ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            <span>{wideMode ? 'Compact width' : 'Wide dashboard'}</span>
+          </span>
+          <span className="rounded bg-[#0f1419] px-1.5 py-0.5 text-[10px] text-slate-400">
+            {wideMode ? 'Full' : 'Max 6xl'}
+          </span>
+        </button>
         {authState.enabled ? (
           <>
             <div className="flex items-center gap-2 px-2 text-xs text-emerald-300">
@@ -609,7 +647,7 @@ function ManagerApp() {
 
       {/* Main Content */}
       <main className="min-w-0 flex-1 px-4 py-6 sm:px-8">
-        <div className="mx-auto max-w-6xl space-y-6">
+        <div className={wideMode ? 'w-full space-y-6' : 'mx-auto max-w-6xl space-y-6'}>
           {!authState.enabled && (
             <div className="flex items-start gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
@@ -626,6 +664,7 @@ function ManagerApp() {
               error={serversError}
               lastUpdated={lastUpdated}
               busyAction={busyAction}
+              wideMode={wideMode}
               onRefresh={() => loadServers()}
               onSelectServer={openServerDetail}
               onCreateServer={() => selectNav('create')}
@@ -637,6 +676,7 @@ function ManagerApp() {
             <ServerDetailView
               server={selectedServer}
               loading={serversLoading || lastUpdated === null}
+              wideMode={wideMode}
               activeTab={detailTab}
               onTabChange={(tab) => navigate((prev) => ({ ...prev, detailTab: tab }))}
               onBack={() => selectNav('servers')}

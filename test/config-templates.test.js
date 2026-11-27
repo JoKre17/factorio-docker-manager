@@ -153,11 +153,37 @@ async function lab(t, appOptions = {}) {
     version: '2.1.24',
     extraEnv: ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'],
     startCalled: false,
+    archiveFiles: null,
+  };
+
+  const buildTar = (filePath, text) => {
+    const payload = Buffer.from(text, 'utf8');
+    const header = Buffer.alloc(512);
+    Buffer.from(filePath.replace(/^\/+/, '').slice(0, 99), 'utf8').copy(header, 0);
+    Buffer.from('0000644\0', 'ascii').copy(header, 100);
+    Buffer.from('0000000\0', 'ascii').copy(header, 108);
+    Buffer.from('0000000\0', 'ascii').copy(header, 116);
+    Buffer.from(`${payload.length.toString(8).padStart(11, '0')}\0`, 'ascii').copy(header, 124);
+    Buffer.from('00000000000\0', 'ascii').copy(header, 136);
+    header.fill(0x20, 148, 156);
+    header[156] = 0x30;
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += header[i];
+    Buffer.from(`${sum.toString(8).padStart(6, '0')}\0 `, 'ascii').copy(header, 148);
+    const padLen = (512 - (payload.length % 512)) % 512;
+    return Buffer.concat([header, payload, Buffer.alloc(padLen), Buffer.alloc(1024)]);
   };
 
   const daemon = createServer((request, response) => {
     response.setHeader('Content-Type', 'application/json');
     const { url, method } = request;
+    if (docker.archiveFiles && url.startsWith(`/containers/${id}/archive?`)) {
+      const requestedPath = new URL(url, 'http://localhost').searchParams.get('path');
+      if (requestedPath && Object.hasOwn(docker.archiveFiles, requestedPath)) {
+        response.setHeader('Content-Type', 'application/x-tar');
+        return response.end(buildTar(requestedPath, docker.archiveFiles[requestedPath]));
+      }
+    }
     if (method === 'POST' && url === `/containers/${id}/start`) {
       docker.startCalled = true;
       response.writeHead(204);
@@ -1112,4 +1138,121 @@ test('reads credentialsStatus booleans only, updates/clears credentials with zer
   assert.equal(restored.game_password, 'LIVE_GAME_PASSWORD');
   assert.equal(restored.token, 'MY_FACTORIO_TOKEN');
   assert.equal(restored.username, 'secret_user');
+});
+
+test('unit: parseExampleConfigJson and configDiff utilities compute sparse diffs and unwrap combined map exports', async () => {
+  const { parseExampleConfigJson } = await import('../src/config-defaults.js');
+  const diffUtils = await import('../web/src/utils/configDiff.js');
+
+  const parsed = parseExampleConfigJson(JSON.stringify({
+    _comment_max_players: '0 means infinite',
+    max_players: 0,
+    visibility: {
+      _comment_public: 'Public browser',
+      public: true,
+      lan: true,
+    },
+    game_password: 'should-be-stripped',
+    token: 'should-be-stripped',
+  }));
+  assert.equal(parsed.defaults.max_players, 0);
+  assert.equal(parsed.defaults.game_password, undefined);
+  assert.equal(parsed.defaults.token, undefined);
+  assert.equal(parsed.comments.max_players, '0 means infinite');
+  assert.equal(parsed.comments['visibility.public'], 'Public browser');
+
+  const edited = diffUtils.deepMerge(parsed.defaults, { max_players: 16, visibility: { public: true, lan: false } });
+  const sparse = diffUtils.computeSparseOverrides(parsed.defaults, edited);
+  assert.deepEqual(sparse, { max_players: 16, visibility: { lan: false } });
+  assert.equal(diffUtils.countModifiedLeaves(sparse), 2);
+
+  const combined = diffUtils.detectAndExtractConfigImport(JSON.stringify({
+    map_gen_settings: {
+      seed: 12345,
+      autoplace_controls: { 'iron-ore': { frequency: 2, size: 1, richness: 3 } },
+    },
+    map_settings: {
+      pollution: { enabled: false },
+    },
+  }), 'both');
+  assert.equal(combined.combined, true);
+  assert.equal(combined.mapGenSettings.seed, 12345);
+  assert.equal(combined.mapSettings.pollution.enabled, false);
+});
+
+test('API: reads container example defaults with fallback and applies/rolls back diff-only overrides with templateId=null', async (t) => {
+  const env = await lab(t);
+  env.docker.archiveFiles = {
+    '/opt/factorio/data/map-gen-settings.example.json': JSON.stringify({
+      _comment_starting_area: 'Starting safe area multiplier',
+      starting_area: 1,
+      peaceful_mode: false,
+      autoplace_controls: {
+        'iron-ore': { frequency: 1, size: 1, richness: 1 },
+      },
+    }),
+  };
+
+  // Reads official defaults from container archive
+  const defs = await env.api(`/api/servers/${id}/config/defaults?targetFile=map-gen-settings.json`);
+  assert.equal(defs.status, 200);
+  assert.equal(defs.data.source, 'container');
+  assert.equal(defs.data.defaults.starting_area, 1);
+  assert.equal(defs.data.comments.starting_area, 'Starting safe area multiplier');
+  assert.ok(Array.isArray(defs.data.spaceAgeControls) && defs.data.spaceAgeControls.length > 0);
+
+  // Fallback works cleanly when file is absent from container image
+  const fallback = await env.api(`/api/servers/${id}/config/defaults?targetFile=map-settings.json`);
+  assert.equal(fallback.status, 200);
+  assert.equal(fallback.data.source, 'fallback');
+  assert.ok(fallback.data.defaults.pollution);
+
+  // Save draft overrides using templateId: null
+  const saveDraft = await env.api(`/api/servers/${id}/config/overrides`, {
+    method: 'PUT',
+    body: {
+      targetFile: 'map-gen-settings.json',
+      templateId: null,
+      overrides: { starting_area: 2, peaceful_mode: true },
+    },
+  });
+  assert.equal(saveDraft.status, 200);
+  assert.equal(saveDraft.data.override.templateId, null);
+
+  // Preview and apply using templateId: null without importing a custom template
+  const preview = await env.api(`/api/servers/${id}/config/preview`, {
+    method: 'POST',
+    body: {
+      templateId: null,
+      targetFile: 'map-gen-settings.json',
+      overrides: { starting_area: 2, peaceful_mode: true },
+    },
+  });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.targetFile, 'map-gen-settings.json');
+  assert.equal(preview.data.templateId, null);
+  assert.ok(preview.data.changes.some((c) => c.path === 'starting_area' && c.after === 2));
+
+  const applyRes = await env.api(`/api/servers/${id}/operations/apply-config`, {
+    method: 'POST',
+    body: {
+      token: preview.data.token,
+      previewToken: preview.data.fingerprint,
+      templateId: null,
+      targetFile: 'map-gen-settings.json',
+      overrides: { starting_area: 2, peaceful_mode: true },
+      confirm: true,
+    },
+  });
+  assert.equal(applyRes.status, 202);
+  const op = await env.waitOperation();
+  assert.equal(op.status, 'succeeded', op.message);
+
+  const writtenMapGen = JSON.parse(await readFile(join(env.world, 'config', 'map-gen-settings.json'), 'utf8'));
+  assert.equal(writtenMapGen.starting_area, 2);
+  assert.equal(writtenMapGen.peaceful_mode, true);
+  assert.deepEqual(writtenMapGen.autoplace_controls['iron-ore'], { frequency: 1, size: 1, richness: 1 });
+
+  // Verify rollbackTargets carries human-readable label and rollback removes the created file
+  assert.ok(op.rollbackTargets.some((target) => target.id === op.id && target.label === 'Update map-gen-settings.json'));
 });

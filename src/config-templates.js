@@ -506,7 +506,7 @@ function validStoreState(state) {
     if (!/^[a-f0-9]{64}$/.test(serverId) || !isPlainObject(perFile)) return false;
     for (const [targetFile, entry] of Object.entries(perFile)) {
       if (!supportedConfigFiles.includes(targetFile) || !isPlainObject(entry)) return false;
-      if (typeof entry.templateId !== 'string' || !uuidPattern.test(entry.templateId)) return false;
+      if (entry.templateId !== null && (typeof entry.templateId !== 'string' || !uuidPattern.test(entry.templateId))) return false;
       if (!isPlainObject(entry.overrides) || findSecretPaths(entry.overrides).length > 0) return false;
       if (typeof entry.updatedAt !== 'string' || !Number.isFinite(Date.parse(entry.updatedAt))) return false;
     }
@@ -636,7 +636,7 @@ export class ConfigTemplateStore {
     });
   }
 
-  async setServerOverrides(serverId, { targetFile, templateId, overrides } = {}) {
+  async setServerOverrides(serverId, { targetFile, templateId = null, overrides } = {}) {
     if (!/^[a-f0-9]{64}$/.test(serverId ?? '')) {
       throw new ConfigTemplateError('Invalid server identifier.', 400);
     }
@@ -646,23 +646,26 @@ export class ConfigTemplateStore {
         400,
       );
     }
-    if (typeof templateId !== 'string' || !uuidPattern.test(templateId)) {
-      throw new ConfigTemplateError('A valid templateId is required.', 400);
+    const cleanTemplateId = templateId === undefined ? null : templateId;
+    if (cleanTemplateId !== null && (typeof cleanTemplateId !== 'string' || !uuidPattern.test(cleanTemplateId))) {
+      throw new ConfigTemplateError('A valid templateId (or null for official defaults) is required.', 400);
     }
     const validOverrides = validateOverrides(overrides);
 
     return this.#serialize(async () => {
       const state = await this.#read();
-      const template = state.templates.find((item) => item.id === templateId);
-      if (!template) throw new ConfigTemplateError('Configuration template not found.', 404);
-      if (template.targetFile !== targetFile) {
-        throw new ConfigTemplateError(
-          `Template "${template.name}" is for ${template.targetFile}, not ${targetFile}.`,
-          400,
-        );
+      if (cleanTemplateId !== null) {
+        const template = state.templates.find((item) => item.id === cleanTemplateId);
+        if (!template) throw new ConfigTemplateError('Configuration template not found.', 404);
+        if (template.targetFile !== targetFile) {
+          throw new ConfigTemplateError(
+            `Template "${template.name}" is for ${template.targetFile}, not ${targetFile}.`,
+            400,
+          );
+        }
       }
       const entry = {
-        templateId,
+        templateId: cleanTemplateId,
         overrides: validOverrides,
         updatedAt: new Date().toISOString(),
       };

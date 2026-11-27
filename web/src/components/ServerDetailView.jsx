@@ -35,6 +35,7 @@ const TABS = [
 export function ServerDetailView({
   server,
   loading = false,
+  wideMode = false,
   activeTab,
   onTabChange,
   onBack,
@@ -216,7 +217,7 @@ export function ServerDetailView({
 
       {/* Active Tab Content */}
       {activeTab === 'overview' && (
-        <OverviewLogsTab server={server} busyAction={busyAction} actions={actions} />
+        <OverviewLogsTab server={server} busyAction={busyAction} actions={actions} wideMode={wideMode} />
       )}
       {activeTab === 'saves' && (
         <SavesWorldsTab
@@ -227,7 +228,7 @@ export function ServerDetailView({
         />
       )}
       {activeTab === 'configuration' && (
-        <ConfigurationTab server={server} busyAction={busyAction} actions={actions} />
+        <ConfigurationTab server={server} busyAction={busyAction} actions={actions} wideMode={wideMode} />
       )}
       {activeTab === 'backups' && (
         <BackupsRetentionTab server={server} busyAction={busyAction} actions={actions} />

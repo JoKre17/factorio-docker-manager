@@ -35,7 +35,24 @@ async function lab(t, appOptions = {}, { second = false } = {}) {
   const managerMount = { Type: 'bind', Source: '/host-data', Destination: view, RW: true, Propagation: 'rprivate' };
   const docker = {
     status: 'exited', exitCode: 0, startedAt: 'start-0', restart: 'no', imageId: 'image-id', starts: 0, calls: [],
-    stop: 'ok', start: 'ok', otherMounts: [], gate: null, inspections: 0,
+    stop: 'ok', start: 'ok', otherMounts: [], gate: null, inspections: 0, archiveFiles: null,
+  };
+  const buildTar = (filePath, text) => {
+    const payload = Buffer.from(text, 'utf8');
+    const header = Buffer.alloc(512);
+    Buffer.from(filePath.replace(/^\/+/, '').slice(0, 99), 'utf8').copy(header, 0);
+    Buffer.from('0000644\0', 'ascii').copy(header, 100);
+    Buffer.from('0000000\0', 'ascii').copy(header, 108);
+    Buffer.from('0000000\0', 'ascii').copy(header, 116);
+    Buffer.from(`${payload.length.toString(8).padStart(11, '0')}\0`, 'ascii').copy(header, 124);
+    Buffer.from('00000000000\0', 'ascii').copy(header, 136);
+    header.fill(0x20, 148, 156);
+    header[156] = 0x30;
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += header[i];
+    Buffer.from(`${sum.toString(8).padStart(6, '0')}\0 `, 'ascii').copy(header, 148);
+    const padLen = (512 - (payload.length % 512)) % 512;
+    return Buffer.concat([header, payload, Buffer.alloc(padLen), Buffer.alloc(1024)]);
   };
   const hooks = {};
   // An optional second adopted server with its own state, started and stopped without any gate.
@@ -45,6 +62,13 @@ async function lab(t, appOptions = {}, { second = false } = {}) {
   const daemon = createServer(async (request, response) => {
     response.setHeader('Content-Type', 'application/json');
     const { url, method } = request;
+    if (docker.archiveFiles && url.startsWith(`/containers/${id}/archive?`)) {
+      const requestedPath = new URL(url, 'http://localhost').searchParams.get('path');
+      if (requestedPath && Object.hasOwn(docker.archiveFiles, requestedPath)) {
+        response.setHeader('Content-Type', 'application/x-tar');
+        return response.end(buildTar(requestedPath, docker.archiveFiles[requestedPath]));
+      }
+    }
     if (second && url.includes(secondId)) {
       if (method === 'POST') {
         other.calls.push(url);
@@ -2161,15 +2185,20 @@ test('listing marks a backup invalid when a copied config or mod settings file i
   }
 });
 
-test('allows restore when Space Age bundled DLC mods are enabled without mod-dir archives, while blocking missing custom mods', skip, async (t) => {
-  const { view, manager } = await lab(t);
+test('allows restore when Factorio 2.1+ / Space Age / container-bundled mods are enabled without mod-dir archives, while blocking missing custom mods, and records readable history', skip, async (t) => {
+  const { view, manager, docker } = await lab(t);
   const world = await seedWorld(view);
+  docker.archiveFiles = {
+    '/opt/factorio/data/future-dlc/info.json': JSON.stringify({ name: 'future-dlc', version: '2.1.0' }),
+  };
   await writeFile(join(world, 'mods', 'mod-list.json'), JSON.stringify({
     mods: [
       { name: 'base', enabled: true },
       { name: 'elevated-rails', enabled: true },
       { name: 'quality', enabled: true },
+      { name: 'recycler', enabled: true },
       { name: 'space-age', enabled: true },
+      { name: 'future-dlc', enabled: true },
     ],
   }));
   assert.equal((await manager.backup()).status, 202);
@@ -2186,13 +2215,26 @@ test('allows restore when Space Age bundled DLC mods are enabled without mod-dir
     confirm: true,
   });
   assert.equal(restoreRes.status, 202);
-  assert.equal((await manager.finished()).status, 'succeeded');
+  const restoreOp = await manager.finished();
+  assert.equal(restoreOp.status, 'succeeded');
+  assert.ok(restoreOp.rollbackTargets.some((target) => target.id === restoreOp.id && target.label.startsWith('Restore backup')));
+
+  const historyRes = await fetch(`${manager.base}/api/servers/${id}/history`);
+  assert.equal(historyRes.status, 200);
+  const historyData = await historyRes.json();
+  assert.ok(Array.isArray(historyData.entries) && historyData.entries.length >= 2);
+  const restoreHistory = historyData.entries.find((entry) => entry.id === restoreOp.id);
+  assert.ok(restoreHistory);
+  assert.equal(restoreHistory.rollbackAvailable, true);
+  assert.ok(restoreHistory.label.startsWith('Restore backup'));
+  assert.ok(historyData.entries.some((entry) => entry.action === 'backup' && entry.label === 'Create offline backup'));
 
   // An enabled custom mod without an archived .zip hash is still blocked.
   await writeFile(join(world, 'mods', 'mod-list.json'), JSON.stringify({
     mods: [
       { name: 'base', enabled: true },
       { name: 'space-age', enabled: true },
+      { name: 'recycler', enabled: true },
       { name: 'custom-mod', enabled: true },
     ],
   }));

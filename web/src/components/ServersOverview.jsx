@@ -28,6 +28,7 @@ export function ServersOverview({
   error,
   lastUpdated,
   busyAction,
+  wideMode = false,
   onRefresh,
   onSelectServer,
   onCreateServer,
@@ -107,7 +108,7 @@ export function ServersOverview({
           </button>
         </div>
       ) : (
-        <div className="grid gap-4 lg:grid-cols-2">
+        <div className={`grid gap-4 ${wideMode ? 'lg:grid-cols-2 2xl:grid-cols-3' : 'lg:grid-cols-2'}`}>
           {servers.map((server) => {
             const net = server.networking;
             const gameEp = [...(net?.published ?? []), ...(net?.configured ?? [])].find(
