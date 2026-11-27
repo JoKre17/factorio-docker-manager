@@ -396,6 +396,15 @@ export function ModsTab({ server, busyAction, onRefreshServers }) {
                             </span>
                           )}
                           <CompatibilityBadge compatibility={mod.compatibility} />
+                          {mod.configWarnings?.length > 0 && (
+                            <span
+                              title={mod.configWarnings.join('\n')}
+                              className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300"
+                            >
+                              <AlertTriangle className="h-3 w-3" />
+                              Config warning
+                            </span>
+                          )}
                           {mod.inLibrary && (
                             <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300">
                               In library
@@ -425,6 +434,13 @@ export function ModsTab({ server, busyAction, onRefreshServers }) {
                         </div>
                         {mod.infoError && (
                           <div className="text-xs text-red-300">info.json error: {mod.infoError}</div>
+                        )}
+                        {mod.configWarnings?.length > 0 && (
+                          <div className="rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                            {mod.configWarnings.map((w, idx) => (
+                              <div key={idx}>{w}</div>
+                            ))}
+                          </div>
                         )}
                       </div>
 
@@ -490,6 +506,15 @@ export function ModsTab({ server, busyAction, onRefreshServers }) {
                             {libMod.name} v{libMod.version}
                           </span>
                           <CompatibilityBadge compatibility={compat} />
+                          {libMod.warnings?.length > 0 && (
+                            <span
+                              title={libMod.warnings.join('\n')}
+                              className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300"
+                            >
+                              <AlertTriangle className="h-3 w-3" />
+                              Config warning
+                            </span>
+                          )}
                           {installed && !alreadyExact && (
                             <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">
                               Installed: v{installed.version || '?'}
@@ -508,6 +533,13 @@ export function ModsTab({ server, busyAction, onRefreshServers }) {
                             <span>Deps: {libMod.dependencies.join(', ')}</span>
                           )}
                         </div>
+                        {libMod.warnings?.length > 0 && (
+                          <div className="rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                            {libMod.warnings.map((w, idx) => (
+                              <div key={idx}>{w}</div>
+                            ))}
+                          </div>
+                        )}
                       </div>
 
                       <button

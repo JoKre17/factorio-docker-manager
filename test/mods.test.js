@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { createApp } from '../src/server.js';
-import { readModInfoFromZipHandle } from '../src/mods.js';
+import { parseDependencySpec, readModInfoFromZipHandle } from '../src/mods.js';
 
 const id = 'a'.repeat(64);
 const selfId = 'b'.repeat(12);
@@ -338,15 +338,47 @@ test('unit: safe mod ZIP info.json parsing supports stored/deflate and rejects z
     );
   }
 
-  // Invalid mod name and invalid semver
-  await assert.rejects(
-    checkBytes(makeModZip({ ...storedInfo, name: '.hidden' })),
-    /invalid "name"/,
-  );
-  await assert.rejects(
-    checkBytes(makeModZip({ ...storedInfo, version: '2.0' })),
-    /valid X\.Y\.Z/,
-  );
+  // Unsafe mod names and versions rejected; non-standard safe config fields warn instead of rejecting
+  for (const badName of ['.hidden', 'hidden.', '../evil', 'foo/bar', 'foo:bar', '   ', '']) {
+    await assert.rejects(
+      checkBytes(makeModZip({ ...storedInfo, name: badName }, { folder: 'safe-mod' })),
+      /invalid or unsafe "name"/,
+    );
+  }
+  for (const badVersion of ['', '1_0', '../1.0', '1.0.', 'v1 0']) {
+    await assert.rejects(
+      checkBytes(makeModZip({ ...storedInfo, version: badVersion }, { folder: 'safe-mod' })),
+      /invalid or unsafe "version"/,
+    );
+  }
+
+  // Non-standard configs (spaces in name, short version, empty title, string dependencies, irregular factorio_version, mismatched folder)
+  const spaceMod = await checkBytes(buildZip([
+    {
+      name: 'custom-folder/info.json',
+      data: JSON.stringify({
+        name: 'Some Mod',
+        version: '2.0',
+        title: '   ',
+        author: 42,
+        factorio_version: '2.0.15',
+        dependencies: 'Some Other Mod >= 1.0',
+      }),
+    },
+  ]));
+  assert.equal(spaceMod.name, 'Some Mod');
+  assert.equal(spaceMod.version, '2.0');
+  assert.equal(spaceMod.title, 'Some Mod');
+  assert.equal(spaceMod.author, '');
+  assert.equal(spaceMod.factorio_version, '2.0.15');
+  assert.deepEqual(spaceMod.dependencies, ['Some Other Mod >= 1.0']);
+  assert.ok(spaceMod.warnings.some((w) => w.includes('non-standard characters')));
+  assert.ok(spaceMod.warnings.some((w) => w.includes('X.Y.Z')));
+  assert.ok(spaceMod.warnings.some((w) => w.includes('"title"')));
+  assert.ok(spaceMod.warnings.some((w) => w.includes('"author"')));
+  assert.ok(spaceMod.warnings.some((w) => w.includes('"factorio_version"')));
+  assert.ok(spaceMod.warnings.some((w) => w.includes('"dependencies"')));
+  assert.ok(spaceMod.warnings.some((w) => w.includes('root folder')));
 });
 
 test('unit: mod ZIP validation accepts real-world extra fields (NTFS 0x000a, Unix, Unicode) and rejects malicious/encrypted/malformed extra fields', async (t) => {
@@ -805,4 +837,99 @@ test('API: refuses mod deployment when running, when ownership is unverified, or
   docker.ownershipValid = false;
   assert.equal((await api(`/api/servers/${id}/mods`)).status, 409);
   assert.equal((await api(`/api/servers/${id}/mods/preview`, { method: 'POST', body: plan })).status, 409);
+});
+
+test('API: allows upload, deployment, inspection, rollback, and deletion of mods with spaces/non-standard config while surfacing warnings', async (t) => {
+  const { world, api, waitOperation } = await lab(t);
+  await writeFile(join(world, 'mods', 'mod-list.json'), JSON.stringify({ mods: [{ name: 'base', enabled: true }] }));
+
+  // Dependency parser handles mod names with spaces
+  const dep = parseDependencySpec('? Some Mod >= 1.0.0');
+  assert.equal(dep?.kind, 'optional');
+  assert.equal(dep?.name, 'Some Mod');
+  assert.equal(dep?.operator, '>=');
+  assert.equal(dep?.version, '1.0.0');
+
+  const someModZip = makeModZip({
+    name: 'Some Mod',
+    version: '1.0.0',
+    title: 'Some Mod',
+    author: 'Tester',
+    factorio_version: '2.1',
+    dependencies: ['base >= 2.0'],
+  });
+
+  // Upload returns 201 with non-blocking config warnings
+  const up = await api('/api/mods', { method: 'POST', body: someModZip });
+  assert.equal(up.status, 201);
+  assert.equal(up.data.deduplicated, false);
+  assert.equal(up.data.mod.name, 'Some Mod');
+  assert.equal(up.data.mod.filename, 'Some Mod_1.0.0.zip');
+  assert.ok(Array.isArray(up.data.warnings) && up.data.warnings.length > 0);
+  assert.ok(up.data.warnings.some((w) => w.includes('non-standard characters')));
+
+  // Duplicate upload returns 200 and preserves warnings
+  const upDup = await api('/api/mods', { method: 'POST', body: someModZip });
+  assert.equal(upDup.status, 200);
+  assert.equal(upDup.data.deduplicated, true);
+  assert.ok(upDup.data.warnings.some((w) => w.includes('non-standard characters')));
+
+  // Library listing includes warnings
+  const listed = await api('/api/mods');
+  assert.equal(listed.status, 200);
+  const libEntry = listed.data.mods.find((m) => m.name === 'Some Mod');
+  assert.ok(libEntry);
+  assert.ok(libEntry.warnings.some((w) => w.includes('non-standard characters')));
+
+  // Preview and deploy to server
+  const plan = { install: [{ name: 'Some Mod', version: '1.0.0' }] };
+  const preview = await api(`/api/servers/${id}/mods/preview`, { method: 'POST', body: plan });
+  assert.equal(preview.status, 200);
+  assert.deepEqual(preview.data.filesToAdd.map((f) => f.filename), ['Some Mod_1.0.0.zip']);
+  assert.ok(preview.data.warnings.some((w) => w.includes('Some Mod') && w.includes('non-standard characters')));
+
+  const applyRes = await api(`/api/servers/${id}/operations/apply-mods`, {
+    method: 'POST',
+    body: { token: preview.data.token, previewToken: preview.data.fingerprint, confirm: true, ...plan },
+  });
+  assert.equal(applyRes.status, 202);
+  const applyOp = await waitOperation();
+  assert.equal(applyOp.status, 'succeeded');
+
+  // Inspect live server mods surfaces configWarnings and top-level warnings
+  const inspected = await api(`/api/servers/${id}/mods`);
+  assert.equal(inspected.status, 200);
+  const installedMod = inspected.data.customMods.find((m) => m.name === 'Some Mod');
+  assert.ok(installedMod);
+  assert.equal(installedMod.filename, 'Some Mod_1.0.0.zip');
+  assert.equal(installedMod.enabled, true);
+  assert.ok(installedMod.configWarnings.some((w) => w.includes('non-standard characters')));
+  assert.ok(inspected.data.warnings.some((w) => w.includes('Some Mod')));
+
+  // Toggle disabled and remove works cleanly with filename containing spaces
+  const removePlan = { remove: ['Some Mod_1.0.0.zip'] };
+  const removePreview = await api(`/api/servers/${id}/mods/preview`, { method: 'POST', body: removePlan });
+  assert.equal(removePreview.status, 200);
+  assert.deepEqual(removePreview.data.filesToRemove, ['Some Mod_1.0.0.zip']);
+
+  // Rollback previous apply restores clean mods directory
+  const rbPreview = await api(`/api/servers/${id}/operations/${applyOp.id}/rollback-preview`);
+  assert.equal(rbPreview.status, 200);
+  const rbExec = await api(`/api/servers/${id}/operations/rollback`, {
+    method: 'POST',
+    body: {
+      token: rbPreview.data.token,
+      previewToken: rbPreview.data.fingerprint,
+      restoreOperationId: applyOp.id,
+      confirm: true,
+    },
+  });
+  assert.equal(rbExec.status, 202);
+  const rbOp = await waitOperation();
+  assert.equal(rbOp.status, 'succeeded');
+
+  // Delete from mod library (URL-encoded space in name)
+  const del = await api(`/api/mods/${encodeURIComponent('Some Mod')}/1.0.0`, { method: 'DELETE' });
+  assert.equal(del.status, 200);
+  assert.equal(del.data.deleted.filename, 'Some Mod_1.0.0.zip');
 });

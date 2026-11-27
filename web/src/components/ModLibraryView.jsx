@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Blocks, Package, RefreshCw, Search, Trash2, Upload } from 'lucide-react';
+import { AlertTriangle, Blocks, Package, RefreshCw, Search, Trash2, Upload } from 'lucide-react';
 import { apiJson, uploadModZip } from '../api.js';
 import { ConfirmModal } from './ConfirmModal.jsx';
 import { useToast } from './Toast.jsx';
@@ -47,12 +47,24 @@ export function ModLibraryView() {
         }
         const res = await uploadModZip(file);
         const mod = res.mod;
-        pushToast(
-          res.deduplicated
-            ? `${mod.title} (${mod.name} v${mod.version}) is already in the library (identical SHA-256).`
-            : `Uploaded ${mod.title} (${mod.name} v${mod.version}) to mod library.`,
-          { tone: 'success' },
-        );
+        const modWarnings = res.warnings?.length ? res.warnings : (mod.warnings || []);
+        if (modWarnings.length > 0) {
+          pushToast(
+            `${mod.title} (${mod.name} v${mod.version}) ${res.deduplicated ? 'is already in the library, with' : 'was uploaded with'} config warnings — it may not load cleanly in Factorio: ${modWarnings.join(' ')}`,
+            {
+              tone: 'warning',
+              title: res.deduplicated ? 'Already in library (with config warnings)' : 'Uploaded with config warnings',
+              duration: 9000,
+            },
+          );
+        } else {
+          pushToast(
+            res.deduplicated
+              ? `${mod.title} (${mod.name} v${mod.version}) is already in the library (identical SHA-256).`
+              : `Uploaded ${mod.title} (${mod.name} v${mod.version}) to mod library.`,
+            { tone: 'success' },
+          );
+        }
       }
       await loadMods();
     } catch (err) {
@@ -216,6 +228,15 @@ export function ModLibraryView() {
                         factorio_version unspecified
                       </span>
                     )}
+                    {mod.warnings?.length > 0 && (
+                      <span
+                        title={mod.warnings.join('\n')}
+                        className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300"
+                      >
+                        <AlertTriangle className="h-3 w-3" />
+                        Config warning
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400">
@@ -227,6 +248,19 @@ export function ModLibraryView() {
                     </span>
                     {mod.uploadedAt && <span>Uploaded {formatLocalTime(mod.uploadedAt)}</span>}
                   </div>
+
+                  {mod.warnings?.length > 0 && (
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                      <div className="font-medium text-amber-300">
+                        This mod may not work properly in Factorio due to non-standard config:
+                      </div>
+                      <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                        {mod.warnings.map((w, idx) => (
+                          <li key={idx}>{w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
 
                   {mod.dependencies?.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5 pt-0.5">

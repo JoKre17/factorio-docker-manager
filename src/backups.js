@@ -22,6 +22,7 @@ import {
   checkModDependencies,
   ModError,
   readModInfoFromZipHandle,
+  validModFilename,
   validModName,
   validModVersion,
 } from './mods.js';
@@ -2836,13 +2837,18 @@ export class BackupStore {
       for (const entry of modsScan.entries) {
         if (!/\.zip$/i.test(entry.name)) continue;
         const inspected = await this.#inspectLiveModArchive(modsDir, entry, mount);
-        const fallbackMatch = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,127})_(\d+\.\d+\.\d+)\.zip$/i.exec(entry.name);
+        const rawFallback = /^(.+)_([^_]+)\.zip$/i.exec(entry.name);
+        const fallbackMatch = rawFallback && validModName(rawFallback[1]) && validModVersion(rawFallback[2]) ? rawFallback : null;
         const modName = inspected.info?.name ?? (fallbackMatch ? fallbackMatch[1] : null);
         const modVersion = inspected.info?.version ?? (fallbackMatch ? fallbackMatch[2] : null);
         if (modName) installedNames.add(modName);
         const enabled = modName && modListMap.has(modName) ? modListMap.get(modName) : true;
         const compatibility = checkModCompatibility({ modInfo: inspected.info, serverVersion });
         const libraryVersions = modName ? (libraryByName.get(modName) ?? []) : [];
+        const configWarnings = inspected.info?.warnings ?? [];
+        for (const warning of configWarnings) {
+          warnings.push(`${modName || entry.name}: ${warning}`);
+        }
         customMods.push({
           filename: entry.name,
           name: modName,
@@ -2856,6 +2862,7 @@ export class BackupStore {
           enabled,
           inModList: modName ? modListMap.has(modName) : false,
           infoError: inspected.infoError,
+          configWarnings,
           compatibility,
           libraryVersions,
           inLibrary: libraryVersions.some((item) => item.sha256 === inspected.sha256),
@@ -2943,7 +2950,7 @@ export class BackupStore {
       }
     }
 
-    const remove = validateStringList(source.remove, 'remove', (s) => validUploadName(s));
+    const remove = validateStringList(source.remove, 'remove', (s) => validModFilename(s));
 
     let install = [];
     if (source.install !== undefined) {
@@ -3011,7 +3018,8 @@ export class BackupStore {
       for (const entry of liveModsScan.entries) {
         if (!/\.zip$/i.test(entry.name)) continue;
         const inspected = await this.#inspectLiveModArchive(modsDir, entry, mount);
-        const fallbackMatch = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,127})_(\d+\.\d+\.\d+)\.zip$/i.exec(entry.name);
+        const rawFallback = /^(.+)_([^_]+)\.zip$/i.exec(entry.name);
+        const fallbackMatch = rawFallback && validModName(rawFallback[1]) && validModVersion(rawFallback[2]) ? rawFallback : null;
         const modName = inspected.info?.name ?? (fallbackMatch ? fallbackMatch[1] : null);
         const modVersion = inspected.info?.version ?? (fallbackMatch ? fallbackMatch[2] : null);
         const item = {
@@ -3183,6 +3191,11 @@ export class BackupStore {
       const warnings = [];
       if (nextStateMap.get('base') === false) {
         warnings.push('The "base" mod is disabled; Factorio will not load the base game unless intentional.');
+      }
+      for (const mod of resultingCustomMods.values()) {
+        for (const w of mod.info?.warnings ?? []) {
+          warnings.push(`${mod.name}: ${w}`);
+        }
       }
       for (const cw of compatibilityWarnings) warnings.push(cw.message);
       for (const dw of dependencyWarnings) warnings.push(dw.message);

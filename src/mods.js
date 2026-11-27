@@ -17,10 +17,12 @@ const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_
 const createFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
-const MOD_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
-const MOD_VERSION_RE = /^(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})$/;
+const STRICT_MOD_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const UNSAFE_MOD_NAME_RE = /[\u0000-\u001f\u007f\ufffd/\\:]/u;
+const SAFE_MOD_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,31}$/;
+const STRICT_MOD_VERSION_RE = /^(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})$/;
 const FACTORIO_VERSION_RE = /^(?:0|[1-9]\d{0,4})\.(?:0|[1-9]\d{0,4})$/;
-const DEPENDENCY_RE = /^\s*([!?~]|\(\?\))?\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\s*(?:(>=|<=|=|>|<)\s*(\d+(?:\.\d+){1,2}))?\s*$/;
+const DEPENDENCY_RE = /^\s*([!?~]|\(\?\))?\s*([^\s<>=](?:[^<>=]*?[^\s<>=])?)\s*(?:(>=|<=|=|>|<)\s*(\d+(?:\.\d+){1,2}))?\s*$/;
 
 export class ModError extends Error {
   constructor(message, statusCode = 400) {
@@ -31,7 +33,10 @@ export class ModError extends Error {
 }
 
 export function validModName(name, { allowBundled = false } = {}) {
-  if (typeof name !== 'string' || !MOD_NAME_RE.test(name) || name.includes('..')) {
+  if (typeof name !== 'string' || name.length === 0 || name.length > 128
+    || Buffer.byteLength(name) > 160 || name !== name.trim()
+    || name.startsWith('.') || name.endsWith('.') || name.includes('..')
+    || UNSAFE_MOD_NAME_RE.test(name)) {
     return false;
   }
   if (!allowBundled && BUNDLED_DLC_MOD_SET.has(name.toLowerCase())) {
@@ -41,9 +46,21 @@ export function validModName(name, { allowBundled = false } = {}) {
 }
 
 export function validModVersion(version) {
-  if (typeof version !== 'string' || !MOD_VERSION_RE.test(version)) return false;
+  return typeof version === 'string' && SAFE_MOD_VERSION_RE.test(version)
+    && !version.endsWith('.') && !version.includes('..');
+}
+
+export function isStrictModVersion(version) {
+  if (typeof version !== 'string' || !STRICT_MOD_VERSION_RE.test(version)) return false;
   const parts = version.split('.').map(Number);
   return parts.length === 3 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 65535);
+}
+
+export function validModFilename(filename) {
+  return typeof filename === 'string' && filename.length > 4 && Buffer.byteLength(filename) <= 200
+    && /\.zip$/i.test(filename) && filename === filename.trim()
+    && !filename.startsWith('.') && !filename.includes('..')
+    && !UNSAFE_MOD_NAME_RE.test(filename);
 }
 
 export function parseSemverParts(version) {
@@ -84,43 +101,117 @@ export function parseModInfoObject(info) {
   if (!info || typeof info !== 'object' || Array.isArray(info)) {
     throw new ModError('Mod info.json must be a JSON object.', 400);
   }
-  if (typeof info.name !== 'string' || !MOD_NAME_RE.test(info.name) || info.name.includes('..')) {
-    throw new ModError('Mod info.json has an invalid "name" field.', 400);
+  if (!validModName(info.name, { allowBundled: true })) {
+    throw new ModError('Mod info.json has an invalid or unsafe "name" field.', 400);
   }
   if (BUNDLED_DLC_MOD_SET.has(info.name.toLowerCase())) {
     throw new ModError(`Mod name "${info.name}" is reserved for bundled Factorio DLC.`, 400);
   }
   if (!validModVersion(info.version)) {
-    throw new ModError('Mod info.json must have a valid X.Y.Z "version" field.', 400);
+    throw new ModError('Mod info.json has an invalid or unsafe "version" field.', 400);
   }
-  if (typeof info.title !== 'string' || info.title.trim().length === 0 || info.title.length > 256) {
-    throw new ModError('Mod info.json must have a non-empty "title" string (max 256 chars).', 400);
+  if (Buffer.byteLength(`${info.name}_${info.version}.zip`) > 200) {
+    throw new ModError('Combined mod filename "<name>_<version>.zip" exceeds 200 bytes.', 400);
   }
-  if (info.author !== undefined && (typeof info.author !== 'string' || info.author.length > 256)) {
-    throw new ModError('Mod info.json "author" field must be a string (max 256 chars).', 400);
+
+  const warnings = [];
+  if (!STRICT_MOD_NAME_RE.test(info.name)) {
+    warnings.push(`Mod "name" (${JSON.stringify(info.name)}) contains non-standard characters (such as spaces); it may work locally in Factorio, though the Mod Portal and some tools expect [A-Za-z0-9_.-].`);
   }
+  if (info.name.length > 100) {
+    warnings.push(`Mod "name" is ${info.name.length} characters long; Factorio limits internal mod names to 100 characters.`);
+  }
+  if (!isStrictModVersion(info.version)) {
+    warnings.push(`Mod "version" (${JSON.stringify(info.version)}) is not in standard Factorio X.Y.Z format (0-65535 per part); Factorio may fail to load it.`);
+  }
+
+  let title = info.name;
+  if (typeof info.title !== 'string' || info.title.trim().length === 0) {
+    warnings.push('Mod info.json is missing a non-empty "title" string; falling back to mod name.');
+  } else {
+    const trimmed = info.title.trim();
+    if (trimmed.length > 256) {
+      title = trimmed.slice(0, 256);
+      warnings.push('Mod info.json "title" exceeds 256 characters and was truncated for display.');
+    } else {
+      title = trimmed;
+    }
+  }
+
+  let author = '';
+  if (info.author !== undefined && info.author !== null) {
+    if (typeof info.author !== 'string') {
+      warnings.push('Mod info.json "author" field is not a string and was ignored.');
+    } else {
+      const trimmed = info.author.trim();
+      if (trimmed.length > 256) {
+        author = trimmed.slice(0, 256);
+        warnings.push('Mod info.json "author" exceeds 256 characters and was truncated.');
+      } else {
+        author = trimmed;
+      }
+    }
+  }
+
   let factorioVersion = null;
   if (info.factorio_version !== undefined && info.factorio_version !== null && info.factorio_version !== '') {
-    if (typeof info.factorio_version !== 'string' || !FACTORIO_VERSION_RE.test(info.factorio_version)) {
-      throw new ModError('Mod info.json "factorio_version" must be in major.minor format (e.g. "2.0").', 400);
+    if (typeof info.factorio_version !== 'string') {
+      warnings.push('Mod info.json "factorio_version" is not a string and was ignored.');
+    } else {
+      const trimmed = info.factorio_version.trim();
+      if (trimmed) {
+        if (!FACTORIO_VERSION_RE.test(trimmed)) {
+          factorioVersion = trimmed.slice(0, 32);
+          warnings.push(`Mod info.json "factorio_version" (${JSON.stringify(trimmed)}) is not in major.minor format (e.g. "2.0"); compatibility could not be verified.`);
+        } else {
+          factorioVersion = trimmed;
+        }
+      }
     }
-    factorioVersion = info.factorio_version;
   }
+
   let dependencies = [];
-  if (info.dependencies !== undefined) {
-    if (!Array.isArray(info.dependencies) || info.dependencies.length > 500
-      || !info.dependencies.every((dep) => typeof dep === 'string' && dep.trim().length > 0 && dep.length <= 256)) {
-      throw new ModError('Mod info.json "dependencies" must be an array of non-empty strings.', 400);
+  if (info.dependencies !== undefined && info.dependencies !== null) {
+    if (typeof info.dependencies === 'string') {
+      const trimmed = info.dependencies.trim();
+      if (trimmed) {
+        dependencies = [trimmed.slice(0, 256)];
+        warnings.push('Mod info.json "dependencies" is a single string instead of an array; coerced to a single dependency.');
+      } else {
+        warnings.push('Mod info.json "dependencies" is an empty string instead of an array.');
+      }
+    } else if (!Array.isArray(info.dependencies)) {
+      warnings.push('Mod info.json "dependencies" is not an array and was ignored.');
+    } else {
+      let skippedInvalid = false;
+      const source = info.dependencies.length > 500
+        ? (warnings.push('Mod info.json "dependencies" exceeds 500 entries; extra entries were ignored.'), info.dependencies.slice(0, 500))
+        : info.dependencies;
+      for (const rawDep of source) {
+        if (typeof rawDep !== 'string' || rawDep.trim().length === 0 || rawDep.length > 256) {
+          skippedInvalid = true;
+          continue;
+        }
+        dependencies.push(rawDep.trim());
+      }
+      if (skippedInvalid) {
+        warnings.push('Mod info.json "dependencies" contained empty, non-string, or oversized entries that were ignored.');
+      }
     }
-    dependencies = info.dependencies.map((dep) => dep.trim());
+    const invalidSpecs = dependencies.filter((dep) => !parseDependencySpec(dep));
+    if (invalidSpecs.length > 0) {
+      warnings.push(`Mod info.json "dependencies" contains non-standard entry syntax (${JSON.stringify(invalidSpecs[0])}).`);
+    }
   }
+
   return {
     name: info.name,
     version: info.version,
-    title: info.title.trim(),
-    author: typeof info.author === 'string' ? info.author.trim() : '',
+    title,
+    author,
     factorio_version: factorioVersion,
     dependencies,
+    warnings,
   };
 }
 
@@ -193,10 +284,16 @@ export async function readModInfoFromZipHandle(fileHandle, size) {
     throw new ModError('Mod info.json is not valid JSON.', 400);
   }
 
+  const folder = entry.name.split('/')[0];
   const info = parseModInfoObject(parsed);
+  const warnings = [...info.warnings];
+  if (folder !== info.name && folder !== `${info.name}_${info.version}`) {
+    warnings.push(`Mod root folder "${folder}/" does not match "${info.name}/" or "${info.name}_${info.version}/"; Factorio may fail to load it.`);
+  }
   return {
     ...info,
-    folder: entry.name.split('/')[0],
+    warnings,
+    folder,
     entryCount: structure.count,
     expandedBytes: structure.expanded,
   };
@@ -205,7 +302,7 @@ export async function readModInfoFromZipHandle(fileHandle, size) {
 export function parseDependencySpec(raw) {
   if (typeof raw !== 'string') return null;
   const match = DEPENDENCY_RE.exec(raw);
-  if (!match) return null;
+  if (!match || match[2].length > 128) return null;
   const prefix = match[1] || '';
   const kind = prefix === '!'
     ? 'conflict'
@@ -362,6 +459,7 @@ function publicModEntry(meta) {
     author: meta.info.author ?? '',
     factorio_version: meta.info.factorio_version ?? null,
     dependencies: Array.isArray(meta.info.dependencies) ? meta.info.dependencies : [],
+    warnings: Array.isArray(meta.info.warnings) ? meta.info.warnings : [],
     filename: meta.filename,
     size: meta.size,
     sha256: meta.sha256,
@@ -629,7 +727,8 @@ export class ModLibraryStore {
             && existingMeta.sha256 === sha256 && existingMeta.size === size) {
             const existingStat = await existingZip.stat({ bigint: true });
             if (existingStat.isFile() && existingStat.size === BigInt(size) && await mountId(existingZip) === mount) {
-              return { mod: publicModEntry(existingMeta), deduplicated: true };
+              const warnings = Array.isArray(existingMeta.info.warnings) ? existingMeta.info.warnings : info.warnings;
+              return { mod: publicModEntry(existingMeta), deduplicated: true, warnings };
             }
           }
           throw new ModError(
@@ -656,6 +755,7 @@ export class ModLibraryStore {
           author: info.author,
           factorio_version: info.factorio_version,
           dependencies: info.dependencies,
+          warnings: info.warnings,
         },
       };
 
@@ -671,7 +771,7 @@ export class ModLibraryStore {
       tempMetaName = null;
       await directory.sync();
 
-      return { mod: publicModEntry(metaRecord), deduplicated: false };
+      return { mod: publicModEntry(metaRecord), deduplicated: false, warnings: info.warnings };
     } catch (error) {
       if (error instanceof ModError) throw error;
       if (error?.code === 'ENOSPC' || error?.code === 'EDQUOT') {
