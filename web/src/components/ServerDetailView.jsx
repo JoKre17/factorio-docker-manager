@@ -217,7 +217,9 @@ export function ServerDetailView({
       {activeTab === 'backups' && (
         <BackupsRetentionTab server={server} busyAction={busyAction} actions={actions} />
       )}
-      {activeTab === 'mods' && <ModsTab server={server} />}
+      {activeTab === 'mods' && (
+        <ModsTab server={server} busyAction={busyAction} onRefreshServers={onRefresh} />
+      )}
       {activeTab === 'updates' && <UpdatesTab server={server} />}
     </div>
   );

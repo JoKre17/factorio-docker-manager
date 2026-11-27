@@ -71,7 +71,7 @@ function validateExtra(bytes) {
 }
 
 // This validates archive structure and paths without extracting or claiming loadability.
-export async function validateUploadZip(file, size) {
+export async function inspectZipStructure(file, size) {
   if (!Number.isSafeInteger(size) || size < 22 || size > uploadMaxBytes) {
     throw new UploadError('The ZIP size is outside the upload limit.');
   }
@@ -94,6 +94,7 @@ export async function validateUploadZip(file, size) {
   const names = new Set();
   const files = new Set();
   const ranges = [];
+  const entries = [];
   let offset = 0;
   let expanded = 0;
   for (let index = 0; index < count; index++) {
@@ -180,6 +181,7 @@ export async function validateUploadZip(file, size) {
       throw new UploadError('A ZIP local header has inconsistent sizes.');
     }
     ranges.push([localOffset, dataEnd]);
+    entries.push({ name, method, crc, compressed, uncompressed, flags, dataOffset });
     offset = next;
   }
   if (offset !== central.length) throw new UploadError('The ZIP directory size is inconsistent.');
@@ -195,6 +197,11 @@ export async function validateUploadZip(file, size) {
   if (ranges.some((range, index) => index > 0 && range[0] < ranges[index - 1][1])) {
     throw new UploadError('ZIP entries overlap.');
   }
+  return { count, expanded, entries };
+}
+
+export async function validateUploadZip(file, size) {
+  await inspectZipStructure(file, size);
 }
 
 async function openDirectory(parent, name, mount, create) {

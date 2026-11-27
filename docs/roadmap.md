@@ -381,6 +381,12 @@ credentials or requiring public RCON exposure.
 
 **Prerequisites:** 6, 7 and 14.
 
+**Status: implemented** (`src/mods.js`, `src/uploads.js`, `src/backups.js`,
+`src/operations.js`, `src/security.js`, `src/server.js`, and `web/src/`; shared
+`.manager/mods-library/` storage, safe `<modFolder>/info.json` parsing without
+disk extraction, per-server live inspection and compatibility/dependency checks,
+protected pre-change backup deployment with explicit rollback).
+
 Add centralized mod archive management and safe per-server mod deployment:
 
 - **Shared manager mod library:** store uploaded `.zip` mod archives in

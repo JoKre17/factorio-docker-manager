@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Blocks,
   Cog,
   FileCode2,
   LogOut,
@@ -17,6 +18,7 @@ import { ConfigTemplatesView } from './components/ConfigTemplatesView.jsx';
 import { ConfirmModal } from './components/ConfirmModal.jsx';
 import { CreateServerView } from './components/CreateServerView.jsx';
 import { LoginView } from './components/LoginView.jsx';
+import { ModLibraryView } from './components/ModLibraryView.jsx';
 import { ServerDetailView } from './components/ServerDetailView.jsx';
 import { ServersOverview } from './components/ServersOverview.jsx';
 import { ToastProvider, useToast } from './components/Toast.jsx';
@@ -453,6 +455,7 @@ function ManagerApp() {
     { id: 'servers', label: 'Servers', icon: Server, badge: servers.length },
     { id: 'create', label: 'Create Server', icon: PlusCircle },
     { id: 'templates', label: 'Config Templates', icon: FileCode2 },
+    { id: 'mods', label: 'Mod Library', icon: Blocks },
     { id: 'audit', label: 'Audit Log', icon: ScrollText },
   ];
 
@@ -611,6 +614,7 @@ function ManagerApp() {
           )}
 
           {nav === 'templates' && <ConfigTemplatesView />}
+          {nav === 'mods' && <ModLibraryView />}
           {nav === 'audit' && <AuditLogView />}
         </div>
       </main>

@@ -15,6 +15,16 @@ import {
   validateOverrides,
   validatePlayerListsInput,
 } from './config-templates.js';
+import {
+  BUNDLED_DLC_MODS,
+  BUNDLED_DLC_MOD_SET,
+  checkModCompatibility,
+  checkModDependencies,
+  ModError,
+  readModInfoFromZipHandle,
+  validModName,
+  validModVersion,
+} from './mods.js';
 
 const MiB = 1024 * 1024;
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
@@ -620,7 +630,7 @@ export class BackupStore {
     }
   }
 
-  async #verifiedBackup(context, backupId, serverId) {
+  async #verifiedBackup(context, backupId, serverId, { requireModList = true } = {}) {
     let directory;
     const folders = [];
     try {
@@ -650,11 +660,18 @@ export class BackupStore {
       }
       const modListFile = manifest.mods.copied.find((file) => file.name === 'mod-list.json');
       const modEntry = snapshots.mods.scanned.entries.find((file) => file.name === 'mod-list.json');
-      if (!modListFile || !modEntry) throw fail('The backup has no verifiable mod-list.json; restore was blocked.');
-      const modListCopy = await copyFile(snapshots.mods.folder, modEntry, null, true, this.#hooks);
-      if (!Array.isArray(manifest.mods.enabled)
-        || JSON.stringify(modList(modListCopy.content)) !== JSON.stringify(manifest.mods.enabled)) {
-        throw fail('The backup mod-list does not match its manifest; restore was blocked.');
+      if (requireModList && (!modListFile || !modEntry)) {
+        throw fail('The backup has no verifiable mod-list.json; restore was blocked.');
+      }
+      if (modListFile || modEntry) {
+        if (!modListFile || !modEntry) {
+          throw fail('The backup has no verifiable mod-list.json; restore was blocked.');
+        }
+        const modListCopy = await copyFile(snapshots.mods.folder, modEntry, null, true, this.#hooks);
+        if (!Array.isArray(manifest.mods.enabled)
+          || JSON.stringify(modList(modListCopy.content)) !== JSON.stringify(manifest.mods.enabled)) {
+          throw fail('The backup mod-list does not match its manifest; restore was blocked.');
+        }
       }
       return { directory, folders, manifest, snapshots };
     } catch (error) {
@@ -1118,7 +1135,9 @@ export class BackupStore {
       handles.push(serverData);
       backupContext = await this.#open(view, serverId, false);
       if (!backupContext.directory || backupContext.mount !== mount) throw fail('The protected pre-change backup is unavailable.');
-      protectedBackup = await this.#verifiedBackup(backupContext, recovery.backupId, serverId);
+      protectedBackup = await this.#verifiedBackup(backupContext, recovery.backupId, serverId, {
+        requireModList: !recovery.directories,
+      });
       const expectedFiles = {
         saves: protectedBackup.manifest.saves,
         config: protectedBackup.manifest.config.files,
@@ -2670,6 +2689,796 @@ export class BackupStore {
       await reader?.close().catch(() => {});
       await pin?.close().catch(() => {});
       await closeAll(handles);
+    }
+  }
+
+  #parseModListEntries(content) {
+    let parsed;
+    try {
+      parsed = JSON.parse(content.toString('utf8'));
+    } catch {
+      throw new ModError('mod-list.json is not valid JSON.', 400);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.mods) || parsed.mods.length > 5000) {
+      throw new ModError('mod-list.json must be a JSON object with a "mods" array.', 400);
+    }
+    const entries = [];
+    const seen = new Set();
+    for (const item of parsed.mods) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)
+        || typeof item.name !== 'string' || !item.name || typeof item.enabled !== 'boolean') {
+        throw new ModError('mod-list.json contains an invalid mod entry.', 400);
+      }
+      if (!seen.has(item.name)) {
+        seen.add(item.name);
+        entries.push({ name: item.name, enabled: item.enabled });
+      }
+    }
+    return entries;
+  }
+
+  async #inspectLiveModArchive(modsDir, entry, mount) {
+    let pin;
+    let reader;
+    try {
+      pin = await openSaveMetadataDescriptor(modsDir, entry.name);
+      const first = await pin.stat({ bigint: true });
+      if (!first.isFile() || key(first) !== entry.key || await mountId(pin) !== mount) {
+        throw fail(`Live mod "${entry.name}" changed while it was inspected.`);
+      }
+      reader = await open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
+      const opened = await reader.stat({ bigint: true });
+      if (!opened.isFile() || key(opened) !== entry.key) {
+        throw fail(`Live mod "${entry.name}" changed while it was opened.`);
+      }
+      const hash = createHash('sha256');
+      const buffer = Buffer.allocUnsafe(MiB);
+      for (let pos = 0; pos < entry.size;) {
+        const { bytesRead } = await reader.read(buffer, 0, Math.min(buffer.length, entry.size - pos), pos);
+        if (!bytesRead) throw fail(`Live mod "${entry.name}" ended unexpectedly.`);
+        hash.update(buffer.subarray(0, bytesRead));
+        pos += bytesRead;
+      }
+      const sha256 = hash.digest('hex');
+      let info = null;
+      let infoError = null;
+      try {
+        info = await readModInfoFromZipHandle(reader, entry.size);
+      } catch (error) {
+        infoError = error.message;
+      }
+      const after = await reader.stat({ bigint: true });
+      if (key(after) !== entry.key) {
+        throw fail(`Live mod "${entry.name}" changed during inspection.`);
+      }
+      return { sha256, info, infoError };
+    } finally {
+      await reader?.close().catch(() => {});
+      await pin?.close().catch(() => {});
+    }
+  }
+
+  async inspectServerMods({ view, child, serverVersion = null, modLibrary = null }) {
+    const handles = [];
+    try {
+      const root = await openDir(null, view);
+      handles.push(root);
+      const rootStat = await root.stat();
+      if (rootStat.uid !== process.geteuid() || (rootStat.mode & 0o077)) {
+        throw fail('The dedicated data view permissions changed; mod inspection was blocked.');
+      }
+      const mount = await mountId(root);
+      const data = await openDir(root, child, { mount });
+      handles.push(data);
+      if ((await data.stat()).uid !== process.geteuid()) {
+        throw fail('The server data directory ownership changed; mod inspection was blocked.');
+      }
+      const modsDir = await openDir(data, 'mods', { mount, optional: true });
+      if (modsDir) handles.push(modsDir);
+
+      const libraryMods = modLibrary ? await modLibrary.list(view).catch(() => []) : [];
+      const libraryByName = new Map();
+      for (const item of libraryMods) {
+        if (!libraryByName.has(item.name)) libraryByName.set(item.name, []);
+        libraryByName.get(item.name).push(item);
+      }
+
+      if (!modsDir) {
+        const bundledMods = BUNDLED_DLC_MODS.map((name) => ({
+          name,
+          enabled: name === 'base',
+          inModList: false,
+        }));
+        return {
+          modsDirPresent: false,
+          modListPresent: false,
+          modSettingsPresent: false,
+          serverFactorioVersion: serverVersion,
+          bundledMods,
+          customMods: [],
+          orphanModListEntries: [],
+          warnings: ['The /factorio/mods directory does not exist yet.'],
+          compatibilityWarnings: [],
+          dependencyWarnings: [],
+          libraryMods,
+        };
+      }
+
+      const modsScan = await scan(modsDir, 'live mods', this.#limits.maxModEntries, mount);
+      const warnings = [];
+      let modListPresent = false;
+      const modListMap = new Map();
+      const modListEntry = modsScan.entries.find((entry) => entry.name === 'mod-list.json');
+      if (modListEntry) {
+        modListPresent = true;
+        if (modListEntry.size > this.#limits.smallFileBytes) {
+          throw fail('The live mod-list.json exceeds the safe size limit.');
+        }
+        const read = await copyFile(modsDir, modListEntry, null, true, this.#hooks);
+        try {
+          for (const item of this.#parseModListEntries(read.content)) {
+            modListMap.set(item.name, item.enabled);
+          }
+        } catch (error) {
+          warnings.push(`mod-list.json could not be parsed (${error.message}); applying changes will rewrite it cleanly.`);
+        }
+      }
+
+      const modSettingsPresent = modsScan.entries.some((entry) => entry.name === 'mod-settings.dat');
+      const bundledMods = BUNDLED_DLC_MODS.map((name) => ({
+        name,
+        enabled: modListMap.has(name) ? modListMap.get(name) : (name === 'base'),
+        inModList: modListMap.has(name),
+      }));
+
+      const customMods = [];
+      const installedNames = new Set();
+      for (const entry of modsScan.entries) {
+        if (!/\.zip$/i.test(entry.name)) continue;
+        const inspected = await this.#inspectLiveModArchive(modsDir, entry, mount);
+        const fallbackMatch = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,127})_(\d+\.\d+\.\d+)\.zip$/i.exec(entry.name);
+        const modName = inspected.info?.name ?? (fallbackMatch ? fallbackMatch[1] : null);
+        const modVersion = inspected.info?.version ?? (fallbackMatch ? fallbackMatch[2] : null);
+        if (modName) installedNames.add(modName);
+        const enabled = modName && modListMap.has(modName) ? modListMap.get(modName) : true;
+        const compatibility = checkModCompatibility({ modInfo: inspected.info, serverVersion });
+        const libraryVersions = modName ? (libraryByName.get(modName) ?? []) : [];
+        customMods.push({
+          filename: entry.name,
+          name: modName,
+          version: modVersion,
+          title: inspected.info?.title ?? modName ?? entry.name,
+          author: inspected.info?.author ?? '',
+          factorio_version: inspected.info?.factorio_version ?? null,
+          dependencies: inspected.info?.dependencies ?? [],
+          size: entry.size,
+          sha256: inspected.sha256,
+          enabled,
+          inModList: modName ? modListMap.has(modName) : false,
+          infoError: inspected.infoError,
+          compatibility,
+          libraryVersions,
+          inLibrary: libraryVersions.some((item) => item.sha256 === inspected.sha256),
+        });
+      }
+
+      const orphanModListEntries = [];
+      for (const [name, enabled] of modListMap.entries()) {
+        if (!BUNDLED_DLC_MOD_SET.has(name) && !installedNames.has(name)) {
+          orphanModListEntries.push({ name, enabled });
+        }
+      }
+
+      const compatibilityWarnings = customMods
+        .filter((mod) => mod.compatibility?.warning)
+        .map((mod) => ({
+          modName: mod.name || mod.filename,
+          filename: mod.filename,
+          status: mod.compatibility.status,
+          message: mod.compatibility.warning,
+        }));
+
+      const dependencyWarnings = checkModDependencies({
+        mods: customMods,
+        bundledMods,
+        serverVersion,
+      });
+
+      const afterScan = await scan(modsDir, 'live mods recheck', this.#limits.maxModEntries, mount);
+      if (afterScan.signature !== modsScan.signature) {
+        throw fail('The live mods directory changed during inspection; refresh and retry.');
+      }
+
+      return {
+        modsDirPresent: true,
+        modListPresent,
+        modSettingsPresent,
+        serverFactorioVersion: serverVersion,
+        bundledMods,
+        customMods,
+        orphanModListEntries,
+        warnings,
+        compatibilityWarnings,
+        dependencyWarnings,
+        libraryMods,
+      };
+    } catch (error) {
+      if (error instanceof ModError) throw error;
+      throw describe(error);
+    } finally {
+      await closeAll(handles);
+    }
+  }
+
+  validateModPlan(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new ModError('Mod change payload must be a JSON object.', 400);
+    }
+    const source = raw.plan && typeof raw.plan === 'object' && !Array.isArray(raw.plan) ? raw.plan : raw;
+    const validateStringList = (val, label, checkFn) => {
+      if (val === undefined) return [];
+      if (!Array.isArray(val) || val.length > 500) {
+        throw new ModError(`"${label}" must be an array of at most 500 entries.`, 400);
+      }
+      const seen = new Set();
+      const out = [];
+      for (const item of val) {
+        if (typeof item !== 'string' || !checkFn(item)) {
+          throw new ModError(`"${label}" contains an invalid entry: ${String(item)}.`, 400);
+        }
+        if (!seen.has(item)) {
+          seen.add(item);
+          out.push(item);
+        }
+      }
+      return out.sort();
+    };
+
+    const enable = validateStringList(source.enable, 'enable', (s) => BUNDLED_DLC_MOD_SET.has(s) || validModName(s));
+    const disable = validateStringList(source.disable, 'disable', (s) => BUNDLED_DLC_MOD_SET.has(s) || validModName(s));
+    const disableSet = new Set(disable);
+    for (const name of enable) {
+      if (disableSet.has(name)) {
+        throw new ModError(`Mod "${name}" cannot be in both "enable" and "disable".`, 400);
+      }
+    }
+
+    const remove = validateStringList(source.remove, 'remove', (s) => validUploadName(s));
+
+    let install = [];
+    if (source.install !== undefined) {
+      if (!Array.isArray(source.install) || source.install.length > 200) {
+        throw new ModError('"install" must be an array of at most 200 entries.', 400);
+      }
+      const seenInstall = new Set();
+      for (const item of source.install) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)
+          || !validModName(item.name) || !validModVersion(item.version)) {
+          throw new ModError('Each "install" entry must have valid "name" and "version" (X.Y.Z) fields.', 400);
+        }
+        if (seenInstall.has(item.name)) {
+          throw new ModError(`Duplicate mod "${item.name}" in "install" list.`, 400);
+        }
+        seenInstall.add(item.name);
+        install.push({ name: item.name, version: item.version });
+      }
+      install.sort((a, b) => a.name.localeCompare(b.name));
+    }
+
+    return { enable, disable, install, remove };
+  }
+
+  async #modApplyInputs({ view, child, serverId, imageId, factorioVersion, profileFingerprint, plan, modLibrary }) {
+    if (!modLibrary) throw new ModError('Mod library store is unavailable.', 503);
+    const normalizedPlan = this.validateModPlan(plan);
+    const handles = [];
+    const libraryMods = [];
+    try {
+      const root = await openDir(null, view);
+      handles.push(root);
+      const rootStat = await root.stat();
+      if (rootStat.uid !== process.geteuid() || (rootStat.mode & 0o077)) {
+        throw fail('The dedicated data view permissions changed; mod update was blocked.');
+      }
+      const mount = await mountId(root);
+      const data = await openDir(root, child, { mount });
+      handles.push(data);
+      if ((await data.stat()).uid !== process.geteuid()) {
+        throw fail('The server data directory ownership changed; mod update was blocked.');
+      }
+      const modsDir = await openDir(data, 'mods', { mount });
+      handles.push(modsDir);
+
+      const liveModsScan = await scan(modsDir, 'live mods', this.#limits.maxModEntries, mount);
+      if (liveModsScan.entries.some((entry) => smallModFiles.has(entry.name) && entry.size > this.#limits.smallFileBytes)) {
+        throw fail('A live mod metadata/settings file exceeds the safe size limit; mod update was blocked.');
+      }
+
+      let currentModList = [];
+      const modListEntry = liveModsScan.entries.find((entry) => entry.name === 'mod-list.json') ?? null;
+      if (modListEntry) {
+        const read = await copyFile(modsDir, modListEntry, null, true, this.#hooks);
+        currentModList = this.#parseModListEntries(read.content);
+      }
+
+      const modSettingsEntry = liveModsScan.entries.find((entry) => entry.name === 'mod-settings.dat') ?? null;
+      const otherPreservedEntries = liveModsScan.entries.filter((entry) => (
+        entry.name !== 'mod-list.json' && !/\.zip$/i.test(entry.name)
+      ));
+
+      const liveZipMap = new Map();
+      const liveZipsByModName = new Map();
+      for (const entry of liveModsScan.entries) {
+        if (!/\.zip$/i.test(entry.name)) continue;
+        const inspected = await this.#inspectLiveModArchive(modsDir, entry, mount);
+        const fallbackMatch = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,127})_(\d+\.\d+\.\d+)\.zip$/i.exec(entry.name);
+        const modName = inspected.info?.name ?? (fallbackMatch ? fallbackMatch[1] : null);
+        const modVersion = inspected.info?.version ?? (fallbackMatch ? fallbackMatch[2] : null);
+        const item = {
+          entry,
+          filename: entry.name,
+          name: modName,
+          version: modVersion,
+          sha256: inspected.sha256,
+          info: inspected.info,
+          infoError: inspected.infoError,
+        };
+        liveZipMap.set(entry.name, item);
+        if (modName) {
+          if (!liveZipsByModName.has(modName)) liveZipsByModName.set(modName, []);
+          liveZipsByModName.get(modName).push(item);
+        }
+      }
+
+      for (const filename of normalizedPlan.remove) {
+        if (!liveZipMap.has(filename)) {
+          throw new ModError(`Cannot remove "${filename}" because it is not present in /factorio/mods.`, 404);
+        }
+      }
+
+      for (const req of normalizedPlan.install) {
+        const opened = await modLibrary.openLibraryModForStaging({ view, name: req.name, version: req.version });
+        libraryMods.push(opened);
+      }
+
+      const removeSet = new Set(normalizedPlan.remove);
+      const filesToAdd = [];
+      for (const libMod of libraryMods) {
+        const existingForName = liveZipsByModName.get(libMod.name) ?? [];
+        const exactMatch = existingForName.find((item) => !removeSet.has(item.filename)
+          && item.filename === libMod.filename && item.sha256 === libMod.sha256);
+        for (const existing of existingForName) {
+          if (exactMatch && existing.filename === exactMatch.filename) continue;
+          removeSet.add(existing.filename);
+        }
+        if (!exactMatch) {
+          filesToAdd.push(libMod);
+        }
+      }
+
+      const filesToRemove = [...removeSet].sort();
+      const keptLiveZips = [...liveZipMap.values()].filter((item) => !removeSet.has(item.filename));
+      const resultingCustomMods = new Map();
+      for (const item of keptLiveZips) {
+        if (item.name) {
+          if (resultingCustomMods.has(item.name)) {
+            throw new ModError(`Multiple archives for mod "${item.name}" would exist in /factorio/mods; remove the extra archive first.`, 409);
+          }
+          resultingCustomMods.set(item.name, {
+            name: item.name,
+            version: item.version,
+            filename: item.filename,
+            info: item.info,
+            sha256: item.sha256,
+            source: 'existing',
+          });
+        }
+      }
+      for (const libMod of filesToAdd) {
+        resultingCustomMods.set(libMod.name, {
+          name: libMod.name,
+          version: libMod.version,
+          filename: libMod.filename,
+          info: libMod.info,
+          sha256: libMod.sha256,
+          source: 'library',
+        });
+      }
+
+      const resultingCount = otherPreservedEntries.length + keptLiveZips.length + filesToAdd.length + 1;
+      if (resultingCount > this.#limits.maxModEntries) {
+        throw fail(`The resulting mods directory (${resultingCount} entries) exceeds the ${this.#limits.maxModEntries}-entry limit.`);
+      }
+
+      const nextStateMap = new Map();
+      const prevStateMap = new Map();
+      for (const item of currentModList) {
+        prevStateMap.set(item.name, item.enabled);
+        if (BUNDLED_DLC_MOD_SET.has(item.name) || resultingCustomMods.has(item.name)) {
+          nextStateMap.set(item.name, item.enabled);
+        }
+      }
+      if (!nextStateMap.has('base')) {
+        nextStateMap.set('base', true);
+      }
+      for (const libMod of filesToAdd) {
+        if (!nextStateMap.has(libMod.name)) {
+          nextStateMap.set(libMod.name, true);
+        }
+      }
+      for (const kept of keptLiveZips) {
+        if (kept.name && !nextStateMap.has(kept.name)) {
+          nextStateMap.set(kept.name, true);
+        }
+      }
+      for (const name of normalizedPlan.enable) {
+        if (!BUNDLED_DLC_MOD_SET.has(name) && !resultingCustomMods.has(name)) {
+          throw new ModError(`Cannot enable mod "${name}" because it is not installed or queued for installation.`, 400);
+        }
+        nextStateMap.set(name, true);
+      }
+      for (const name of normalizedPlan.disable) {
+        if (!BUNDLED_DLC_MOD_SET.has(name) && !resultingCustomMods.has(name)) {
+          throw new ModError(`Cannot disable mod "${name}" because it is not installed.`, 400);
+        }
+        nextStateMap.set(name, false);
+      }
+
+      const bundledOrder = new Map(BUNDLED_DLC_MODS.map((name, idx) => [name, idx]));
+      const nextModList = [...nextStateMap.entries()]
+        .sort(([a], [b]) => {
+          const ba = bundledOrder.has(a) ? bundledOrder.get(a) : 1000;
+          const bb = bundledOrder.has(b) ? bundledOrder.get(b) : 1000;
+          if (ba !== bb) return ba - bb;
+          return a.localeCompare(b);
+        })
+        .map(([name, enabled]) => ({ name, enabled }));
+
+      const renderedModListText = `${JSON.stringify({ mods: nextModList }, null, 2)}\n`;
+      const renderedModListBuffer = Buffer.from(renderedModListText, 'utf8');
+      if (renderedModListBuffer.length > this.#limits.smallFileBytes) {
+        throw fail('The updated mod-list.json exceeds the safe size limit.');
+      }
+      const renderedModListSha256 = createHash('sha256').update(renderedModListBuffer).digest('hex');
+
+      const allModNames = new Set([...prevStateMap.keys(), ...nextStateMap.keys()]);
+      const modListChanges = [];
+      for (const name of [...allModNames].sort()) {
+        const previous = prevStateMap.has(name) ? prevStateMap.get(name) : null;
+        const current = nextStateMap.has(name) ? nextStateMap.get(name) : null;
+        if (previous !== current) {
+          modListChanges.push({ name, previous, current });
+        }
+      }
+
+      const resultingBundled = BUNDLED_DLC_MODS.map((name) => ({
+        name,
+        enabled: nextStateMap.has(name) ? nextStateMap.get(name) : (name === 'base'),
+      }));
+      const resultingCustomList = [...resultingCustomMods.values()].map((mod) => ({
+        name: mod.name,
+        version: mod.version,
+        dependencies: mod.info?.dependencies ?? [],
+        enabled: nextStateMap.get(mod.name) ?? true,
+      }));
+
+      const compatibilityWarnings = [];
+      for (const mod of resultingCustomMods.values()) {
+        const compat = checkModCompatibility({ modInfo: mod.info, serverVersion: factorioVersion });
+        if (compat.warning) {
+          compatibilityWarnings.push({
+            modName: mod.name,
+            filename: mod.filename,
+            status: compat.status,
+            message: compat.warning,
+          });
+        }
+      }
+      const dependencyWarnings = checkModDependencies({
+        mods: resultingCustomList,
+        bundledMods: resultingBundled,
+        serverVersion: factorioVersion,
+      });
+
+      const warnings = [];
+      if (nextStateMap.get('base') === false) {
+        warnings.push('The "base" mod is disabled; Factorio will not load the base game unless intentional.');
+      }
+      for (const cw of compatibilityWarnings) warnings.push(cw.message);
+      for (const dw of dependencyWarnings) warnings.push(dw.message);
+
+      const stageBytes = otherPreservedEntries.reduce((sum, entry) => sum + entry.size, 0)
+        + keptLiveZips.reduce((sum, item) => sum + item.entry.size, 0)
+        + filesToAdd.reduce((sum, item) => sum + item.size, 0)
+        + renderedModListBuffer.length;
+      if (!Number.isSafeInteger(stageBytes) || stageBytes > this.#limits.maxBytes) {
+        throw fail(`Mod staging exceeds the ${this.#limits.maxBytes}-byte staging limit.`);
+      }
+      const space = await this.#statfs(descriptorPath(root));
+      const free = Number(space.bavail) * Number(space.bsize);
+      if (!Number.isFinite(free) || free < stageBytes + this.#limits.reserveBytes + MiB) {
+        throw fail(`Insufficient free space to stage mod changes (${stageBytes} bytes plus the configured reserve are required).`);
+      }
+
+      const freshData = await openDir(root, child, { mount });
+      try {
+        if (!await sameDirectory(data, freshData)) {
+          throw fail('The server data directory changed during mod preview.');
+        }
+        const freshMods = await openDir(freshData, 'mods', { mount });
+        try {
+          if (!await sameDirectory(modsDir, freshMods)
+            || (await scan(freshMods, 'live mods recheck', this.#limits.maxModEntries, mount)).signature !== liveModsScan.signature) {
+            throw fail('The live mods directory changed during mod preview.');
+          }
+        } finally {
+          await freshMods.close();
+        }
+      } finally {
+        await freshData.close();
+      }
+
+      const hasChanges = filesToAdd.length > 0 || filesToRemove.length > 0 || modListChanges.length > 0 || !modListEntry;
+      const fingerprint = createHash('sha256').update(JSON.stringify({
+        serverId,
+        imageId,
+        factorioVersion,
+        profileFingerprint,
+        modsSignature: liveModsScan.signature,
+        plan: normalizedPlan,
+        filesToRemove,
+        filesToAdd: filesToAdd.map((item) => ({ name: item.name, version: item.version, sha256: item.sha256, size: item.size })),
+        renderedModListSha256,
+      })).digest('hex');
+
+      return {
+        root,
+        mount,
+        data,
+        modsDir,
+        handles,
+        libraryMods,
+        liveModsScan,
+        otherPreservedEntries,
+        keptLiveZips,
+        filesToAdd,
+        filesToRemove,
+        modSettingsPreserved: Boolean(modSettingsEntry),
+        modListChanges,
+        renderedModListBuffer,
+        renderedModListSha256,
+        compatibilityWarnings,
+        dependencyWarnings,
+        warnings,
+        hasChanges,
+        stageBytes,
+        fingerprint,
+        plan: normalizedPlan,
+      };
+    } catch (error) {
+      await Promise.all(libraryMods.map((item) => item.close().catch(() => {})));
+      await closeAll(handles);
+      throw error;
+    }
+  }
+
+  async #closeModApplyInputs(input) {
+    await Promise.all((input.libraryMods ?? []).map((item) => item.close().catch(() => {})));
+    await closeAll(input.handles ?? []);
+  }
+
+  async previewModsApply(options) {
+    let input;
+    try {
+      input = await this.#modApplyInputs(options);
+      return {
+        serverId: options.serverId,
+        factorioVersion: options.factorioVersion,
+        filesToAdd: input.filesToAdd.map((item) => ({
+          name: item.name,
+          version: item.version,
+          filename: item.filename,
+          size: item.size,
+          sha256: item.sha256,
+        })),
+        filesToRemove: input.filesToRemove,
+        filesToKeep: input.keptLiveZips.map((item) => item.filename),
+        modListChanges: input.modListChanges,
+        modSettingsPreserved: input.modSettingsPreserved,
+        compatibilityWarnings: input.compatibilityWarnings,
+        dependencyWarnings: input.dependencyWarnings,
+        warnings: input.warnings,
+        hasChanges: input.hasChanges,
+        stageBytes: input.stageBytes,
+        fingerprint: input.fingerprint,
+      };
+    } catch (error) {
+      if (error instanceof ModError) throw error;
+      throw describe(error);
+    } finally {
+      if (input) await this.#closeModApplyInputs(input);
+    }
+  }
+
+  async applyMods({
+    view, child, serverId, operationId, imageId, factorioVersion, profileFingerprint, plan, modLibrary,
+    expectedFingerprint, preChangeBackupId, recheck = async () => {}, onState = async () => {},
+  }) {
+    let input;
+    let tx;
+    const handles = [];
+    let swapped = false;
+    try {
+      input = await this.#modApplyInputs({
+        view, child, serverId, imageId, factorioVersion, profileFingerprint, plan, modLibrary,
+      });
+      if (input.fingerprint !== expectedFingerprint) {
+        throw fail('The live mods directory or mod library changed after preview; no live data was changed.');
+      }
+      tx = await this.#restoreDirectory(view, serverId, operationId, input.mount);
+      handles.push(...tx.handles);
+      const stateRoot = tx.directory;
+      await mkdir(descriptorPath(stateRoot, 'stage'), { mode: 0o700 });
+      await mkdir(descriptorPath(stateRoot, 'original'), { mode: 0o700 });
+      await mkdir(descriptorPath(stateRoot, 'replaced'), { mode: 0o700 });
+      const stage = await openDir(stateRoot, 'stage', { mount: input.mount, privateDir: true });
+      const originalDir = await openDir(stateRoot, 'original', { mount: input.mount, privateDir: true });
+      handles.push(stage, originalDir);
+      await mkdir(descriptorPath(stage, 'mods'), { mode: 0o700 });
+      const stagedMods = await openDir(stage, 'mods', { mount: input.mount, privateDir: true });
+      handles.push(stagedMods);
+
+      await onState({ phase: 'staging', restoreOperationId: operationId, backupId: preChangeBackupId, preChangeBackupId });
+
+      const expectedStaged = [];
+      for (const entry of input.otherPreservedEntries) {
+        const copied = await copyFile(input.modsDir, entry, stagedMods, false, this.#hooks);
+        expectedStaged.push({ name: copied.name, size: copied.size, sha256: copied.sha256 });
+      }
+      for (const item of input.keptLiveZips) {
+        const copied = await copyFile(input.modsDir, item.entry, stagedMods, false, this.#hooks);
+        if (copied.sha256 !== item.sha256) {
+          throw fail(`Preserved mod archive "${item.filename}" changed during staging; no live data was changed.`);
+        }
+        expectedStaged.push({ name: copied.name, size: copied.size, sha256: copied.sha256 });
+      }
+      for (const libMod of input.filesToAdd) {
+        const copied = await copyFile(libMod.directory, libMod.entry, stagedMods, false, this.#hooks);
+        if (copied.sha256 !== libMod.sha256) {
+          throw fail(`Library mod archive "${libMod.filename}" changed during staging; no live data was changed.`);
+        }
+        expectedStaged.push({ name: copied.name, size: copied.size, sha256: copied.sha256 });
+      }
+
+      let writer;
+      try {
+        writer = await open(descriptorPath(stagedMods, 'mod-list.json'), createFlags, 0o600);
+        for (let written = 0; written < input.renderedModListBuffer.length;) {
+          written += (await writer.write(input.renderedModListBuffer, written, input.renderedModListBuffer.length - written)).bytesWritten;
+        }
+        await writer.sync();
+        await writer.close();
+        writer = undefined;
+      } finally {
+        await writer?.close().catch(() => {});
+      }
+      expectedStaged.push({
+        name: 'mod-list.json',
+        size: input.renderedModListBuffer.length,
+        sha256: input.renderedModListSha256,
+      });
+      expectedStaged.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+      for (const file of expectedStaged) {
+        await verifyCopy(stagedMods, file, false);
+      }
+      await stagedMods.sync();
+      await stage.sync();
+
+      const stagedScan = await scan(stagedMods, 'staged mods', this.#limits.maxModEntries, input.mount);
+      const stagedContentSig = contentSignature(stagedScan);
+
+      const fresh = await this.#modApplyInputs({
+        view, child, serverId, imageId, factorioVersion, profileFingerprint, plan, modLibrary,
+      });
+      try {
+        if (fresh.fingerprint !== expectedFingerprint) {
+          throw fail('The live mods directory or mod library changed during staging; no live data was changed.');
+        }
+      } finally {
+        await this.#closeModApplyInputs(fresh);
+      }
+      await recheck();
+
+      const liveIdentity = await directoryIdentity(input.modsDir);
+      const stagedIdentity = await directoryIdentity(stagedMods);
+      const liveContentSig = contentSignature(input.liveModsScan);
+      const recovery = {
+        serverId,
+        restoreOperationId: operationId,
+        backupId: preChangeBackupId,
+        targetBackupId: preChangeBackupId,
+        child,
+        directories: ['mods'],
+        original: [liveIdentity],
+        staged: [stagedIdentity],
+        originalSignature: [liveContentSig],
+        stagedSignature: [stagedContentSig],
+        state: 'staged',
+      };
+      await onState({ phase: 'staged', recovery });
+
+      await recheck();
+      const currentIdentity = await directoryIdentity(input.modsDir);
+      const currentScan = await scan(input.modsDir, 'live mods', this.#limits.maxModEntries, input.mount);
+      if (currentIdentity !== liveIdentity || contentSignature(currentScan) !== liveContentSig) {
+        throw fail('The live mods directory changed immediately before replacement; mod deployment was stopped.');
+      }
+
+      await onState({ phase: 'moving-original-mods', recovery: { ...recovery, state: 'moving-original-mods' } });
+      await rename(descriptorPath(input.data, 'mods'), descriptorPath(originalDir, 'mods'));
+      swapped = true;
+      await Promise.all([input.data.sync(), originalDir.sync()]);
+      await this.#hooks?.afterRestoreRename?.('mods', 'original-moved');
+
+      const moved = await openDir(originalDir, 'mods', { mount: input.mount });
+      try {
+        if (await directoryIdentity(moved) !== liveIdentity
+          || contentSignature(await scan(moved, 'original mods', this.#limits.maxModEntries, input.mount)) !== liveContentSig) {
+          throw fail('The original mods directory changed while it was moved; recovery is required.', 'uncertain');
+        }
+      } finally {
+        await moved.close();
+      }
+
+      await recheck();
+      await onState({ phase: 'installing-mods', recovery: { ...recovery, state: 'installing-mods' } });
+      if (contentSignature(await scan(stagedMods, 'staged mods', this.#limits.maxModEntries, input.mount)) !== stagedContentSig) {
+        throw fail('The staged mods directory changed before installation; recovery is required.', 'uncertain');
+      }
+      await rename(descriptorPath(stage, 'mods'), descriptorPath(input.data, 'mods'));
+      await Promise.all([input.data.sync(), stage.sync()]);
+      await this.#hooks?.afterRestoreRename?.('mods', 'replacement-installed');
+
+      const installed = await openDir(input.data, 'mods', { mount: input.mount, privateDir: true });
+      try {
+        const installedScan = await scan(installed, 'installed mods', this.#limits.maxModEntries, input.mount);
+        if (await directoryIdentity(installed) !== stagedIdentity || contentSignature(installedScan) !== stagedContentSig) {
+          throw fail('The installed mods directory could not be verified after replacement; recovery is required.', 'uncertain');
+        }
+        for (const file of expectedStaged) {
+          await verifyCopy(installed, file, false);
+        }
+      } finally {
+        await installed.close();
+      }
+
+      await recheck();
+      await onState({ phase: 'mods-applied', recovery: { ...recovery, state: 'applied' } });
+      await recheck();
+
+      return {
+        preChangeBackupId,
+        addedCount: input.filesToAdd.length,
+        removedCount: input.filesToRemove.length,
+        modListChangeCount: input.modListChanges.length,
+        modSettingsPreserved: input.modSettingsPreserved,
+        recovery,
+      };
+    } catch (error) {
+      if (error instanceof ModError) throw error;
+      const result = describe(error);
+      if (swapped && result.outcome === 'failed') {
+        result.outcome = 'uncertain';
+        result.message += ' The mods directory may already have been moved; originals and staged data are preserved for explicit rollback.';
+      } else if (tx && !swapped && result.outcome === 'failed') {
+        result.message += ' Incomplete staging was preserved under .manager/restores and is not live data.';
+      }
+      throw result;
+    } finally {
+      await closeAll(handles);
+      if (input) await this.#closeModApplyInputs(input);
+      await closeAll(tx?.handles ?? []);
     }
   }
 }

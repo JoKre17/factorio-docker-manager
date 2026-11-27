@@ -496,3 +496,30 @@ Traefik UDP constraints.
   `POST /api/servers/{id}/rcon/save` (`/server-save`), and
   `POST /api/servers/{id}/rcon/announce` (single-line `<= 200` chars, control
   chars and leading `/` rejected, prefixed `[Manager] `).
+
+## Shared Mod Library & Per-Server Deployment (Phase 3)
+
+- **Shared mod library (`src/mods.js`, `src/uploads.js`, `src/server.js`)**:
+  `ModLibraryStore` stores uploaded `.zip` archives under
+  `<view>/.manager/mods-library/` (mode `0700`, verified manager UID and mount ID,
+  outside every server's `/factorio/mods/`). Uploads validate central-directory
+  and local-header ZIP structure via `inspectZipStructure()` (256 MiB limit,
+  bounded entry count, no path traversal, no symlinks/special files) and read
+  `<modFolder>/info.json` directly from the archive (`stored` method 0 or
+  `deflate` method 8 via `inflateRawSync` capped at 512 KiB output) without
+  extracting files to disk. Bundled DLC names (`base`, `elevated-rails`,
+  `quality`, `space-age`) are rejected to prevent spoofing; exact-SHA-256
+  re-uploads deduplicate idempotently while same-`(name, version)` byte
+  mismatches fail with HTTP 409.
+- **Per-server inspection & deployment (`src/backups.js`, `src/operations.js`)**:
+  `GET /api/servers/{id}/mods` reads `/factorio/mods/` and `mod-list.json` via
+  pinned descriptors, inspects installed `.zip` `info.json` safely, and checks
+  `factorio_version` compatibility and `dependencies` against the server's
+  inspected version. `POST /api/servers/{id}/mods/preview` binds a confirmation
+  fingerprint/token to the live `mods/` snapshot, and
+  `POST /api/servers/{id}/operations/apply-mods` runs serialized under the
+  per-server and global data-mutation locks on a confirmed stopped server: it
+  creates a protected pre-change backup, stages replacement `mods/` preserving
+  `mod-settings.dat` and verifying SHA-256 hashes, swaps `mods/` via journaled
+  renames (`recovery.directories: ['mods']`), and keeps the server stopped with
+  explicit `rollback-preview` / `rollback` support.

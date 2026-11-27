@@ -48,6 +48,7 @@ import {
   securityHeaders,
 } from './security.js';
 import { listUploads, stageUpload, uploadMaxBytes, UploadError, validUploadName } from './uploads.js';
+import { MOD_MAX_BYTES, ModError, ModLibraryStore, validModName, validModVersion } from './mods.js';
 import { WorldGenError, worldGenLimits } from './worldgen.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -288,12 +289,20 @@ export function createApp({
   let activeUploads = 0;
   let activeUploadLists = 0;
   let activeRconRequests = 0;
+  let activeModUploads = 0;
+  let activeModLists = 0;
   let creatingServer = false;
   const backups = new BackupStore({
     limits: backupLimitOverrides,
     hooks: backupHooks,
     ...(statfsFn ? { statfsFn } : {}),
     ...(utimesFn ? { utimesFn } : {}),
+  });
+  const modLibrary = new ModLibraryStore({
+    ...(statfsFn ? { statfsFn } : {}),
+    nowFn,
+    maxBytes: MOD_MAX_BYTES,
+    reserveBytes: backupLimitOverrides.reserveBytes,
   });
   async function inventory() {
     const result = await discoverInventory(dockerSocketPath, { selfId: dataView ? selfId : null });
@@ -314,7 +323,7 @@ export function createApp({
   }
   const lifecycle = new LifecycleController({
     socketPath: dockerSocketPath, journalPath: operationsFilePath, evaluate, stopTimeoutSeconds, requestMarginMs, settleMs,
-    backups, configTemplates, retentionPolicies, nowFn,
+    backups, configTemplates, retentionPolicies, modLibrary, nowFn,
     configuration: (server) => inspectSaveFolderConfiguration(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
     restoreProfile: (server) => inspectUpstreamRestoreProfile(dockerSocketPath, server, { requireDefaultConfigFiles: true }).catch(() => null),
     worldGenLimits: worldGenLimitOverrides, worldGenHooks, statfsFn,
@@ -1458,7 +1467,163 @@ export function createApp({
       return;
     }
 
-    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|apply-config|update-player-lists|update-credentials|prune-backups|acknowledge)$/.exec(request.url ?? '');
+    if (pathname === '/api/mods') {
+      if (request.method === 'GET') {
+        try {
+          if (!dataView) throw new ModError('The dedicated data directory is not configured.', 409);
+          json(response, 200, { mods: await modLibrary.list(dataView) });
+        } catch (error) {
+          const known = error instanceof ModError;
+          if (!known) console.error('Mod library list failed:', error.message);
+          json(response, known ? error.statusCode : 503, { error: known ? error.message : 'Mod library could not be listed.' });
+        }
+        return;
+      }
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'GET, POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeModUploads) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        json(response, 503, { error: 'Another mod upload is in progress; retry shortly.' }, headers);
+        return;
+      }
+      activeModUploads++;
+      try {
+        if (!dataView) throw new ModError('The dedicated data directory is not configured.', 409);
+        const contentType = request.headers['content-type'] ?? '';
+        if (!/^(?:application\/octet-stream|application\/zip)(?:;|$)/i.test(contentType)) {
+          throw new ModError('Mod uploads must use application/octet-stream or application/zip.', 400);
+        }
+        const length = request.headers['content-length'];
+        if (length !== undefined && (!/^\d+$/.test(length) || !Number.isSafeInteger(Number(length))
+          || Number(length) > MOD_MAX_BYTES)) {
+          throw new ModError('Mod archive exceeds the upload size limit.', 413);
+        }
+        const result = await modLibrary.upload({ view: dataView, stream: request });
+        json(response, result.deduplicated ? 200 : 201, result);
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof ModError || error instanceof UploadError;
+        if (!known) console.error('Mod upload failed:', error.message);
+        if (!response.destroyed) {
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'Mod upload failed; the mod library was not modified.',
+          }, headers);
+        }
+      } finally {
+        activeModUploads--;
+      }
+      return;
+    }
+
+    const modDeleteRoute = /^\/api\/mods\/([^/]+)\/([^/]+)$/.exec(pathname);
+    if (modDeleteRoute) {
+      if (request.method !== 'DELETE') {
+        response.writeHead(405, { Allow: 'DELETE', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      request.resume();
+      try {
+        if (!dataView) throw new ModError('The dedicated data directory is not configured.', 409);
+        let modName;
+        let modVersion;
+        try {
+          modName = decodeURIComponent(modDeleteRoute[1]);
+          modVersion = decodeURIComponent(modDeleteRoute[2]);
+        } catch {
+          throw new ModError('Invalid mod identifier encoding.', 400);
+        }
+        if (!validModName(modName) || !validModVersion(modVersion)) {
+          throw new ModError('Invalid mod name or version.', 400);
+        }
+        json(response, 200, await modLibrary.delete({ view: dataView, name: modName, version: modVersion }));
+      } catch (error) {
+        const known = error instanceof ModError;
+        if (!known) console.error('Mod deletion failed:', error.message);
+        json(response, known ? error.statusCode : 503, { error: known ? error.message : 'Mod could not be deleted.' });
+      }
+      return;
+    }
+
+    const serverModsRoute = /^\/api\/servers\/([a-f0-9]{64})\/mods$/.exec(pathname);
+    if (serverModsRoute) {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeModLists >= 2) {
+        json(response, 503, { error: 'Too many server mod inspection requests; retry shortly.' });
+        return;
+      }
+      activeModLists++;
+      try {
+        json(response, 200, await lifecycle.readServerMods(serverModsRoute[1]));
+      } catch (error) {
+        const known = error instanceof OperationError || error instanceof BackupError || error instanceof ModError;
+        if (!known) console.error('Server mods inspection failed:', error.message);
+        json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Server mods could not be inspected.',
+        });
+      } finally {
+        activeModLists--;
+      }
+      return;
+    }
+
+    const serverModsPreviewRoute = /^\/api\/servers\/([a-f0-9]{64})\/mods\/preview$/.exec(pathname);
+    if (serverModsPreviewRoute) {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      if (activeRecoveryPreviews >= 1) {
+        const headers = request.complete ? {} : { Connection: 'close' };
+        request.resume();
+        json(response, 503, { error: 'Another preview is already running; retry shortly.' }, headers);
+        return;
+      }
+      activeRecoveryPreviews++;
+      try {
+        if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+          throw new ModError('Mod preview requests must be JSON.', 400);
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of request) {
+          size += chunk.length;
+          if (size > 64 * 1024) throw new ModError('Mod preview request body is too large.', 413);
+          chunks.push(chunk);
+        }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new ModError('Mod preview requires a JSON object body.', 400);
+        }
+        json(response, 200, await lifecycle.previewModsApply(serverModsPreviewRoute[1], body));
+      } catch (error) {
+        const headers = !request.complete ? { Connection: 'close' } : {};
+        request.resume();
+        const known = error instanceof OperationError || error instanceof BackupError || error instanceof ModError;
+        if (!known) console.error('Mod preview failed:', error.message);
+        if (!response.destroyed) {
+          json(response, known ? error.statusCode : 503, {
+            error: known ? error.message : 'Mod preview is unavailable; no live mods were changed.',
+          }, headers);
+        }
+      } finally {
+        activeRecoveryPreviews--;
+      }
+      return;
+    }
+
+    const operation = /^\/api\/servers\/([a-f0-9]{64})\/operations\/(start|stop|restart|backup|restore|rollback|select|generate|apply-config|update-player-lists|update-credentials|prune-backups|apply-mods|acknowledge)$/.exec(request.url ?? '');
     if (operation) {
       if (request.method !== 'POST') {
         response.writeHead(405, { Allow: 'POST', 'Content-Type': 'text/plain; charset=utf-8' });
@@ -1479,9 +1644,11 @@ export function createApp({
             ? 256 * 1024
             : operation[2] === 'apply-config'
               ? 80 * 1024
-              : ['prune-backups', 'update-credentials'].includes(operation[2])
-                ? 8192
-                : 2048;
+              : operation[2] === 'apply-mods'
+                ? 64 * 1024
+                : ['prune-backups', 'update-credentials'].includes(operation[2])
+                  ? 8192
+                  : 2048;
         const chunks = [];
         let size = 0;
         for await (const chunk of request) {
@@ -1504,7 +1671,8 @@ export function createApp({
         request.resume();
         const known = error instanceof OperationError || error instanceof RegistrationError
           || error instanceof BackupError || error instanceof WorldGenError
-          || error instanceof ConfigTemplateError || error instanceof RetentionError;
+          || error instanceof ConfigTemplateError || error instanceof RetentionError
+          || error instanceof ModError;
         if (!known) console.error('Lifecycle request failed:', error.message);
         if (!response.destroyed) json(response, known ? error.statusCode : 503, {
           error: known ? error.message : 'Docker inspection failed; no operation was started.',

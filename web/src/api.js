@@ -85,6 +85,17 @@ export async function uploadSaveZip(serverId, file) {
   });
 }
 
+export async function uploadModZip(file) {
+  return apiJson('/api/mods', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-Mod-Filename': file.name,
+    },
+    body: file,
+  });
+}
+
 export function liveSaveDownloadUrl(serverId, name) {
   return `/api/servers/${serverId}/saves/${encodeURIComponent(name)}/download`;
 }

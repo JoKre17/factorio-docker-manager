@@ -11,6 +11,7 @@ export const ACTION_LABELS = Object.freeze({
   'update-player-lists': 'Update player lists',
   'update-credentials': 'Update server credentials',
   'prune-backups': 'Prune expired backups',
+  'apply-mods': 'Apply mod changes',
   acknowledge: 'Acknowledge result',
 });
 

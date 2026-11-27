@@ -12,6 +12,7 @@ import {
   validatePlayerListsInput,
 } from './config-templates.js';
 import { evaluateRetention, RetentionError, validateRetentionPolicy } from './retention.js';
+import { ModError } from './mods.js';
 import { controlToken, dataDirectoryFor, hostDataRootFor } from './safety.js';
 import { generateIsolatedWorld, validateWorldGenRequest, WorldGenError, worldGenLimits } from './worldgen.js';
 
@@ -27,6 +28,7 @@ const journalActions = [
   'update-player-lists',
   'update-credentials',
   'prune-backups',
+  'apply-mods',
 ];
 const disruptive = new Set([
   'stop',
@@ -38,8 +40,9 @@ const disruptive = new Set([
   'update-player-lists',
   'update-credentials',
   'prune-backups',
+  'apply-mods',
 ]);
-const rollbackableActions = new Set(['restore', 'select', 'apply-config', 'update-player-lists', 'update-credentials']);
+const rollbackableActions = new Set(['restore', 'select', 'apply-config', 'update-player-lists', 'update-credentials', 'apply-mods']);
 const statuses = ['running', 'succeeded', 'failed', 'uncertain', 'interrupted'];
 const configFields = ['id', 'name', 'image', 'imageId', 'version', 'restartPolicy', 'restartRetries', 'networkMode',
   'mounts', 'portBindings', 'mappingFingerprint'];
@@ -209,6 +212,14 @@ export function lifecycleFor(evaluation, record, journalError = null) {
       requiresConfirmation: true,
       token: credentialsReason === null ? controlToken(server, evaluation.registration, ownership, 'update-credentials') : null,
     },
+    mods: {
+      available: (blockedReason ?? (stoppedStates.has(server.state) ? null : `Applying mod changes needs a confirmed stopped container; it is ${server.state}.`)) === null,
+      reason: blockedReason ?? (stoppedStates.has(server.state) ? null : `Applying mod changes needs a confirmed stopped container; it is ${server.state}.`),
+      requiresConfirmation: true,
+      token: (blockedReason ?? (stoppedStates.has(server.state) ? null : `Applying mod changes needs a confirmed stopped container; it is ${server.state}.`)) === null
+        ? controlToken(server, evaluation.registration, ownership, 'apply-mods')
+        : null,
+    },
     restartPolicyWarning: server.restartPolicy === 'no' ? null
       : `Docker restart policy "${server.restartPolicy ?? 'unknown'}" can restart this container without the manager (for example after a Docker daemon or host restart). The manager does not change it.`,
   };
@@ -226,6 +237,7 @@ export class LifecycleController {
   #backups;
   #configTemplates;
   #retentionPolicies;
+  #modLibrary;
   #now;
   #configuration;
   #restoreProfile;
@@ -235,12 +247,13 @@ export class LifecycleController {
   #dataMutationId = null;
 
   constructor({ socketPath, journalPath, evaluate, stopTimeoutSeconds = 60, requestMarginMs = 30000, settleMs = 2000,
-    backups = null, configTemplates = null, retentionPolicies = null, nowFn = () => new Date(),
+    backups = null, configTemplates = null, retentionPolicies = null, modLibrary = null, nowFn = () => new Date(),
     configuration = async () => null, restoreProfile = async () => null,
     worldGenLimits: wgLimits = worldGenLimits, worldGenHooks = null, statfsFn } = {}) {
     this.#backups = backups;
     this.#configTemplates = configTemplates;
     this.#retentionPolicies = retentionPolicies;
+    this.#modLibrary = modLibrary;
     this.#now = nowFn;
     this.#configuration = configuration;
     this.#restoreProfile = restoreProfile;
@@ -265,7 +278,9 @@ export class LifecycleController {
             ? 'The manager stopped or restarted during isolated world generation. No live server data was modified, but a disposable generation container or staging directory under .manager/worldgen may remain; inspect Docker and staging, then acknowledge.'
             : ['apply-config', 'update-player-lists', 'update-credentials'].includes(record.action)
               ? 'The manager stopped or restarted while updating configuration. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original config directory is available.'
-              : record.action === 'prune-backups'
+              : record.action === 'apply-mods'
+                ? 'The manager stopped or restarted while deploying mod changes. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original mods directory is available.'
+                : record.action === 'prune-backups'
                 ? 'The manager stopped or restarted during backup retention pruning. Some deletion candidates may have been removed while others remain; inspect the backup list, then acknowledge.'
                 : ['restore', 'rollback', 'select'].includes(record.action)
                 ? 'The manager stopped during staged restore or rollback. The server was not started; inspect the durable recovery phase and use the explicit rollback preview if the original directories are available.'
@@ -338,7 +353,7 @@ export class LifecycleController {
     }
     if (this.#active.has(id)) throw new OperationError('Another operation is already running for this server.', 409);
     const mutatesData = [
-      'backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups',
+      'backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups', 'apply-mods',
     ].includes(action);
     if (mutatesData && this.#dataMutationId) {
       throw new OperationError('Another backup is already running; restore, rollback, selection, world generation, configuration apply and backup retention are serialized with backups.', 409);
@@ -398,6 +413,12 @@ export class LifecycleController {
         }
         record.backupId = newBackupId(this.#now());
         record.templateId = requestBody.templateId;
+      }
+      if (action === 'apply-mods') {
+        if (typeof requestBody.previewToken !== 'string') {
+          throw new OperationError('A current mod preview fingerprint is required.', 400);
+        }
+        record.backupId = newBackupId(this.#now());
       }
       let playerListsParams = null;
       if (action === 'update-player-lists') {
@@ -482,6 +503,14 @@ export class LifecycleController {
           record.targetFile = context.template.targetFile;
           record.templateName = context.template.name;
           record.message = 'The configuration preview and stopped server were revalidated; creating a protected pre-change backup.';
+        } else if (action === 'apply-mods') {
+          context = await this.#modApplyContext(evaluation, requestBody);
+          const expected = restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+            action, id, context.preview.fingerprint);
+          if (requestBody.previewToken !== context.preview.fingerprint || token !== expected) {
+            throw new OperationError('The mod preview, live mods, mod library or server state changed; preview again.', 409);
+          }
+          record.message = 'The mod deployment preview and stopped server were revalidated; creating a protected pre-change backup.';
         } else if (action === 'update-player-lists') {
           const entry = lifecycle.playerLists;
           if (!entry.available) throw new OperationError(entry.reason, 409);
@@ -779,6 +808,55 @@ export class LifecycleController {
     };
   }
 
+  async readServerMods(id) {
+    const before = await this.#evaluate(id);
+    if (!before.registration || !before.server) {
+      throw new OperationError('The adopted container is missing.', 404);
+    }
+    if (before.ownership.status !== 'verified' || before.ownership.conflicts.length || before.drift.length) {
+      throw new OperationError('Inspecting server mods requires verified ownership and an undrifted container.', 409);
+    }
+    const location = dataDirectoryFor(before.server, before.ownershipContext);
+    if (!this.#backups || !location) {
+      throw new OperationError('The verified server data mapping is unavailable.', 409);
+    }
+    const result = await this.#backups.inspectServerMods({
+      view: location.view,
+      child: location.child,
+      serverVersion: before.server.version,
+      modLibrary: this.#modLibrary,
+    });
+    const after = await this.#evaluate(id);
+    const afterLocation = after.server && dataDirectoryFor(after.server, after.ownershipContext);
+    if (!after.registration || !after.server || after.ownership.status !== 'verified'
+      || after.ownership.conflicts.length || after.drift.length || !afterLocation
+      || afterLocation.view !== location.view || afterLocation.child !== location.child
+      || !same(after.registration, before.registration)) {
+      throw new OperationError('The server ownership or data mapping changed during mod inspection.', 409);
+    }
+    return {
+      serverId: id,
+      serverName: before.server.name,
+      ...result,
+    };
+  }
+
+  async previewModsApply(id, body = {}) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new ModError('Mod preview request body must be a JSON object.', 400);
+    }
+    const evaluation = await this.#evaluate(id);
+    if (!evaluation.registration || !evaluation.server) throw new OperationError('The adopted container is missing.', 404);
+    const blocked = previousBlock(await this.current(id));
+    if (blocked) throw new OperationError(blocked, 409);
+    const context = await this.#modApplyContext(evaluation, body);
+    return {
+      ...context.preview,
+      token: restoreToken(evaluation.server, evaluation.registration, evaluation.ownership,
+        'apply-mods', id, context.preview.fingerprint),
+    };
+  }
+
   async #execute(id, action, record, before, context, lockOwner) {
     let outcome;
     try {
@@ -786,6 +864,7 @@ export class LifecycleController {
       else if (action === 'prune-backups') outcome = await this.#pruneBackups(id, record, before, context);
       else if (action === 'generate') outcome = await this.#generate(id, record, before, context);
       else if (action === 'apply-config') outcome = await this.#applyConfig(id, record, before, context);
+      else if (action === 'apply-mods') outcome = await this.#applyMods(id, record, before, context);
       else if (action === 'update-player-lists') outcome = await this.#updatePlayerLists(id, record, before, context);
       else if (action === 'update-credentials') outcome = await this.#updateCredentials(id, record, before, context);
       else if (action === 'select') outcome = await this.#select(id, record, before, context);
@@ -815,7 +894,7 @@ export class LifecycleController {
         final.message += ' The selection state was returned to its pre-operation state.';
       }
     }
-    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
+    if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups', 'apply-mods'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
     try {
       await this.#journal.update((current) => ({ ...current, [id]: final }));
     } catch (error) {
@@ -1140,6 +1219,79 @@ export class LifecycleController {
       if (!(error instanceof BackupError) && !(error instanceof ConfigTemplateError)) {
         console.error('Configuration apply failed unexpectedly:', error.message);
         return { status: 'uncertain', message: 'Configuration apply could not be verified; the server remains stopped and recovery data was preserved.' };
+      }
+      return {
+        status: error instanceof BackupError ? error.outcome : 'failed',
+        message: `${error.message} The server remains stopped; protected recovery data was preserved.`,
+      };
+    }
+  }
+
+  async #modApplyContext(evaluation, body) {
+    const lifecycle = lifecycleFor(evaluation, null);
+    if (lifecycle.blockedReason) throw new OperationError(lifecycle.blockedReason, 409);
+    if (!stoppedStates.has(evaluation.server.state)) {
+      throw new OperationError('Applying mod changes requires a confirmed stopped container.', 409);
+    }
+    const location = dataDirectoryFor(evaluation.server, evaluation.ownershipContext);
+    if (!this.#backups || !this.#modLibrary || !location) {
+      throw new OperationError('The verified server data mapping or mod library is unavailable.', 409);
+    }
+    const profile = await this.#restoreProfile(evaluation.server);
+    if (!profile || !profile.loadingMode || profile.fingerprint !== await this.#configuration(evaluation.server)) {
+      throw new OperationError('The upstream container configuration is unavailable or unsupported; mod deployment was blocked.', 409);
+    }
+    const plan = this.#backups.validateModPlan(body);
+    const preview = await this.#backups.previewModsApply({
+      view: location.view,
+      child: location.child,
+      serverId: evaluation.server.id,
+      imageId: evaluation.server.imageId,
+      factorioVersion: evaluation.server.version,
+      profileFingerprint: profile.fingerprint,
+      plan,
+      modLibrary: this.#modLibrary,
+    });
+    return { location, profile, configuration: profile.fingerprint, plan, preview };
+  }
+
+  async #applyMods(id, record, before, context) {
+    const protectedBackup = await this.#backup(id, record, before, context, true);
+    if (protectedBackup.status !== 'succeeded') {
+      return {
+        status: protectedBackup.status,
+        message: `Mod changes were not applied because the verified pre-change backup failed. ${protectedBackup.message}`,
+      };
+    }
+    record.preChangeBackupId = record.backupId;
+    record.phase = 'pre-change-backed-up';
+    record.message = `Protected pre-change backup ${record.preChangeBackupId} was verified; staging mod changes.`;
+    await this.#journal.update((current) => ({ ...current, [id]: { ...current[id], ...record } }));
+    try {
+      await this.#recheckRestore(id, before, context);
+      const result = await this.#backups.applyMods({
+        view: context.location.view,
+        child: context.location.child,
+        serverId: id,
+        operationId: record.id,
+        imageId: before.server.imageId,
+        factorioVersion: before.server.version,
+        profileFingerprint: context.profile.fingerprint,
+        plan: context.plan,
+        modLibrary: this.#modLibrary,
+        expectedFingerprint: context.preview.fingerprint,
+        preChangeBackupId: record.preChangeBackupId,
+        recheck: () => this.#recheckRestore(id, before, context),
+        onState: (state) => this.#persistRestoreState(id, record, state),
+      });
+      return {
+        status: 'succeeded',
+        message: `Applied mod changes (${result.addedCount} added, ${result.removedCount} removed, ${result.modListChangeCount} mod-list toggle(s); mod-settings.dat ${result.modSettingsPreserved ? 'preserved' : 'not present'}). Protected pre-change backup (${result.preChangeBackupId}) and explicit rollback path remain available. The server remains stopped.`,
+      };
+    } catch (error) {
+      if (!(error instanceof BackupError) && !(error instanceof ModError)) {
+        console.error('Mod deployment failed unexpectedly:', error.message);
+        return { status: 'uncertain', message: 'Mod deployment could not be verified; the server remains stopped and recovery data was preserved.' };
       }
       return {
         status: error instanceof BackupError ? error.outcome : 'failed',

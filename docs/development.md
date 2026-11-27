@@ -723,6 +723,38 @@ and DNS SRV / Traefik UDP planning constraints.
   - RCON passwords are read from `/factorio/config/rconpw` via pinned
     descriptors and are never sent to browsers, API responses, or logs.
 
+## Mod library & per-server mod deployment
+
+- **Shared Mod Library**:
+  - `GET /api/mods`: lists validated mods stored in
+    `<view>/.manager/mods-library/`, sorted by `name` ascending and `version`
+    descending.
+  - `POST /api/mods`: streams an `application/octet-stream` or
+    `application/zip` mod `.zip` (up to 256 MiB), validates ZIP headers and
+    `<modFolder>/info.json` (`<= 512 KiB` inflated, no extraction), rejects
+    DLC name spoofing and path traversal, deduplicates identical SHA-256
+    uploads (`200`), rejects differing bytes at the same `(name, version)`
+    (`409`), and writes `<name>_<version>.zip` + `<name>_<version>.meta.json`
+    (`0600`). Audited as `mods.upload`.
+  - `DELETE /api/mods/:name/:version`: deletes the mod archive and metadata
+    from `.manager/mods-library/` (already-deployed server copies in
+    `/factorio/mods/` are untouched). Audited as `mods.delete`.
+- **Per-Server Mods**:
+  - `GET /api/servers/{id}/mods`: inspects live `/factorio/mods/` (`mod-list.json`,
+    `.zip` `info.json` metadata, `mod-settings.dat` presence, compatibility with
+    the server's `factorio.version` label, and dependency warnings).
+  - `POST /api/servers/{id}/mods/preview`: validates `{ enable, disable, install, remove }`
+    against live `/factorio/mods/` and `.manager/mods-library/` on a stopped,
+    verified, undrifted server and returns `filesToAdd`, `filesToRemove`,
+    `modListChanges`, compatibility/dependency warnings, `fingerprint`, and
+    `token`. Audited as `server.mods_preview`.
+  - `POST /api/servers/{id}/operations/apply-mods`: requires
+    `{"token", "previewToken", "confirm": true, ...plan}` on a stopped server;
+    creates a protected pre-change backup, stages replacement `mods/`
+    preserving `mod-settings.dat`, swaps `mods/` via journaled renames, and
+    retains full explicit `rollback-preview` / `rollback` support while keeping
+    the server stopped. Audited as `server.operation.apply-mods`.
+
 ## Container integration tests
 
 ```sh

@@ -652,16 +652,22 @@ off-host backup replication remain external operational responsibilities (see
 - **Stage existing live save & guided SPA workflows**: Added `POST /api/servers/{id}/saves/{name}/stage` (supporting `_autosave*.zip` via updated `validUploadName`) handing off to Feature 8 preview/activation with protected safety backup and explicit rollback. Updated `SavesWorldsTab.jsx`, `BackupsRetentionTab.jsx`, and added `GuidedSaveModal.jsx` for 1-click **Download**, **Load this save**, **Upload & Load**, and **Create & Load** wizards.
 - **Opt-in local RCON awareness**: Added dependency-free `src/rcon.js` (`node:net` Source RCON client, 5 s timeout, bounded packets, strict private/loopback-only target enforcement, `rconpw` read via pinned descriptors and never leaked). Added `GET /api/servers/{id}/rcon/status`, `POST /api/servers/{id}/rcon/save`, and `POST /api/servers/{id}/rcon/announce` (`<= 200` chars, single-line, `[Manager]` prefix, CSRF + audit logged), plus live Online Players pills, **Save Now (Live)**, **Announce to Players**, and online-player warnings inside Stop/Restart modals.
 
+## Phase 3 (Feature 16): Mod library & per-server mod deployment
+
+**Implemented** in `src/mods.js`, `src/uploads.js`, `src/backups.js`, `src/operations.js`, `src/security.js`, `src/server.js`, and `web/src/`:
+
+- **Shared Mod Library (`.manager/mods-library/`)**: `ModLibraryStore` validates uploaded `.zip` archives using `inspectZipStructure()` (256 MiB archive cap, bounded entry count, no path traversal, no symlinks/special files) and reads `<modFolder>/info.json` via `node:zlib` `inflateRawSync` capped at 512 KiB output without extracting to disk. Validates Factorio `name` (rejecting bundled DLC spoofing), `X.Y.Z` `version`, `title`, `author`, `factorio_version`, and `dependencies`, storing `<name>_<version>.zip` + `<name>_<version>.meta.json` atomically (`0600`/`0700`) with SHA-256 deduplication (`200`) and conflict rejection (`409`). Exposed via `GET /api/mods`, `POST /api/mods` (`mods.upload`), and `DELETE /api/mods/:name/:version` (`mods.delete`).
+- **Per-Server Mod Inspection & Compatibility**: `GET /api/servers/{id}/mods` reads `/factorio/mods/` via pinned descriptors (`O_NOFOLLOW`, mount-ID check, regular files only), reports bundled DLC toggles (`base`, `elevated-rails`, `quality`, `space-age`), custom `.zip` archives with `info.json` metadata and SHA-256, library availability, `factorio_version` compatibility checks (including 2.0-on-2.1 warnings and major mismatches), and dependency checks.
+- **Per-Server Deployment & Rollback (`apply-mods`)**: `POST /api/servers/{id}/mods/preview` and `POST /api/servers/{id}/operations/apply-mods` (requires stopped, verified, undrifted server + `confirm: true` + fresh fingerprint/token) create a verified protected pre-change backup, stage a replacement `mods/` directory preserving `mod-settings.dat` and verifying SHA-256 hashes, swap `mods/` via journaled renames (`recovery.directories: ['mods']`), and keep the server stopped with full explicit rollback support.
+- **SPA UI**: Added `ModLibraryView.jsx` (sidebar **Mod Library**) and upgraded `ModsTab.jsx` with DLC/custom toggles, library deployment picker, compatibility/dependency warnings, and preview diff modal.
+
 ## Next milestone
 
 The ordered, session-sized plan with prerequisites and acceptance criteria is
-in the [feature roadmap](roadmap.md), including the remaining two lifecycle
-phases under [Next outlook: lifecycle phases (14–17)](roadmap.md#next-outlook-lifecycle-phases-1417):
+in the [feature roadmap](roadmap.md), including the remaining lifecycle phase
+under [Next outlook: lifecycle phases (14–17)](roadmap.md#next-outlook-lifecycle-phases-1417):
 
-1. **Phase 3 (Feature 16): Mod library & per-server mod deployment** — shared
-   `.manager/mods-library/`, safe `info.json` parsing without extraction,
-   recoverable per-server mod deployment, and pre-upgrade compatibility checks.
-3. **Phase 4 (Feature 17): Patch checking & automated upgrades with health
+1. **Phase 4 (Feature 17): Patch checking & automated upgrades with health
    check and auto-rollback** — periodic version checks, manual and
    player/window-gated auto-upgrades with seamless container recreation,
    post-upgrade health/log verification, and automatic previous-`imageId`
