@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { constants, createReadStream } from 'node:fs';
+import { constants } from 'node:fs';
 import { mkdir, open, opendir, rename, rmdir, statfs, unlink, utimes } from 'node:fs/promises';
 import { descriptorPath, mountId, openSaveMetadataDescriptor } from './saves.js';
 import { UploadError, validUploadName, validateUploadZip } from './uploads.js';
@@ -2529,15 +2529,23 @@ export class BackupStore {
       if (!opened.isFile() || key(opened) !== originalKey) {
         throw fail('The save file changed while it was opened.');
       }
-      const stream = createReadStream(null, { fd: reader.fd, autoClose: false });
-      let closed = false;
-      const close = async () => {
-        if (closed) return;
-        closed = true;
-        stream.destroy();
-        await reader?.close().catch(() => {});
-        await pin?.close().catch(() => {});
-        await closeAll(handles);
+      const stream = reader.createReadStream({ autoClose: false });
+      let closePromise = null;
+      const close = () => {
+        if (!closePromise) {
+          closePromise = (async () => {
+            if (!stream.destroyed) {
+              stream.destroy();
+            }
+            if (!stream.closed) {
+              await new Promise((resolve) => stream.once('close', resolve));
+            }
+            await reader?.close().catch(() => {});
+            await pin?.close().catch(() => {});
+            await closeAll(handles);
+          })();
+        }
+        return closePromise;
       };
       const verifyUnchanged = async () => {
         const after = await reader.stat({ bigint: true });
@@ -2608,17 +2616,25 @@ export class BackupStore {
       if (!opened.isFile() || key(opened) !== key(pinned)) {
         throw fail('The backup save changed while it was opened.');
       }
-      const stream = createReadStream(null, { fd: reader.fd, autoClose: false });
-      let closed = false;
-      const close = async () => {
-        if (closed) return;
-        closed = true;
-        stream.destroy();
-        await reader?.close().catch(() => {});
-        await pin?.close().catch(() => {});
-        await savesDir?.close().catch(() => {});
-        await backupDir?.close().catch(() => {});
-        await closeAll(context?.handles ?? []);
+      const stream = reader.createReadStream({ autoClose: false });
+      let closePromise = null;
+      const close = () => {
+        if (!closePromise) {
+          closePromise = (async () => {
+            if (!stream.destroyed) {
+              stream.destroy();
+            }
+            if (!stream.closed) {
+              await new Promise((resolve) => stream.once('close', resolve));
+            }
+            await reader?.close().catch(() => {});
+            await pin?.close().catch(() => {});
+            await savesDir?.close().catch(() => {});
+            await backupDir?.close().catch(() => {});
+            await closeAll(context?.handles ?? []);
+          })();
+        }
+        return closePromise;
       };
       return {
         name,
