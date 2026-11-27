@@ -750,8 +750,38 @@ test('upload bounds, archive entry types and final rechecks fail closed', skip, 
   const factorioStyle = Buffer.concat([local, name, Buffer.from('abc'), descriptor, cd, name, end]);
   const valid = await upload(factorioStyle);
   assert.equal(valid.size, factorioStyle.length);
+  // Save archive with Windows NTFS (0x000a) extra field in central directory is accepted, while encrypted 0x9901 is rejected.
+  const ntfsPayload = Buffer.alloc(36);
+  ntfsPayload.writeUInt16LE(0x000a, 0);
+  ntfsPayload.writeUInt16LE(32, 2);
+  ntfsPayload.writeUInt16LE(0x0001, 8);
+  ntfsPayload.writeUInt16LE(24, 10);
+  const ntfsLocal = Buffer.alloc(30);
+  ntfsLocal.writeUInt32LE(0x04034b50, 0);
+  ntfsLocal.writeUInt16LE(name.length, 26);
+  const ntfsCd = Buffer.alloc(46);
+  ntfsCd.writeUInt32LE(0x02014b50, 0);
+  ntfsCd.writeUInt16LE(name.length, 28);
+  ntfsCd.writeUInt16LE(ntfsPayload.length, 30);
+  const ntfsEnd = Buffer.alloc(22);
+  ntfsEnd.writeUInt32LE(0x06054b50, 0);
+  ntfsEnd.writeUInt16LE(1, 8);
+  ntfsEnd.writeUInt16LE(1, 10);
+  ntfsEnd.writeUInt32LE(ntfsCd.length + name.length + ntfsPayload.length, 12);
+  ntfsEnd.writeUInt32LE(ntfsLocal.length + name.length, 16);
+  const ntfsSave = Buffer.concat([ntfsLocal, name, ntfsCd, name, ntfsPayload, ntfsEnd]);
+  const validNtfs = await upload(ntfsSave);
+  assert.equal(validNtfs.size, ntfsSave.length);
+  const aesPayload = Buffer.alloc(11);
+  aesPayload.writeUInt16LE(0x9901, 0);
+  aesPayload.writeUInt16LE(7, 2);
+  const aesCd = Buffer.from(ntfsCd);
+  aesCd.writeUInt16LE(aesPayload.length, 30);
+  const aesEnd = Buffer.from(ntfsEnd);
+  aesEnd.writeUInt32LE(aesCd.length + name.length + aesPayload.length, 12);
+  await assert.rejects(upload(Buffer.concat([ntfsLocal, name, aesCd, name, aesPayload, aesEnd])), /encrypted extra field/);
   const completed = await readdir(join(view, '.manager', 'uploads', id));
-  assert.ok(completed.filter((item) => item !== valid.id).every((item) => item.startsWith('incomplete-')));
+  assert.ok(completed.filter((item) => item !== valid.id && item !== validNtfs.id).every((item) => item.startsWith('incomplete-')));
 });
 
 test('activates a fixed-name upload with recovery and checks selection across manager restarts', skip, async (t) => {

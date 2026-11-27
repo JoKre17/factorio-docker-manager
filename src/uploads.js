@@ -9,6 +9,26 @@ export const uploadMaxBytes = 256 * MiB;
 const expandedLimit = 2 * 1024 * MiB;
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const decoder = new TextDecoder('utf-8', { fatal: true });
+const ENCRYPTED_EXTRA_FIELD_IDS = new Set([0x0017, 0x9901]);
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) {
+      c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
 
 export class UploadError extends Error {
   constructor(message, statusCode = 409) {
@@ -53,21 +73,123 @@ function safeEntryName(bytes, flags) {
   return name;
 }
 
-function validateExtra(bytes) {
+function validateNtfsExtra(payload) {
+  if (payload.length < 4) throw new UploadError('A ZIP NTFS extra field is invalid.');
+  let pos = 4; // Skip 4-byte reserved field per PKWARE APPNOTE 4.5.5.
+  while (pos < payload.length) {
+    if (pos + 4 > payload.length) throw new UploadError('A ZIP NTFS extra field is truncated.');
+    const subSize = payload.readUInt16LE(pos + 2);
+    pos += 4;
+    if (pos + subSize > payload.length) throw new UploadError('A ZIP NTFS extra field is truncated.');
+    pos += subSize;
+  }
+}
+
+function validateNewUnixExtra(payload) {
+  if (payload.length === 0) return; // Info-ZIP writes 0-byte 0x7875 in central directory.
+  if (payload.length < 3 || payload[0] !== 1) {
+    throw new UploadError('A ZIP Unix extra field is invalid.');
+  }
+  const uidSize = payload[1];
+  if (2 + uidSize >= payload.length) throw new UploadError('A ZIP Unix extra field is truncated.');
+  const gidSize = payload[2 + uidSize];
+  if (3 + uidSize + gidSize !== payload.length) {
+    throw new UploadError('A ZIP Unix extra field is invalid.');
+  }
+}
+
+function validateUnicodePathExtra(payload, { nameBytes, name, flags }) {
+  if (payload.length < 6 || payload[0] !== 1) {
+    throw new UploadError('A ZIP Unicode path extra field is invalid.');
+  }
+  if (payload.readUInt32LE(1) !== crc32(nameBytes)) {
+    throw new UploadError('A ZIP Unicode path extra field CRC does not match its entry name.');
+  }
+  const unicodeBytes = payload.subarray(5);
+  const unicodeName = safeEntryName(unicodeBytes, 0x800);
+  if (unicodeName.endsWith('/') !== name.endsWith('/')) {
+    throw new UploadError('A ZIP Unicode path extra field type does not match its entry name.');
+  }
+  if (unicodeName !== name) {
+    if (flags & 0x800) {
+      throw new UploadError('A ZIP Unicode path extra field disagrees with its UTF-8 entry name.');
+    }
+    if (unicodeBytes.every((byte) => byte <= 0x7f)) {
+      throw new UploadError('A ZIP Unicode path extra field cannot rename an ASCII entry to another ASCII path.');
+    }
+  }
+  return unicodeName;
+}
+
+function validateUnicodeCommentExtra(payload, commentBytes) {
+  if (payload.length < 5 || payload[0] !== 1) {
+    throw new UploadError('A ZIP Unicode comment extra field is invalid.');
+  }
+  if (commentBytes !== null && payload.readUInt32LE(1) !== crc32(commentBytes)) {
+    throw new UploadError('A ZIP Unicode comment extra field CRC does not match its entry comment.');
+  }
+  try {
+    decoder.decode(payload.subarray(5));
+  } catch {
+    throw new UploadError('A ZIP Unicode comment extra field is not valid UTF-8.');
+  }
+}
+
+function validateExtra(bytes, { nameBytes, name, flags, commentBytes = null }) {
   let position = 0;
   const seen = new Set();
+  let unicodeName = null;
   while (position < bytes.length) {
     if (position + 4 > bytes.length) throw new UploadError('A ZIP extra field is truncated.');
     const type = bytes.readUInt16LE(position);
     const length = bytes.readUInt16LE(position + 2);
     position += 4;
-    if (position + length > bytes.length || seen.has(type)
-      || ![0x5455, 0x7875].includes(type)) {
+    if (position + length > bytes.length) throw new UploadError('A ZIP extra field is truncated.');
+    if (seen.has(type)) throw new UploadError('The ZIP contains duplicate extra fields.');
+    seen.add(type);
+    const payload = bytes.subarray(position, position + length);
+    position += length;
+
+    if (ENCRYPTED_EXTRA_FIELD_IDS.has(type)) {
+      throw new UploadError('The ZIP contains an unsupported encrypted extra field.');
+    }
+    if (type === 0x5455) {
+      // Info-ZIP Extended Timestamp (UT): 1-byte flags + 0..3 x 4-byte timestamps.
+      if (length < 1 || length > 13 || (length - 1) % 4 !== 0) {
+        throw new UploadError('A ZIP extended timestamp extra field is invalid.');
+      }
+    } else if (type === 0x7875) {
+      // Info-ZIP New Unix (ux, Type 3): UID/GID metadata.
+      validateNewUnixExtra(payload);
+    } else if (type === 0x000a) {
+      // PKWARE/Windows NTFS Extra Field: high-resolution timestamps (7-Zip, Windows, PowerShell).
+      validateNtfsExtra(payload);
+    } else if (type === 0x5855) {
+      // Info-ZIP Unix Original (UX, Type 1): atime, mtime[, uid, gid].
+      if (length !== 0 && length !== 8 && length !== 12) {
+        throw new UploadError('A ZIP Unix extra field is invalid.');
+      }
+    } else if (type === 0x7855) {
+      // Info-ZIP Unix (Ux, Type 2): uid, gid (or 0-byte marker in central directory).
+      if (length !== 0 && length !== 4) {
+        throw new UploadError('A ZIP Unix extra field is invalid.');
+      }
+    } else if (type === 0x000d) {
+      // PKWARE Unix Extra Field: only allow fixed 12-byte atime/mtime/uid/gid (no VarData symlinks/devices).
+      if (length !== 12) {
+        throw new UploadError('The ZIP contains an unsupported extra field.');
+      }
+    } else if (type === 0x7075) {
+      // Info-ZIP Unicode Path (up): validated with CRC-32 and full entry-path safety rules.
+      unicodeName = validateUnicodePathExtra(payload, { nameBytes, name, flags });
+    } else if (type === 0x6375) {
+      // Info-ZIP Unicode Comment (uc): benign UTF-8 comment metadata.
+      validateUnicodeCommentExtra(payload, commentBytes);
+    } else {
       throw new UploadError('The ZIP contains an unsupported extra field.');
     }
-    seen.add(type);
-    position += length;
   }
+  return { unicodeName };
 }
 
 // This validates archive structure and paths without extracting or claiming loadability.
@@ -127,7 +249,11 @@ export async function inspectZipStructure(file, size) {
     if (expanded > expandedLimit) throw new UploadError('The ZIP expanded-size limit is exceeded.');
     const nameBytes = central.subarray(offset + 46, offset + 46 + nameLength);
     const name = safeEntryName(nameBytes, flags);
-    validateExtra(central.subarray(offset + 46 + nameLength, offset + 46 + nameLength + extraLength));
+    const commentBytes = central.subarray(offset + 46 + nameLength + extraLength, next);
+    const centralExtra = validateExtra(
+      central.subarray(offset + 46 + nameLength, offset + 46 + nameLength + extraLength),
+      { nameBytes, name, flags, commentBytes },
+    );
     if ((mode & 0o170000) === 0o040000 && !name.endsWith('/')
       || (mode & 0o170000) === 0o100000 && name.endsWith('/')) {
       throw new UploadError('A ZIP entry type does not match its path.');
@@ -150,7 +276,23 @@ export async function inspectZipStructure(file, size) {
       || !(await readAt(file, localNameLength, localOffset + 30)).equals(nameBytes)) {
       throw new UploadError('A ZIP local header does not match its directory entry.');
     }
-    validateExtra(await readAt(file, localExtraLength, localOffset + 30 + localNameLength));
+    const localExtra = validateExtra(
+      await readAt(file, localExtraLength, localOffset + 30 + localNameLength),
+      { nameBytes, name, flags, commentBytes: null },
+    );
+    if (centralExtra.unicodeName && localExtra.unicodeName
+      && centralExtra.unicodeName !== localExtra.unicodeName) {
+      throw new UploadError('A ZIP local header Unicode path does not match its directory entry.');
+    }
+    const unicodeName = centralExtra.unicodeName ?? localExtra.unicodeName;
+    if (unicodeName && unicodeName !== name) {
+      const unicodeFolded = unicodeName.replace(/\/$/, '').toLowerCase();
+      if (unicodeFolded !== folded) {
+        if (names.has(unicodeFolded)) throw new UploadError('The ZIP contains duplicate entry paths.');
+        names.add(unicodeFolded);
+        if (!unicodeName.endsWith('/')) files.add(unicodeFolded);
+      }
+    }
     let dataEnd = dataOffset + compressed;
     if (flags & 8) {
       if (![0, crc].includes(local.readUInt32LE(14))

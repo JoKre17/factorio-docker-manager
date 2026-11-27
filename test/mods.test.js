@@ -34,19 +34,48 @@ function crc32(buf) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+function buildExtraBlock(type, payload) {
+  const header = Buffer.alloc(4);
+  header.writeUInt16LE(type, 0);
+  header.writeUInt16LE(payload.length, 2);
+  return Buffer.concat([header, payload]);
+}
+
+function buildNtfsExtra() {
+  // PKWARE APPNOTE 4.5.5: 4-byte reserved + tag 0x0001 (24-byte FILETIME mtime/atime/ctime).
+  const payload = Buffer.alloc(32);
+  payload.writeUInt16LE(0x0001, 4);
+  payload.writeUInt16LE(24, 6);
+  return buildExtraBlock(0x000a, payload);
+}
+
+function buildUnicodePathExtra(headerNameBytes, unicodePath, { crcOverride = null, version = 1 } = {}) {
+  const pathBytes = Buffer.from(unicodePath, 'utf8');
+  const payload = Buffer.alloc(5 + pathBytes.length);
+  payload[0] = version;
+  payload.writeUInt32LE((crcOverride ?? crc32(headerNameBytes)) >>> 0, 1);
+  pathBytes.copy(payload, 5);
+  return buildExtraBlock(0x7075, payload);
+}
+
 function buildZip(entries) {
   const locals = [];
   const centrals = [];
   let offset = 0;
   for (const item of entries) {
     const name = Buffer.from(item.name, 'utf8');
-    const raw = Buffer.isBuffer(item.data) ? item.data : Buffer.from(item.data, 'utf8');
+    const raw = Buffer.isBuffer(item.data) ? item.data : Buffer.from(item.data ?? '', 'utf8');
     const method = item.method ?? 0;
     const payload = method === 8 ? deflateRawSync(raw) : raw;
     const checksum = item.crc ?? crc32(raw);
     const uncompressedSize = item.spoofUncompressed ?? raw.length;
     const compressedSize = payload.length;
     const flags = item.flags ?? 0x800;
+    const localExtra = item.localExtra ?? Buffer.alloc(0);
+    const cdExtra = item.cdExtra ?? Buffer.alloc(0);
+    const comment = Buffer.isBuffer(item.comment) ? item.comment : Buffer.from(item.comment ?? '', 'utf8');
+    const versionMadeBy = item.versionMadeBy ?? 20;
+    const extAttr = item.extAttr ?? 0;
 
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
@@ -57,11 +86,12 @@ function buildZip(entries) {
     local.writeUInt32LE(compressedSize, 18);
     local.writeUInt32LE(uncompressedSize, 22);
     local.writeUInt16LE(name.length, 26);
-    locals.push(local, name, payload);
+    local.writeUInt16LE(localExtra.length, 28);
+    locals.push(local, name, localExtra, payload);
 
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014b50, 0);
-    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(versionMadeBy, 4);
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(flags, 8);
     central.writeUInt16LE(method, 10);
@@ -69,10 +99,13 @@ function buildZip(entries) {
     central.writeUInt32LE(compressedSize, 20);
     central.writeUInt32LE(uncompressedSize, 24);
     central.writeUInt16LE(name.length, 28);
+    central.writeUInt16LE(cdExtra.length, 30);
+    central.writeUInt16LE(comment.length, 32);
+    central.writeUInt32LE(extAttr >>> 0, 38);
     central.writeUInt32LE(offset, 42);
-    centrals.push(central, name);
+    centrals.push(central, name, cdExtra, comment);
 
-    offset += local.length + name.length + payload.length;
+    offset += local.length + name.length + localExtra.length + payload.length;
   }
   const central = Buffer.concat(centrals);
   const end = Buffer.alloc(22);
@@ -313,6 +346,190 @@ test('unit: safe mod ZIP info.json parsing supports stored/deflate and rejects z
   await assert.rejects(
     checkBytes(makeModZip({ ...storedInfo, version: '2.0' })),
     /valid X\.Y\.Z/,
+  );
+});
+
+test('unit: mod ZIP validation accepts real-world extra fields (NTFS 0x000a, Unix, Unicode) and rejects malicious/encrypted/malformed extra fields', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'factorio-mod-extra-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const checkBytes = async (buf) => {
+    const p = join(dir, `${Math.random().toString(16).slice(2)}.zip`);
+    await writeFile(p, buf);
+    const handle = await open(p, 'r');
+    try {
+      return await readModInfoFromZipHandle(handle, buf.length);
+    } finally {
+      await handle.close();
+    }
+  };
+
+  const info = {
+    name: 'ExtraZoom',
+    version: '3.1.0',
+    factorio_version: '2.1',
+    title: 'Extra Zoom',
+    author: 'RockPaperKatana',
+    dependencies: ['base >= 2.1.9'],
+  };
+  const infoJson = JSON.stringify(info, null, 2);
+
+  // 1. Windows / 7-Zip style archive: NTFS 0x000a in central directory, empty local extra, DOS attributes, deflate max flag 0x2, <name>/ folder
+  const ntfsExtra = buildNtfsExtra();
+  const winZip = buildZip([
+    { name: 'ExtraZoom/', data: '', method: 0, flags: 0x0, extAttr: 0x10, versionMadeBy: 0x14, cdExtra: ntfsExtra },
+    { name: 'ExtraZoom/info.json', data: infoJson, method: 8, flags: 0x2, extAttr: 0x20, versionMadeBy: 0x14, cdExtra: ntfsExtra },
+    { name: 'ExtraZoom/control.lua', data: '-- zoom\n', method: 0, flags: 0x0, extAttr: 0x20, versionMadeBy: 0x14, cdExtra: ntfsExtra },
+  ]);
+  const winParsed = await checkBytes(winZip);
+  assert.equal(winParsed.name, 'ExtraZoom');
+  assert.equal(winParsed.version, '3.1.0');
+  assert.equal(winParsed.folder, 'ExtraZoom');
+
+  // 2. Unix / Info-ZIP / legacy Unix + Unicode Path (0x7075) + Unicode Comment (0x6375)
+  const utLocal = buildExtraBlock(0x5455, Buffer.from([0x03, 1, 2, 3, 4, 5, 6, 7, 8]));
+  const utCentral = buildExtraBlock(0x5455, Buffer.from([0x03, 1, 2, 3, 4]));
+  const ux3Local = buildExtraBlock(0x7875, Buffer.from([1, 4, 0xe8, 3, 0, 0, 4, 0xe8, 3, 0, 0]));
+  const ux3Central = buildExtraBlock(0x7875, Buffer.alloc(0));
+  const ux1Local = buildExtraBlock(0x5855, Buffer.alloc(12));
+  const ux1Central = buildExtraBlock(0x5855, Buffer.alloc(8));
+  const ux2Local = buildExtraBlock(0x7855, Buffer.alloc(4));
+  const ux2Central = buildExtraBlock(0x7855, Buffer.alloc(0));
+  const pkUnix = buildExtraBlock(0x000d, Buffer.alloc(12));
+  const asciiFallbackName = Buffer.from('ExtraZoom/locale/caf_.cfg');
+  const unicodePathExtra = buildUnicodePathExtra(asciiFallbackName, 'ExtraZoom/locale/café.cfg');
+  const commentText = Buffer.from('ascii-comment');
+  const unicodeCommentPayload = Buffer.alloc(5 + Buffer.byteLength('utf8-comment-✓'));
+  unicodeCommentPayload[0] = 1;
+  unicodeCommentPayload.writeUInt32LE(crc32(commentText), 1);
+  Buffer.from('utf8-comment-✓', 'utf8').copy(unicodeCommentPayload, 5);
+  const unicodeCommentExtra = buildExtraBlock(0x6375, unicodeCommentPayload);
+
+  const multiToolZip = buildZip([
+    {
+      name: 'ExtraZoom/info.json',
+      data: infoJson,
+      method: 8,
+      flags: 0x800,
+      extAttr: (0o100644 << 16) >>> 0,
+      localExtra: Buffer.concat([utLocal, ux3Local]),
+      cdExtra: Buffer.concat([utCentral, ux3Central, unicodeCommentExtra]),
+      comment: commentText,
+    },
+    {
+      name: 'ExtraZoom/old-unix.lua',
+      data: '-- ok',
+      flags: 0x0,
+      localExtra: Buffer.concat([ux1Local, ux2Local, pkUnix]),
+      cdExtra: Buffer.concat([ux1Central, ux2Central, pkUnix]),
+    },
+    {
+      name: 'ExtraZoom/locale/caf_.cfg',
+      data: 'key=val',
+      flags: 0x0,
+      cdExtra: unicodePathExtra,
+    },
+  ]);
+  const multiParsed = await checkBytes(multiToolZip);
+  assert.equal(multiParsed.name, 'ExtraZoom');
+
+  // 3. Negative tests: truncated extra field header / payload / NTFS sub-block
+  await assert.rejects(
+    checkBytes(buildZip([{ name: 'ExtraZoom/info.json', data: infoJson, cdExtra: Buffer.from([0x0a, 0x00]) }])),
+    /extra field is truncated/,
+  );
+  await assert.rejects(
+    checkBytes(buildZip([{ name: 'ExtraZoom/info.json', data: infoJson, cdExtra: Buffer.from([0x0a, 0x00, 0x20, 0x00, 0x00, 0x00]) }])),
+    /extra field is truncated/,
+  );
+  const badNtfs = buildExtraBlock(0x000a, Buffer.from([0, 0, 0, 0, 1, 0, 24, 0, 0, 0]));
+  await assert.rejects(
+    checkBytes(buildZip([{ name: 'ExtraZoom/info.json', data: infoJson, cdExtra: badNtfs }])),
+    /NTFS extra field is truncated/,
+  );
+
+  // 4. Negative tests: duplicate extra field IDs
+  await assert.rejects(
+    checkBytes(buildZip([{ name: 'ExtraZoom/info.json', data: infoJson, cdExtra: Buffer.concat([utCentral, utCentral]) }])),
+    /duplicate extra fields/,
+  );
+
+  // 5. Negative tests: encrypted extra fields (0x9901 WinZip AES, 0x0017 Strong Encryption)
+  await assert.rejects(
+    checkBytes(buildZip([{ name: 'ExtraZoom/info.json', data: infoJson, cdExtra: buildExtraBlock(0x9901, Buffer.alloc(7)) }])),
+    /encrypted extra field/,
+  );
+  await assert.rejects(
+    checkBytes(buildZip([{ name: 'ExtraZoom/info.json', data: infoJson, cdExtra: buildExtraBlock(0x0017, Buffer.alloc(8)) }])),
+    /encrypted extra field/,
+  );
+
+  // 6. Negative tests: ZIP64 (0x0001), ASi Unix symlink field (0x756e), PKWARE Unix with VarData (>12 bytes)
+  await assert.rejects(
+    checkBytes(buildZip([{ name: 'ExtraZoom/info.json', data: infoJson, cdExtra: buildExtraBlock(0x0001, Buffer.alloc(16)) }])),
+    /unsupported extra field/,
+  );
+  await assert.rejects(
+    checkBytes(buildZip([{ name: 'ExtraZoom/info.json', data: infoJson, cdExtra: buildExtraBlock(0x756e, Buffer.alloc(16)) }])),
+    /unsupported extra field/,
+  );
+  await assert.rejects(
+    checkBytes(buildZip([{ name: 'ExtraZoom/info.json', data: infoJson, cdExtra: buildExtraBlock(0x000d, Buffer.alloc(18)) }])),
+    /unsupported extra field/,
+  );
+
+  // 7. Negative tests: malicious 0x7075 Unicode Path (path traversal, CRC mismatch, ASCII spoofing, CD/LFH mismatch, duplicate)
+  const safeName = Buffer.from('ExtraZoom/data.lua');
+  await assert.rejects(
+    checkBytes(buildZip([
+      { name: 'ExtraZoom/info.json', data: infoJson },
+      { name: 'ExtraZoom/data.lua', data: '-- x', flags: 0x0, cdExtra: buildUnicodePathExtra(safeName, '../evil.lua') },
+    ])),
+    /unsafe entry path/,
+  );
+  await assert.rejects(
+    checkBytes(buildZip([
+      { name: 'ExtraZoom/info.json', data: infoJson },
+      { name: 'ExtraZoom/data.lua', data: '-- x', flags: 0x0, cdExtra: buildUnicodePathExtra(safeName, 'ExtraZoom/data.lua', { crcOverride: 0xdeadbeef }) },
+    ])),
+    /CRC does not match/,
+  );
+  await assert.rejects(
+    checkBytes(buildZip([
+      { name: 'ExtraZoom/info.json', data: infoJson },
+      { name: 'ExtraZoom/data.lua', data: '-- x', flags: 0x0, cdExtra: buildUnicodePathExtra(safeName, 'ExtraZoom/other.lua') },
+    ])),
+    /cannot rename an ASCII entry/,
+  );
+  await assert.rejects(
+    checkBytes(buildZip([
+      { name: 'ExtraZoom/info.json', data: infoJson },
+      {
+        name: 'ExtraZoom/locale/caf_.cfg',
+        data: 'a',
+        flags: 0x0,
+        cdExtra: buildUnicodePathExtra(asciiFallbackName, 'ExtraZoom/locale/café.cfg'),
+        localExtra: buildUnicodePathExtra(asciiFallbackName, 'ExtraZoom/locale/cafè.cfg'),
+      },
+    ])),
+    /Unicode path does not match/,
+  );
+  await assert.rejects(
+    checkBytes(buildZip([
+      { name: 'ExtraZoom/info.json', data: infoJson },
+      { name: 'ExtraZoom/locale/café.cfg', data: 'a', flags: 0x800 },
+      { name: 'ExtraZoom/locale/caf_.cfg', data: 'b', flags: 0x0, cdExtra: unicodePathExtra },
+    ])),
+    /duplicate entry paths/,
+  );
+
+  // 8. Symlink Unix mode still rejected even when valid NTFS extra field is present
+  await assert.rejects(
+    checkBytes(buildZip([
+      { name: 'ExtraZoom/info.json', data: infoJson, cdExtra: ntfsExtra },
+      { name: 'ExtraZoom/link', data: '/etc/passwd', extAttr: (0o120777 << 16) >>> 0, cdExtra: ntfsExtra },
+    ])),
+    /symlink or special/,
   );
 });
 
