@@ -39,6 +39,15 @@ export function CreateServerView({ onCreated }) {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [creating, setCreating] = useState(false);
 
+  function handleTraefikFieldChange(setter, value, { isExtraJson = false } = {}) {
+    setter(value);
+    const trimmed = String(value).trim();
+    const hasValue = isExtraJson ? (trimmed.length > 0 && trimmed !== '{}') : trimmed.length > 0;
+    if (hasValue) {
+      setTraefikEnabled(true);
+    }
+  }
+
   useEffect(() => {
     let active = true;
     (async () => {
@@ -391,10 +400,18 @@ export function CreateServerView({ onCreated }) {
 
           {traefikOpen && (
             <div className="space-y-4 border-t border-[#2a3441] p-4">
+              {!traefikEnabled && (
+                <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 p-3 text-xs text-sky-200">
+                  <strong>Traefik labels are currently disabled.</strong> Entering a value in any field below will
+                  automatically check <strong>Enable Traefik UDP labels</strong>, or you can toggle the checkbox above.
+                </div>
+              )}
+
               <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
                 <strong>Traefik UDP note:</strong> Factorio game traffic is raw UDP (not HTTP/TLS), so Traefik cannot route by DNS
-                hostname alone. Each server needs its own dedicated Traefik UDP entrypoint (e.g. <code>factorio-34197</code>) and
-                optional DNS SRV record (<code>_factorio._udp.&lt;hostname&gt;</code>) for hostname-to-port discovery.
+                hostname alone. When enabled, the container attaches to your Traefik Docker network without publishing a
+                conflicting host UDP port — Traefik binds the public UDP entrypoint (e.g. <code>factorio-1</code>) and forwards
+                UDP traffic to internal container port <code>34197/udp</code>.
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -404,7 +421,7 @@ export function CreateServerView({ onCreated }) {
                     id="cs-traefik-domain"
                     type="text"
                     value={traefikDomain}
-                    onChange={(e) => setTraefikDomain(e.target.value)}
+                    onChange={(e) => handleTraefikFieldChange(setTraefikDomain, e.target.value)}
                     placeholder="example.com"
                     className="input-field"
                   />
@@ -415,7 +432,7 @@ export function CreateServerView({ onCreated }) {
                     id="cs-traefik-hostname"
                     type="text"
                     value={traefikHostname}
-                    onChange={(e) => setTraefikHostname(e.target.value)}
+                    onChange={(e) => handleTraefikFieldChange(setTraefikHostname, e.target.value)}
                     placeholder="world-a or world-a.example.com"
                     className="input-field"
                   />
@@ -426,7 +443,7 @@ export function CreateServerView({ onCreated }) {
                     id="cs-traefik-entrypoint"
                     type="text"
                     value={traefikEntrypoint}
-                    onChange={(e) => setTraefikEntrypoint(e.target.value)}
+                    onChange={(e) => handleTraefikFieldChange(setTraefikEntrypoint, e.target.value)}
                     placeholder="factorio-34197"
                     className="input-field"
                   />
@@ -437,7 +454,7 @@ export function CreateServerView({ onCreated }) {
                     id="cs-traefik-network"
                     type="text"
                     value={traefikNetwork}
-                    onChange={(e) => setTraefikNetwork(e.target.value)}
+                    onChange={(e) => handleTraefikFieldChange(setTraefikNetwork, e.target.value)}
                     className="input-field"
                   />
                 </div>
@@ -447,7 +464,7 @@ export function CreateServerView({ onCreated }) {
                     id="cs-traefik-router"
                     type="text"
                     value={traefikRouter}
-                    onChange={(e) => setTraefikRouter(e.target.value)}
+                    onChange={(e) => handleTraefikFieldChange(setTraefikRouter, e.target.value)}
                     placeholder="factorio-world-a"
                     className="input-field"
                   />
@@ -458,7 +475,7 @@ export function CreateServerView({ onCreated }) {
                     id="cs-traefik-service"
                     type="text"
                     value={traefikService}
-                    onChange={(e) => setTraefikService(e.target.value)}
+                    onChange={(e) => handleTraefikFieldChange(setTraefikService, e.target.value)}
                     placeholder="factorio-world-a"
                     className="input-field"
                   />
@@ -473,7 +490,7 @@ export function CreateServerView({ onCreated }) {
                   id="cs-traefik-extra"
                   rows={3}
                   value={traefikExtra}
-                  onChange={(e) => setTraefikExtra(e.target.value)}
+                  onChange={(e) => handleTraefikFieldChange(setTraefikExtra, e.target.value, { isExtraJson: true })}
                   className="input-field font-mono text-xs"
                 />
               </div>
@@ -555,7 +572,12 @@ export function CreateServerView({ onCreated }) {
                 <div className="font-semibold text-slate-200">Container Plan</div>
                 <div className="grid gap-1.5 text-slate-300">
                   <div><span className="text-slate-400">Network:</span> {previewData.plan?.networkMode}</div>
-                  <div><span className="text-slate-400">Ports:</span> {(previewData.plan?.portsSummary || []).join(', ') || 'none'}</div>
+                  <div>
+                    <span className="text-slate-400">Ports:</span>{' '}
+                    {previewData.plan?.traefikEnabled
+                      ? `Routed via Traefik UDP (internal 34197/udp${(previewData.plan?.portsSummary || []).length > 0 ? `; host binds: ${previewData.plan.portsSummary.join(', ')}` : '; no host UDP port bound'})`
+                      : ((previewData.plan?.portsSummary || []).join(', ') || 'none')}
+                  </div>
                   <div><span className="text-slate-400">Environment:</span> <span className="font-mono">{(previewData.plan?.env || []).join(', ')}</span></div>
                   <div><span className="text-slate-400">DNS SRV example:</span> <code className="text-amber-300">{previewData.plan?.dnsSrvExample}</code></div>
                 </div>
@@ -594,7 +616,11 @@ export function CreateServerView({ onCreated }) {
       <ConfirmModal
         open={confirmOpen}
         title="Create Factorio server"
-        message={`Create new stopped Factorio server "${name.trim()}" on UDP port ${gamePort} using image ${image.trim()}?\n\nIf the image is not present locally, Docker will pull it automatically before creating the container.`}
+        message={
+          traefikEnabled
+            ? `Create new stopped Factorio server "${name.trim()}" attached to Traefik network "${traefikNetwork.trim() || 'traefik-public'}" (entrypoint: ${traefikEntrypoint.trim() || `factorio-${gamePort}`}, internal 34197/udp) using image ${image.trim()}?\n\nIf the image is not present locally, Docker will pull it automatically before creating the container.`
+            : `Create new stopped Factorio server "${name.trim()}" on UDP port ${gamePort} using image ${image.trim()}?\n\nIf the image is not present locally, Docker will pull it automatically before creating the container.`
+        }
         confirmLabel={creating ? 'Pulling & creating...' : 'Create server'}
         busy={creating}
         onCancel={() => setConfirmOpen(false)}

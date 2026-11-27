@@ -228,12 +228,14 @@ test('server creation validation, RCON loopback enforcement, and Traefik UDP lab
     routerName: spec.traefik.routerName,
     serviceName: spec.traefik.serviceName,
     udpEntrypoint: spec.traefik.udpEntrypoint,
+    network: spec.traefik.network,
     internalPort: 34197,
     publicPort: spec.gamePort,
     hostname: spec.traefik.hostname,
     domain: spec.traefik.domain,
   });
   assert.equal(labels['traefik.enable'], 'true');
+  assert.equal(labels['traefik.docker.network'], 'traefik-public');
   assert.equal(labels['traefik.udp.routers.factorio-world-a.entrypoints'], 'factorio-34198');
   assert.equal(labels['traefik.udp.routers.factorio-world-a.service'], 'factorio-world-a');
   assert.equal(labels['traefik.udp.services.factorio-world-a.loadbalancer.server.port'], '34197');
@@ -241,6 +243,8 @@ test('server creation validation, RCON loopback enforcement, and Traefik UDP lab
 
   const plan = buildServerContainerPlan(spec, { template, hostRoot: '/srv/factorio', uid: 1000, gid: 1000 });
   assert.equal(plan.networkMode, 'traefik-public');
+  assert.equal(plan.portBindings['34197/udp'], undefined);
+  assert.deepEqual(plan.exposedPorts['34197/udp'], {});
   assert.deepEqual(plan.portBindings['27015/tcp'], [{ HostIp: '127.0.0.1', HostPort: '27016' }]);
   const yaml = renderFactorioCompose(plan);
   assert.match(yaml, /restart: "no"/);
@@ -248,8 +252,24 @@ test('server creation validation, RCON loopback enforcement, and Traefik UDP lab
   assert.match(yaml, /PUID: "1000"/);
   assert.match(yaml, /PGID: "1000"/);
   assert.match(yaml, /127\.0\.0\.1:27016:27015\/tcp/);
+  assert.doesNotMatch(yaml, /34198:34197\/udp/);
+  assert.match(yaml, /expose:\n\s+- "34197\/udp"/);
+  assert.match(yaml, /traefik\.docker\.network/);
   assert.match(yaml, /traefik\.udp\.routers\.factorio-world-a\.entrypoints/);
   assert.match(yaml, /traefik-public:/);
+
+  const noRconTraefikSpec = validateCreateServerRequest({
+    name: 'world-b',
+    gamePort: 34199,
+    rconEnabled: false,
+    traefikEnabled: true,
+    traefik: { udpEntrypoint: 'factorio-2', network: 'traefik-public' },
+  });
+  const noRconPlan = buildServerContainerPlan(noRconTraefikSpec, { template, hostRoot: '/srv/factorio', uid: 1000, gid: 1000 });
+  assert.deepEqual(noRconPlan.portBindings, {});
+  const noRconYaml = renderFactorioCompose(noRconPlan);
+  assert.doesNotMatch(noRconYaml, /^\s*ports:/m);
+  assert.match(noRconYaml, /expose:\n\s+- "34197\/udp"/);
 });
 
 test('mountable Traefik template and persistent server-templates.json defaults survive restart with mode 0600', async () => {
@@ -398,7 +418,22 @@ test('POST /api/servers/create creates 0700 dirs, stopped container, auto-adopts
   const passwordHash = hashPassword('super-secret-pass');
   const readMountInfo = async () => `10 1 8:1 / ${view} rw - ext4 /dev/sda1 rw\n`;
 
-  const fakeDocker = createFakeDocker({ selfId, hostRoot: view, view });
+  const traefikProxyContainer = {
+    Id: '1'.repeat(64),
+    Name: '/traefik',
+    Image: 'sha256:3333333333333333333333333333333333333333333333333333333333333333',
+    Config: { Image: 'traefik:latest', Labels: { 'traefik.enable': 'false' }, Env: [], Cmd: null },
+    State: { Status: 'running', Running: true, ExitCode: 0, StartedAt: '2026-01-01T00:00:00Z', FinishedAt: '0001-01-01T00:00:00Z' },
+    HostConfig: {
+      NetworkMode: 'traefik-public',
+      RestartPolicy: { Name: 'unless-stopped', MaximumRetryCount: 0 },
+      PortBindings: { '34198/udp': [{ HostIp: '0.0.0.0', HostPort: '34198' }] },
+    },
+    NetworkSettings: { Ports: { '34198/udp': [{ HostIp: '0.0.0.0', HostPort: '34198' }] } },
+    Mounts: [],
+  };
+
+  const fakeDocker = createFakeDocker({ selfId, hostRoot: view, view, initialContainers: [traefikProxyContainer] });
   let app;
   try {
     await listenServer(fakeDocker.server, socketPath);
@@ -442,7 +477,8 @@ test('POST /api/servers/create creates 0700 dirs, stopped container, auto-adopts
     });
     assert.equal(noCsrf.status, 403);
 
-    // Valid authenticated creation succeeds, creates 0700 dirs, stopped container, Traefik labels, and auto-adopts.
+    // Valid authenticated creation succeeds even when Traefik already binds host 34198/udp,
+    // creates 0700 dirs, stopped container, Traefik labels, and auto-adopts.
     const created = await requestHttp(port, {
       method: 'POST',
       path: '/api/servers/create',
@@ -450,7 +486,7 @@ test('POST /api/servers/create creates 0700 dirs, stopped container, auto-adopts
       body: {
         name: 'alpha',
         image: 'factoriotools/factorio:2.1.24',
-        gamePort: 34197,
+        gamePort: 34198,
         rconEnabled: true,
         rconPort: 27015,
         saveMode: 'fixed',
@@ -458,7 +494,7 @@ test('POST /api/servers/create creates 0700 dirs, stopped container, auto-adopts
         traefikEnabled: true,
         traefik: {
           domain: 'example.com',
-          udpEntrypoint: 'factorio-34197',
+          udpEntrypoint: 'factorio-1',
           network: 'traefik-public',
         },
         autoAdopt: true,
@@ -495,27 +531,53 @@ test('POST /api/servers/create creates 0700 dirs, stopped container, auto-adopts
     assert.equal(dockerReq.body.User, undefined);
     assert.ok(dockerReq.body.Env.some((e) => /^PUID=[1-9]\d*$/.test(e)));
     assert.ok(dockerReq.body.Env.some((e) => /^PGID=\d+$/.test(e)));
-    assert.deepEqual(dockerReq.body.HostConfig.PortBindings['34197/udp'], [{ HostIp: '0.0.0.0', HostPort: '34197' }]);
+    assert.equal(dockerReq.body.HostConfig.PortBindings['34197/udp'], undefined);
+    assert.deepEqual(dockerReq.body.ExposedPorts['34197/udp'], {});
     assert.deepEqual(dockerReq.body.HostConfig.PortBindings['27015/tcp'], [{ HostIp: '127.0.0.1', HostPort: '27015' }]);
     assert.equal(dockerReq.body.HostConfig.NetworkMode, 'traefik-public');
     assert.equal(dockerReq.body.Labels['traefik.enable'], 'true');
-    assert.equal(dockerReq.body.Labels['traefik.udp.routers.factorio-alpha.entrypoints'], 'factorio-34197');
-    assert.equal(dockerReq.body.Labels['factorio-docker-manager.advertised-endpoint'], 'alpha.example.com:34197');
+    assert.equal(dockerReq.body.Labels['traefik.docker.network'], 'traefik-public');
+    assert.equal(dockerReq.body.Labels['traefik.udp.routers.factorio-alpha.entrypoints'], 'factorio-1');
+    assert.equal(dockerReq.body.Labels['factorio-docker-manager.advertised-endpoint'], 'alpha.example.com:34198');
 
-    // Duplicate name / existing directory / port conflict is rejected (409).
+    // Duplicate name / existing directory is rejected (409).
     const dup = await requestHttp(port, {
       method: 'POST',
       path: '/api/servers/create',
       headers: { 'Content-Type': 'application/json', Cookie: cookie, 'X-CSRF-Token': csrfToken },
-      body: { name: 'alpha', gamePort: 34198 },
+      body: { name: 'alpha', gamePort: 34199 },
     });
     assert.equal(dup.status, 409);
+
+    // Duplicate Traefik UDP entrypoint is rejected (409).
+    const traefikDup = await requestHttp(port, {
+      method: 'POST',
+      path: '/api/servers/create',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, 'X-CSRF-Token': csrfToken },
+      body: {
+        name: 'alpha-dup',
+        gamePort: 34199,
+        traefikEnabled: true,
+        traefik: { udpEntrypoint: 'factorio-1', network: 'traefik-public' },
+      },
+    });
+    assert.equal(traefikDup.status, 409);
+    assert.match(traefikDup.json.error, /Traefik UDP entrypoint "factorio-1"/);
+
+    // Direct (non-Traefik) server creation binds host UDP port and rejects duplicates (409).
+    const directCreated = await requestHttp(port, {
+      method: 'POST',
+      path: '/api/servers/create',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, 'X-CSRF-Token': csrfToken },
+      body: { name: 'beta', gamePort: 34199, traefikEnabled: false },
+    });
+    assert.equal(directCreated.status, 201);
 
     const portDup = await requestHttp(port, {
       method: 'POST',
       path: '/api/servers/create',
       headers: { 'Content-Type': 'application/json', Cookie: cookie, 'X-CSRF-Token': csrfToken },
-      body: { name: 'beta', gamePort: 34197 },
+      body: { name: 'beta-dup', gamePort: 34199, traefikEnabled: false },
     });
     assert.equal(portDup.status, 409);
 

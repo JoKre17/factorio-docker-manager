@@ -368,6 +368,7 @@ export function renderTraefikLabels(template, vars, extraLabels = {}) {
     ROUTER_NAME: vars.routerName ?? '',
     SERVICE_NAME: vars.serviceName ?? '',
     UDP_ENTRYPOINT: vars.udpEntrypoint ?? '',
+    TRAEFIK_NETWORK: vars.network || template.defaults?.network || 'traefik-public',
     INTERNAL_PORT: String(vars.internalPort ?? 34197),
     PUBLIC_PORT: String(vars.publicPort ?? 34197),
     HOSTNAME: vars.hostname ?? '',
@@ -562,12 +563,22 @@ export function buildServerContainerPlan(spec, { template, hostRoot = null, uid 
 
   const isHost = effectiveNetwork === 'host';
   const exposedPorts = isHost ? {} : { '34197/udp': {} };
-  const portBindings = isHost ? {} : {
-    '34197/udp': [{ HostIp: '0.0.0.0', HostPort: String(spec.gamePort) }],
-  };
-  const portsSummary = isHost
-    ? [`host:0.0.0.0:${spec.gamePort}/udp`]
-    : [`0.0.0.0:${spec.gamePort}:34197/udp`];
+  let portBindings = {};
+  let portsSummary = [];
+
+  if (spec.traefikEnabled) {
+    // When routed via Traefik UDP, Traefik binds the public host UDP port and
+    // forwards over the shared Docker network to container port 34197/udp.
+    portBindings = {};
+    portsSummary = [];
+  } else {
+    portBindings = isHost ? {} : {
+      '34197/udp': [{ HostIp: '0.0.0.0', HostPort: String(spec.gamePort) }],
+    };
+    portsSummary = isHost
+      ? [`host:0.0.0.0:${spec.gamePort}/udp`]
+      : [`0.0.0.0:${spec.gamePort}:34197/udp`];
+  }
 
   if (spec.rconEnabled && spec.rconPort !== null) {
     if (!isHost) {
@@ -605,6 +616,7 @@ export function buildServerContainerPlan(spec, { template, hostRoot = null, uid 
       routerName: spec.traefik.routerName,
       serviceName: spec.traefik.serviceName,
       udpEntrypoint: spec.traefik.udpEntrypoint,
+      network: effectiveNetwork,
       internalPort: template?.defaults?.internalPort ?? 34197,
       publicPort: spec.gamePort,
       hostname: spec.traefik.hostname,
@@ -664,9 +676,15 @@ export function renderFactorioCompose(plan) {
   if (plan.networkMode === 'host') {
     lines.push('    network_mode: "host"');
   } else {
-    lines.push('    ports:');
-    for (const entry of plan.portsSummary) {
-      lines.push(`      - ${yamlQuote(entry)}`);
+    if (plan.portsSummary.length > 0) {
+      lines.push('    ports:');
+      for (const entry of plan.portsSummary) {
+        lines.push(`      - ${yamlQuote(entry)}`);
+      }
+    }
+    if (plan.traefikEnabled) {
+      lines.push('    expose:');
+      lines.push('      - "34197/udp"');
     }
   }
 
@@ -702,6 +720,33 @@ export function renderFactorioCompose(plan) {
 function pathsOverlap(a, b) {
   if (!a || !b) return false;
   return a === b || a.startsWith(`${b === '/' ? '' : b}/`) || b.startsWith(`${a === '/' ? '' : a}/`);
+}
+
+function extractTraefikUdpIdentifiers(labels) {
+  const entrypoints = new Set();
+  const routers = new Set();
+  const services = new Set();
+  if (!labels || typeof labels !== 'object') {
+    return { entrypoints, routers, services };
+  }
+  for (const [key, rawVal] of Object.entries(labels)) {
+    const routerMatch = /^traefik\.udp\.routers\.([^.]+)\.(.+)$/.exec(key);
+    if (routerMatch) {
+      routers.add(routerMatch[1]);
+      if (routerMatch[2] === 'entrypoints' && typeof rawVal === 'string') {
+        for (const ep of rawVal.split(',')) {
+          const trimmed = ep.trim();
+          if (trimmed) entrypoints.add(trimmed);
+        }
+      }
+      continue;
+    }
+    const serviceMatch = /^traefik\.udp\.services\.([^.]+)\./.exec(key);
+    if (serviceMatch) {
+      services.add(serviceMatch[1]);
+    }
+  }
+  return { entrypoints, routers, services };
 }
 
 export async function checkServerCreationConflicts(plan, {
@@ -765,6 +810,38 @@ export async function checkServerCreationConflicts(plan, {
   const portConflicts = detectPortConflicts(syntheticProfile, containers, networkProfiles);
   for (const conflict of portConflicts) {
     conflicts.push(conflict.message);
+  }
+
+  if (plan.traefikEnabled) {
+    const mine = extractTraefikUdpIdentifiers(plan.labels);
+    for (const container of containers) {
+      if (!container || typeof container.Id !== 'string') continue;
+      if (selfId && container.Id === selfId) continue;
+      if (container.Labels?.['factorio-docker-manager.role'] === 'worldgen') continue;
+      if (container.Labels?.['traefik.enable'] !== 'true') continue;
+
+      const theirs = extractTraefikUdpIdentifiers(container.Labels);
+      const shortId = container.Id.slice(0, 12);
+      const otherName = (Array.isArray(container.Names) && container.Names[0]
+        ? String(container.Names[0]).replace(/^\//, '')
+        : '') || shortId;
+
+      for (const ep of mine.entrypoints) {
+        if (theirs.entrypoints.has(ep)) {
+          conflicts.push(`Traefik UDP entrypoint "${ep}" is already used by container "${otherName}" (${shortId}).`);
+        }
+      }
+      for (const router of mine.routers) {
+        if (theirs.routers.has(router)) {
+          conflicts.push(`Traefik UDP router name "${router}" is already used by container "${otherName}" (${shortId}).`);
+        }
+      }
+      for (const service of mine.services) {
+        if (theirs.services.has(service)) {
+          conflicts.push(`Traefik UDP service name "${service}" is already used by container "${otherName}" (${shortId}).`);
+        }
+      }
+    }
   }
 
   return conflicts;

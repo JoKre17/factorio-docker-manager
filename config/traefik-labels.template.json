@@ -13,6 +13,7 @@
   },
   "labels": {
     "traefik.enable": "true",
+    "traefik.docker.network": "{{TRAEFIK_NETWORK}}",
     "traefik.udp.routers.{{ROUTER_NAME}}.entrypoints": "{{UDP_ENTRYPOINT}}",
     "traefik.udp.routers.{{ROUTER_NAME}}.service": "{{SERVICE_NAME}}",
     "traefik.udp.services.{{SERVICE_NAME}}.loadbalancer.server.port": "{{INTERNAL_PORT}}"
