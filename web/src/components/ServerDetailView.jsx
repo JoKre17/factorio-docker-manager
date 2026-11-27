@@ -34,6 +34,7 @@ const TABS = [
 
 export function ServerDetailView({
   server,
+  loading = false,
   activeTab,
   onTabChange,
   onBack,
@@ -43,6 +44,13 @@ export function ServerDetailView({
   actions,
 }) {
   if (!server) {
+    if (loading) {
+      return (
+        <div className="card p-8 text-center text-sm text-slate-400">
+          Loading server details...
+        </div>
+      );
+    }
     return (
       <div className="card p-8 text-center">
         <p className="text-sm text-slate-300">Server not found in the current inventory.</p>

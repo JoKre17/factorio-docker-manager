@@ -33,9 +33,31 @@ test('serves the dashboard and health endpoint without exposing management opera
   const health = await fetch(`${base}/healthz`);
   assert.deepEqual(await health.json(), { status: 'ok' });
   assert.equal((await fetch(`${base}/servers`, { method: 'POST' })).status, 405);
+  assert.equal((await fetch(`${base}/mods`, { method: 'POST' })).status, 405);
   assert.equal((await fetch(`${base}/api/servers/${'a'.repeat(64)}/adopt`)).headers.get('allow'), 'POST');
   assert.equal((await fetch(`${base}/api/servers`, { method: 'POST' })).headers.get('allow'), 'GET');
   assert.equal((await fetch(`${base}/servers`)).status, 404);
+  assert.equal((await fetch(`${base}/unknown`)).status, 404);
+  assert.equal((await fetch(`${base}/servers/not-a-hex-id`)).status, 404);
+  assert.equal((await fetch(`${base}/servers/${'a'.repeat(64)}/badtab`)).status, 404);
+
+  for (const spaPath of [
+    '/create',
+    '/templates',
+    '/mods',
+    '/audit',
+    `/servers/${'a'.repeat(64)}`,
+    `/servers/${'a'.repeat(64)}/mods`,
+    `/servers/${'a'.repeat(64)}/updates`,
+  ]) {
+    const spaRes = await fetch(`${base}${spaPath}`);
+    assert.equal(spaRes.status, 200, spaPath);
+    assert.match(spaRes.headers.get('content-type') || '', /^text\/html/);
+    const spaCsp = spaRes.headers.get('content-security-policy') || '';
+    assert.match(spaCsp, /script-src 'self'/);
+    assert.doesNotMatch(spaCsp, /script-src[^;]*'unsafe-inline'/);
+    assert.match(await spaRes.text(), /Factorio Docker Manager/);
+  }
 });
 
 test('serves SPA /assets/* with allowlisted MIME types and blocks path traversal and symlinks', async (t) => {

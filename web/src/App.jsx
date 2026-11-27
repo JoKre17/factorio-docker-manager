@@ -23,6 +23,7 @@ import { ServerDetailView } from './components/ServerDetailView.jsx';
 import { ServersOverview } from './components/ServersOverview.jsx';
 import { ToastProvider, useToast } from './components/Toast.jsx';
 import { ACTION_LABELS } from './utils/format.js';
+import { buildRoutePath, parseRoute } from './utils/router.js';
 
 function ManagerApp() {
   const { pushToast } = useToast();
@@ -35,10 +36,42 @@ function ManagerApp() {
     notice: '',
   });
 
-  const [nav, setNav] = useState('servers'); // 'servers' | 'create' | 'templates' | 'audit' | 'detail'
-  const [selectedServerId, setSelectedServerId] = useState(null);
-  const [detailTab, setDetailTab] = useState('overview');
+  const [route, setRoute] = useState(() => parseRoute(typeof window !== 'undefined' ? window.location.pathname : '/'));
+  const routeRef = useRef(route);
+  routeRef.current = route;
+  const { nav, selectedServerId, detailTab } = route;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const navigate = useCallback((next, { replace = false } = {}) => {
+    const resolved = typeof next === 'function' ? next(routeRef.current) : next;
+    const normalized = parseRoute(buildRoutePath(resolved));
+    routeRef.current = normalized;
+    setRoute(normalized);
+    if (typeof window !== 'undefined' && window.history) {
+      const targetPath = buildRoutePath(normalized);
+      if (window.location.pathname !== targetPath) {
+        const method = replace ? 'replaceState' : 'pushState';
+        window.history[method](normalized, '', targetPath);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const initial = parseRoute(window.location.pathname);
+    const canonical = buildRoutePath(initial);
+    if (window.history && window.location.pathname !== canonical) {
+      window.history.replaceState(initial, '', canonical);
+    }
+    const handlePopState = () => {
+      const next = parseRoute(window.location.pathname);
+      routeRef.current = next;
+      setRoute(next);
+      setMobileMenuOpen(false);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   const [servers, setServers] = useState([]);
   const [serversLoading, setServersLoading] = useState(false);
@@ -59,11 +92,14 @@ function ManagerApp() {
       const data = await apiJson('/api/servers');
       const nextServers = data.servers || [];
       setServers(nextServers);
-      setSelectedServerId((prevId) => {
-        if (!prevId || nextServers.some((s) => s.id === prevId)) return prevId;
-        const migrated = nextServers.find((s) => s.operation?.previousServerIds?.includes(prevId));
-        return migrated ? migrated.id : prevId;
-      });
+      const currentRoute = routeRef.current;
+      if (currentRoute.nav === 'detail' && currentRoute.selectedServerId
+        && !nextServers.some((s) => s.id === currentRoute.selectedServerId)) {
+        const migrated = nextServers.find((s) => s.operation?.previousServerIds?.includes(currentRoute.selectedServerId));
+        if (migrated) {
+          navigate({ ...currentRoute, selectedServerId: migrated.id }, { replace: true });
+        }
+      }
       setServersError('');
       lastLoadRef.current = Date.now();
       setLastUpdated(lastLoadRef.current);
@@ -75,7 +111,7 @@ function ManagerApp() {
       loadingRef.current = false;
       setServersLoading(false);
     }
-  }, []);
+  }, [navigate]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -141,8 +177,7 @@ function ManagerApp() {
     }
     setCsrfToken(null);
     setServers([]);
-    setSelectedServerId(null);
-    setNav('servers');
+    navigate({ nav: 'servers', selectedServerId: null, detailTab: 'overview' }, { replace: true });
     setAuthState((prev) => ({
       ...prev,
       authenticated: false,
@@ -392,8 +427,7 @@ function ManagerApp() {
             const data = await apiJson(`/api/servers/${server.id}/registration`, { method: 'DELETE' });
             pushToast(`Unregistered ${data.removed.name}.`, { tone: 'success' });
             if (selectedServerId === server.id && missing) {
-              setSelectedServerId(null);
-              setNav('servers');
+              navigate({ nav: 'servers', selectedServerId: null, detailTab: 'overview' }, { replace: true });
             }
             await loadServers({ silent: true });
           } catch (err) {
@@ -421,8 +455,7 @@ function ManagerApp() {
               { tone: 'success' },
             );
             if (selectedServerId === server.id) {
-              setSelectedServerId(null);
-              setNav('servers');
+              navigate({ nav: 'servers', selectedServerId: null, detailTab: 'overview' }, { replace: true });
             }
             await loadServers({ silent: true });
           } catch (err) {
@@ -433,7 +466,7 @@ function ManagerApp() {
         },
       });
     },
-  }), [loadServers, pushToast, runOperation, selectedServerId]);
+  }), [loadServers, navigate, pushToast, runOperation, selectedServerId]);
 
   if (!authState.checked) {
     return (
@@ -466,15 +499,16 @@ function ManagerApp() {
   ];
 
   function selectNav(id) {
-    setNav(id);
-    if (id !== 'detail') setSelectedServerId(null);
+    navigate({
+      nav: id,
+      selectedServerId: id === 'detail' ? selectedServerId : null,
+      detailTab: id === 'detail' ? detailTab : 'overview',
+    });
     setMobileMenuOpen(false);
   }
 
   function openServerDetail(id) {
-    setSelectedServerId(id);
-    setDetailTab('overview');
-    setNav('detail');
+    navigate({ nav: 'detail', selectedServerId: id, detailTab: 'overview' });
     setMobileMenuOpen(false);
   }
 
@@ -602,11 +636,12 @@ function ManagerApp() {
           {nav === 'detail' && (
             <ServerDetailView
               server={selectedServer}
+              loading={serversLoading || lastUpdated === null}
               activeTab={detailTab}
-              onTabChange={setDetailTab}
+              onTabChange={(tab) => navigate((prev) => ({ ...prev, detailTab: tab }))}
               onBack={() => selectNav('servers')}
               onRefresh={() => loadServers()}
-              onServerIdChanged={(newId) => setSelectedServerId(newId)}
+              onServerIdChanged={(newId) => navigate((prev) => ({ ...prev, selectedServerId: newId }), { replace: true })}
               busyAction={busyAction}
               actions={actions}
             />

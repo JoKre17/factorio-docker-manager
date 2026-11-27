@@ -593,6 +593,23 @@ test('SPA helpers evaluate acknowledgements, retained rollbacks, formatting, and
   assert.equal(form.max_players, 12);
   assert.equal(form.publicVisible, false);
   assert.equal(form.lanVisible, true);
+
+  const router = await import('../web/src/utils/router.js');
+  const sid = 'A'.repeat(64);
+  const sidLower = sid.toLowerCase();
+  assert.deepEqual(router.parseRoute('/'), { nav: 'servers', selectedServerId: null, detailTab: 'overview' });
+  assert.deepEqual(router.parseRoute('/mods/'), { nav: 'mods', selectedServerId: null, detailTab: 'overview' });
+  assert.deepEqual(router.parseRoute('/templates'), { nav: 'templates', selectedServerId: null, detailTab: 'overview' });
+  assert.deepEqual(router.parseRoute(`/servers/${sid}`), { nav: 'detail', selectedServerId: sidLower, detailTab: 'overview' });
+  assert.deepEqual(router.parseRoute(`/servers/${sid}/mods/`), { nav: 'detail', selectedServerId: sidLower, detailTab: 'mods' });
+  assert.deepEqual(router.parseRoute(`/servers/${sid}/badtab`), { nav: 'detail', selectedServerId: sidLower, detailTab: 'overview' });
+  assert.deepEqual(router.parseRoute('/unknown/route'), { nav: 'servers', selectedServerId: null, detailTab: 'overview' });
+
+  assert.equal(router.buildRoutePath({ nav: 'servers' }), '/');
+  assert.equal(router.buildRoutePath({ nav: 'create' }), '/create');
+  assert.equal(router.buildRoutePath({ nav: 'detail', selectedServerId: sid, detailTab: 'overview' }), `/servers/${sidLower}`);
+  assert.equal(router.buildRoutePath({ nav: 'detail', selectedServerId: sid, detailTab: 'backups' }), `/servers/${sidLower}/backups`);
+  assert.equal(router.buildRoutePath({ nav: 'detail', selectedServerId: 'invalid', detailTab: 'mods' }), '/');
 });
 
 // ---- Offline backups ----

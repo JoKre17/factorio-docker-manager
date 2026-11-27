@@ -62,6 +62,11 @@ import { WorldGenError, worldGenLimits } from './worldgen.js';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const WEB_DIST_DIR = join(REPO_ROOT, 'web', 'dist');
 const PUBLIC_DIR = join(REPO_ROOT, 'public');
+const SPA_ROUTE_RE = /^(?:\/|\/(?:create|templates|mods|audit)\/?|\/servers\/[a-f0-9]{64}(?:\/(?:overview|saves|configuration|backups|mods|updates))?\/?)$/;
+
+function isSpaRoute(pathname) {
+  return SPA_ROUTE_RE.test(pathname);
+}
 
 const ASSET_MIME_TYPES = Object.freeze({
   '.js': 'application/javascript; charset=utf-8',
@@ -608,7 +613,7 @@ export function createApp({
     const queryIndex = rawUrl.indexOf('?');
     const pathname = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
     const isApi = pathname.startsWith('/api/');
-    const isHtml = pathname === '/' && request.method === 'GET';
+    const isHtml = isSpaRoute(pathname) && request.method === 'GET';
     const baseHeaders = securityHeaders({ isApi, isHtml });
     const originalWriteHead = response.writeHead.bind(response);
     response.writeHead = (statusCode, statusMessage, headersArg) => {
@@ -2842,7 +2847,7 @@ export function createApp({
       return;
     }
 
-    if (pathname === '/') {
+    if (isSpaRoute(pathname)) {
       try {
         const html = await readFile(join(resolvedStaticDir, 'index.html'));
         response.writeHead(200, {
