@@ -12,6 +12,7 @@ import {
   inspectSaveFolderConfiguration,
   inspectUpstreamRestoreProfile,
   readContainerLogs,
+  readDockerHostInfo,
   removeStoppedFactorioContainer,
 } from './docker.js';
 import {
@@ -199,8 +200,8 @@ function summarizeUpdateStatus(entry) {
   };
 }
 
-async function withRegistration(server, registration, containers, ownershipContext, operations, networkProfiles, updateStates = {}) {
-  const networking = buildServerNetworking(server, containers, networkProfiles);
+async function withRegistration(server, registration, containers, ownershipContext, operations, networkProfiles, updateStates = {}, dockerHost = null) {
+  const networking = buildServerNetworking(server, containers, networkProfiles, { dockerHost });
   if (!registration) {
     return { ...server, networking, adopted: false, registrationStatus: 'discovered' };
   }
@@ -227,12 +228,12 @@ async function withRegistration(server, registration, containers, ownershipConte
   };
 }
 
-async function mergeInventory(servers, registrations, containers, ownershipContext, operations, networkProfiles, updateStates = {}) {
+async function mergeInventory(servers, registrations, containers, ownershipContext, operations, networkProfiles, updateStates = {}, dockerHost = null) {
   const byId = new Map(registrations.map((registration) => [registration.id, registration]));
   const inventory = await Promise.all(servers.map((server) => {
     const registration = byId.get(server.id);
     byId.delete(server.id);
-    return withRegistration(server, registration, containers, ownershipContext, operations, networkProfiles, updateStates);
+    return withRegistration(server, registration, containers, ownershipContext, operations, networkProfiles, updateStates, dockerHost);
   }));
 
   for (const registration of byId.values()) {
@@ -359,21 +360,21 @@ export function createApp({
     return result;
   }
   async function evaluate(id) {
-    const [{ servers, containers, ownershipContext, networkProfiles }, stored] = await Promise.all([inventory(), registrations.list()]);
+    const [{ servers, containers, ownershipContext, networkProfiles, dockerHost }, stored] = await Promise.all([inventory(), registrations.list()]);
     const registration = stored.find((item) => item.id === id) ?? null;
     const found = servers.find((item) => item.id === id);
     if (!registration || !found) return { registration, server: null };
     const ownership = await ownershipFor(found, containers, ownershipContext);
-    const networking = buildServerNetworking(found, containers, networkProfiles);
+    const networking = buildServerNetworking(found, containers, networkProfiles, { dockerHost });
     const server = { ...found, mappingFingerprint: ownership.mappingFingerprint, networking };
     return { registration, server, ownership, ownershipContext, networking, drift: driftFor(server, registration) };
   }
   async function inspectUnregisteredServer(targetId) {
-    const { servers, containers, ownershipContext, networkProfiles } = await inventory();
+    const { servers, containers, ownershipContext, networkProfiles, dockerHost } = await inventory();
     const found = servers.find((item) => item.id === targetId);
     if (!found) return null;
     const ownership = await ownershipFor(found, containers, ownershipContext);
-    const networking = buildServerNetworking(found, containers, networkProfiles);
+    const networking = buildServerNetworking(found, containers, networkProfiles, { dockerHost });
     return { ...found, mappingFingerprint: ownership.mappingFingerprint, networking };
   }
   async function checkRconPlayersForServer(id, evaluation) {
@@ -887,14 +888,16 @@ export function createApp({
       }
       if (request.method === 'GET') {
         try {
-          const [loaded, defaults] = await Promise.all([
+          const [loaded, defaults, dockerHost] = await Promise.all([
             loadTraefikTemplate(traefikTemplateFilePath),
             serverTemplates.getDefaults(),
+            readDockerHostInfo(dockerSocketPath),
           ]);
           json(response, 200, {
             templateSource: loaded.source,
             traefikTemplate: loaded.template,
             defaults,
+            dockerHost,
             dedicatedDataEnabled: Boolean(dataView),
           });
         } catch (error) {
@@ -1086,7 +1089,7 @@ export function createApp({
             const createdServer = afterInv.servers.find((item) => item.id === created.id);
             if (createdServer) {
               const ownership = await ownershipFor(createdServer, afterInv.containers, afterInv.ownershipContext);
-              const networking = buildServerNetworking(createdServer, afterInv.containers, afterInv.networkProfiles);
+              const networking = buildServerNetworking(createdServer, afterInv.containers, afterInv.networkProfiles, { dockerHost: afterInv.dockerHost });
               if (!ownership.conflicts.length && !networking.conflicts.length) {
                 registration = await registrations.adopt({
                   ...createdServer,
@@ -2797,7 +2800,7 @@ export function createApp({
         return;
       }
       try {
-        const { servers, containers, ownershipContext, networkProfiles } = await inventory();
+        const { servers, containers, ownershipContext, networkProfiles, dockerHost } = await inventory();
         const server = servers.find((candidate) => candidate.id === adoption[1]);
         if (!server) {
           throw new RegistrationError('The container is not a discovered Factorio candidate.', 404);
@@ -2806,7 +2809,7 @@ export function createApp({
         if (ownership.conflicts.length) {
           throw new RegistrationError(`Mount conflict: ${ownership.conflicts.join(' ')}`, 409);
         }
-        const networking = buildServerNetworking(server, containers, networkProfiles);
+        const networking = buildServerNetworking(server, containers, networkProfiles, { dockerHost });
         if (networking.conflicts.length) {
           throw new RegistrationError(`Port conflict: ${networking.conflicts.map((conflict) => conflict.message).join(' ')}`, 409);
         }
@@ -2832,14 +2835,14 @@ export function createApp({
         return;
       }
       try {
-        const [{ servers, containers, ownershipContext, networkProfiles }, stored] = await Promise.all([
+        const [{ servers, containers, ownershipContext, networkProfiles, dockerHost }, stored] = await Promise.all([
           inventory(), registrations.list(),
         ]);
         const server = servers.find((item) => item.id === review[1]);
         const registration = stored.find((item) => item.id === review[1]);
         if (!server || !registration) throw new RegistrationError('Registered container is missing.', 404);
         const ownership = await ownershipFor(server, containers, ownershipContext);
-        const networking = buildServerNetworking(server, containers, networkProfiles);
+        const networking = buildServerNetworking(server, containers, networkProfiles, { dockerHost });
         const current = { ...server, mappingFingerprint: ownership.mappingFingerprint, networking };
         if (ownership.conflicts.length || networking.conflicts.length || !driftFor(current, registration).length
           || reviewToken(current, registration, ownership) !== review[2]) {
@@ -2968,14 +2971,14 @@ export function createApp({
 
     if (pathname === '/api/servers') {
       try {
-        const [{ servers, containers, ownershipContext, networkProfiles }, adopted, operations, updateStates] = await Promise.all([
+        const [{ servers, containers, ownershipContext, networkProfiles, dockerHost }, adopted, operations, updateStates] = await Promise.all([
           inventory(),
           registrations.list(),
           lifecycle.records(),
           updatePolicies.listAll().catch(() => ({})),
         ]);
         json(response, 200, {
-          servers: await mergeInventory(servers, adopted, containers, ownershipContext, operations, networkProfiles, updateStates),
+          servers: await mergeInventory(servers, adopted, containers, ownershipContext, operations, networkProfiles, updateStates, dockerHost),
         });
       } catch (error) {
         console.error('Server inventory failed:', error.message);

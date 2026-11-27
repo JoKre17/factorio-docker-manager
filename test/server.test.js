@@ -169,6 +169,8 @@ test('discovers matching running and stopped containers without exposing configu
       isHostNetwork: false,
       gamePort: 34197,
       rconPort: 27015,
+      dockerHost: null,
+      localEndpoints: [],
       configured: [],
       published: [{
         role: 'game',

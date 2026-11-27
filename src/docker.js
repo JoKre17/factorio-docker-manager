@@ -1,7 +1,37 @@
 import { request } from 'node:http';
 import { createHash } from 'node:crypto';
-import { extractContainerNetworking } from './networking.js';
+import { isIP } from 'node:net';
+import { extractContainerNetworking, isLoopbackIp, isWildcardIp } from './networking.js';
 import { resolveRconTargetsFromDetails } from './rcon.js';
+
+export function extractDockerHostInfo(info, env = process.env) {
+  const isDaemonInfo = Boolean(info && typeof info === 'object' && !(typeof info.Name === 'string' && info.Name.trim().startsWith('/')));
+  const rawName = isDaemonInfo && typeof info.Name === 'string' ? info.Name.trim() : '';
+  const hostname = rawName && rawName.length <= 253 && !/[\u0000-\u001f\u007f\s/]/.test(rawName)
+    ? rawName
+    : null;
+  let ip = null;
+  const candidates = [isDaemonInfo ? info?.Swarm?.NodeAddr : null, env?.MANAGER_HOST_IP];
+  for (const rawCandidate of candidates) {
+    if (typeof rawCandidate !== 'string') continue;
+    const candidate = rawCandidate.trim();
+    if (!candidate) continue;
+    if (isIP(candidate) !== 0 && !isWildcardIp(candidate) && !isLoopbackIp(candidate)) {
+      ip = candidate;
+      break;
+    }
+  }
+  return { hostname, ip };
+}
+
+export async function readDockerHostInfo(socketPath) {
+  try {
+    const info = await dockerGet(socketPath, '/info');
+    return extractDockerHostInfo(info);
+  } catch {
+    return { hostname: null, ip: null };
+  }
+}
 
 const factorioImage = /^(?:(?:docker\.io|index\.docker\.io)\/)?factoriotools\/factorio(?::[^/]+|@sha256:[a-f0-9]{64})?$/i;
 const imageIdPattern = /^sha256:[a-f0-9]{64}$/;
@@ -117,11 +147,12 @@ export async function discoverInventory(socketPath, { selfId } = {}) {
       })),
     };
   }));
+  let info = null;
   let ownershipContext = null;
   if (selfId) {
     ownershipContext = { selfId, self: null, daemon: null, volumes: new Map() };
     try {
-      const info = await dockerGet(socketPath, '/info');
+      info = await dockerGet(socketPath, '/info');
       ownershipContext.daemon = { osType: info?.OSType, securityOptions: info?.SecurityOptions };
     } catch {
       // An unavailable daemon description makes ownership unverifiable.
@@ -169,7 +200,8 @@ export async function discoverInventory(socketPath, { selfId } = {}) {
       }
     }));
   }
-  return { servers, containers, ownershipContext, networkProfiles };
+  const dockerHost = extractDockerHostInfo(info);
+  return { servers, containers, ownershipContext, networkProfiles, dockerHost };
 }
 
 export async function discoverServers(socketPath) {

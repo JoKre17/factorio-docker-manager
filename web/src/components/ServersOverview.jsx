@@ -162,8 +162,27 @@ export function ServersOverview({
                     </span>
                     <span className="text-slate-600">·</span>
                     <span>
-                      Game UDP: <strong className="text-slate-100">{gameEp?.address || 'not published'}</strong>
+                      LAN:{' '}
+                      <strong className="font-mono text-emerald-300">
+                        {net?.localEndpoints?.length
+                          ? net.localEndpoints.map((ep) => ep.address).join(' / ')
+                          : (gameEp?.address || 'not published')}
+                      </strong>
                     </span>
+                    {net?.advertised?.endpoints?.[0] && (
+                      <>
+                        <span className="text-slate-600">·</span>
+                        <span>
+                          Public:{' '}
+                          <strong className="font-mono text-amber-300">
+                            {net.advertised.endpoints[0].address}
+                          </strong>
+                          {net.advertised.endpoints[0].hasPort === false && (
+                            <span className="ml-1 text-[10px] text-sky-300">(SRV)</span>
+                          )}
+                        </span>
+                      </>
+                    )}
                     <span className="text-slate-600">·</span>
                     <span className={net?.rcon?.exposed ? 'font-medium text-red-400' : 'text-emerald-400'}>
                       {net?.rcon?.exposed ? 'RCON exposed!' : 'RCON private'}

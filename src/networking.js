@@ -1,6 +1,9 @@
+import { isIP } from 'node:net';
+
 const DEFAULT_GAME_PORT = 34197;
 const DEFAULT_RCON_PORT = 27015;
 const ADVERTISED_LABEL = 'factorio-docker-manager.advertised-endpoint';
+const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
 
 function parsePort(value) {
   if (typeof value === 'number') {
@@ -88,10 +91,16 @@ function parseAdvertisedLabel(labels) {
   const raw = labels?.[ADVERTISED_LABEL];
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 255 || /[\s\0-\x1f\x7f]/.test(trimmed)) return null;
+  if (!trimmed || trimmed.length > 255 || /[\s\0-\x1f\x7f]/.test(trimmed) || trimmed.includes('/')) return null;
+
+  if (!trimmed.includes(':') && HOSTNAME_RE.test(trimmed)) {
+    return { address: trimmed, hasPort: false, usesSrv: true };
+  }
+
   const parsed = parseBindValue(trimmed);
   if (!parsed.host || parsed.port === null) return null;
-  return trimmed;
+  if (!HOSTNAME_RE.test(parsed.host) && isIP(parsed.host) === 0) return null;
+  return { address: trimmed, hasPort: true, usesSrv: false };
 }
 
 // Extracts only safe, non-secret networking fields from a Docker container inspect payload.
@@ -298,12 +307,14 @@ export function extractContainerNetworking(details, summary = null, { isFactorio
   sortEndpoints(configured);
   sortEndpoints(published);
 
-  const advertisedAddress = isFactorio ? parseAdvertisedLabel(details?.Config?.Labels ?? summary?.Labels) : null;
-  const advertised = advertisedAddress
+  const parsedAdvertised = isFactorio ? parseAdvertisedLabel(details?.Config?.Labels ?? summary?.Labels) : null;
+  const advertised = parsedAdvertised
     ? {
       status: 'declared',
       endpoints: [{
-        address: advertisedAddress,
+        address: parsedAdvertised.address,
+        hasPort: parsedAdvertised.hasPort,
+        usesSrv: parsedAdvertised.usesSrv,
         protocol: 'udp',
         role: 'game',
         source: `label:${ADVERTISED_LABEL}`,
@@ -561,7 +572,50 @@ export function buildHostnameAdvisory(profile) {
   };
 }
 
-export function buildServerNetworking(server, containers = [], networkProfiles = new Map()) {
+function buildLocalEndpoints(profile, dockerHost) {
+  const primaryGame = (profile.published ?? []).find((ep) => ep.role === 'game' && ep.protocol === 'udp' && ep.hostPort !== null)
+    ?? (profile.configured ?? []).find((ep) => ep.role === 'game' && ep.protocol === 'udp' && ep.hostPort !== null)
+    ?? null;
+  if (!primaryGame) return [];
+
+  const endpoints = [];
+  const seen = new Set();
+  const pushUnique = (entry) => {
+    if (!seen.has(entry.address)) {
+      seen.add(entry.address);
+      endpoints.push(entry);
+    }
+  };
+
+  if (primaryGame.rawHostIp && !isWildcardIp(primaryGame.rawHostIp) && !isLoopbackIp(primaryGame.rawHostIp)) {
+    pushUnique({
+      address: `${primaryGame.hostIp}:${primaryGame.hostPort}`,
+      kind: 'bound-ip',
+      label: 'Bound LAN IP',
+      hostPort: primaryGame.hostPort,
+    });
+  } else if (isWildcardIp(primaryGame.rawHostIp) || profile.isHostNetwork) {
+    if (dockerHost?.ip) {
+      pushUnique({
+        address: `${dockerHost.ip}:${primaryGame.hostPort}`,
+        kind: 'host-ip',
+        label: 'Host IP',
+        hostPort: primaryGame.hostPort,
+      });
+    }
+    if (dockerHost?.hostname) {
+      pushUnique({
+        address: `${dockerHost.hostname}:${primaryGame.hostPort}`,
+        kind: 'host-name',
+        label: 'Host Name',
+        hostPort: primaryGame.hostPort,
+      });
+    }
+  }
+  return endpoints;
+}
+
+export function buildServerNetworking(server, containers = [], networkProfiles = new Map(), { dockerHost = null } = {}) {
   const existing = networkProfiles instanceof Map ? networkProfiles.get(server.id) : null;
   const profile = existing ?? extractContainerNetworking({
     Id: server.id,
@@ -589,12 +643,17 @@ export function buildServerNetworking(server, containers = [], networkProfiles =
   }
 
   const sanitizeEndpoint = ({ rawHostIp, ...visible }) => visible;
+  const normalizedHost = (dockerHost && (dockerHost.hostname || dockerHost.ip))
+    ? { hostname: dockerHost.hostname ?? null, ip: dockerHost.ip ?? null }
+    : null;
 
   return {
     networkMode: profile.networkMode,
     isHostNetwork: profile.isHostNetwork,
     gamePort: profile.gamePort,
     rconPort: profile.rconPort,
+    dockerHost: normalizedHost,
+    localEndpoints: buildLocalEndpoints(profile, normalizedHost),
     configured: profile.configured.map(sanitizeEndpoint),
     published: profile.published.map(sanitizeEndpoint),
     advertised: profile.advertised,
@@ -619,6 +678,8 @@ export function missingServerNetworking(registration) {
     isHostNetwork: profile.isHostNetwork,
     gamePort: profile.gamePort,
     rconPort: profile.rconPort,
+    dockerHost: null,
+    localEndpoints: [],
     configured: profile.configured.map(sanitizeEndpoint),
     published: [],
     advertised: profile.advertised,

@@ -18,6 +18,9 @@ export function CreateServerView({ onCreated }) {
   const [generateNewSave, setGenerateNewSave] = useState(false);
   const [autoAdopt, setAutoAdopt] = useState(true);
   const [saveAsDefault, setSaveAsDefault] = useState(false);
+  const [dockerHost, setDockerHost] = useState(null);
+  const [publicMode, setPublicMode] = useState('none');
+  const [publicAddressInput, setPublicAddressInput] = useState('');
 
   const [traefikOpen, setTraefikOpen] = useState(false);
   const [traefikEnabled, setTraefikEnabled] = useState(false);
@@ -56,6 +59,7 @@ export function CreateServerView({ onCreated }) {
         if (!active) return;
         const d = data.defaults || {};
         setSavedDefaults(d);
+        setDockerHost(data.dockerHost || null);
         setImage(d.image || 'factoriotools/factorio:stable');
         setSaveMode(d.saveMode || 'fixed');
         setSaveName(d.saveName || 'world');
@@ -82,6 +86,15 @@ export function CreateServerView({ onCreated }) {
     };
   }, []);
 
+  const resolvedPublicEndpoint = (() => {
+    const raw = publicAddressInput.trim().toLowerCase();
+    if (publicMode === 'none' || !raw) return '';
+    if (publicMode === 'srv') return raw;
+    if (raw.includes(':')) return raw;
+    const effectivePort = String(gamePort || '34197').trim() || '34197';
+    return `${raw}:${effectivePort}`;
+  })();
+
   function buildPayload() {
     let extraLabels = {};
     const trimmed = traefikExtra.trim();
@@ -101,6 +114,7 @@ export function CreateServerView({ onCreated }) {
       traefikEnabled,
       autoAdopt,
       saveAsDefault,
+      ...(resolvedPublicEndpoint ? { publicEndpoint: resolvedPublicEndpoint } : {}),
       traefik: {
         domain: traefikDomain.trim(),
         hostname: traefikHostname.trim(),
@@ -373,6 +387,96 @@ export function CreateServerView({ onCreated }) {
           </label>
         </div>
 
+        {/* LAN Default & Optional Public Address */}
+        <div className="space-y-4 rounded-xl border border-[#2a3441] bg-[#0f1419]/60 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-200">Connection &amp; Public Address (optional)</h3>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Players on your local network can always connect using the Docker host&apos;s hostname or IP and exposed UDP port.
+                Public domains / DNS SRV records are purely optional.
+              </p>
+            </div>
+            {!traefikEnabled && (
+              <div className="rounded-lg border border-[#2a3441] bg-[#161c24] px-3 py-2 text-xs text-slate-300">
+                <div className="font-medium text-slate-400">Same-network (LAN) default</div>
+                <div className="mt-0.5 flex flex-wrap gap-2 font-mono text-emerald-300">
+                  {dockerHost?.hostname && <span>{dockerHost.hostname}:{gamePort || '34197'}</span>}
+                  {dockerHost?.ip && <span>{dockerHost.ip}:{gamePort || '34197'}</span>}
+                  {!dockerHost?.hostname && !dockerHost?.ip && <span>0.0.0.0:{gamePort || '34197'}/udp</span>}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="grid gap-2 sm:grid-cols-3 text-xs">
+            {[
+              { id: 'none', title: 'Local network only (default)', desc: 'Show Docker host hostname & LAN IP.' },
+              { id: 'srv', title: 'Public FQDN (DNS SRV)', desc: 'No port needed, e.g. factorio-1.example.com' },
+              { id: 'direct', title: 'Public Host:Port (no SRV)', desc: 'Includes port, e.g. example.com:34197' },
+            ].map((opt) => (
+              <label
+                key={opt.id}
+                className={`cursor-pointer rounded-lg border p-2.5 transition ${
+                  publicMode === opt.id
+                    ? 'border-amber-500/60 bg-amber-500/10 text-slate-100'
+                    : 'border-[#2a3441] bg-[#161c24]/60 text-slate-300 hover:border-[#3b495b]'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-medium">
+                  <input
+                    type="radio"
+                    name="cs-public-mode"
+                    value={opt.id}
+                    checked={publicMode === opt.id}
+                    onChange={() => setPublicMode(opt.id)}
+                    className="h-3.5 w-3.5 text-amber-500 focus:ring-amber-500"
+                  />
+                  <span>{opt.title}</span>
+                </div>
+                <div className="mt-1 pl-5 text-[11px] text-slate-400">{opt.desc}</div>
+              </label>
+            ))}
+          </div>
+
+          {publicMode !== 'none' && (
+            <div className="space-y-2.5">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="cs-public-endpoint" className="mb-1 block text-xs text-slate-400">
+                    {publicMode === 'srv'
+                      ? 'Public Server FQDN (DNS SRV, no port)'
+                      : 'Public Host or Host:Port (without SRV)'}
+                  </label>
+                  <input
+                    id="cs-public-endpoint"
+                    type="text"
+                    value={publicAddressInput}
+                    onChange={(e) => setPublicAddressInput(e.target.value)}
+                    placeholder={publicMode === 'srv' ? 'factorio-1.kriegelfam.dynv6.net' : `kriegelfam.dynv6.net:${gamePort || '34197'}`}
+                    className="input-field font-mono text-xs"
+                  />
+                </div>
+                <div className="rounded-lg border border-[#2a3441] bg-[#161c24] px-3 py-2 text-xs">
+                  <div className="text-slate-400">Saved public address label</div>
+                  <div className="mt-1 font-mono text-amber-300">
+                    {resolvedPublicEndpoint || '(enter a hostname above)'}
+                  </div>
+                </div>
+              </div>
+
+              {publicMode === 'srv' && resolvedPublicEndpoint && (
+                <div className="rounded-lg border border-[#2a3441] bg-[#161c24] px-3 py-2 text-xs text-slate-300">
+                  <span className="text-slate-400">DNS SRV record: </span>
+                  <code className="font-mono text-amber-300">
+                    _factorio._udp.{resolvedPublicEndpoint.split(':')[0]} 300 IN SRV 0 5 {gamePort || '34197'} &lt;target-host&gt;.
+                  </code>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* Collapsible Traefik UDP Labels */}
         <div className="rounded-xl border border-[#2a3441] bg-[#0f1419]/60">
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
@@ -382,7 +486,7 @@ export function CreateServerView({ onCreated }) {
               className="flex items-center gap-2 text-sm font-semibold text-slate-200 hover:text-amber-300"
             >
               {traefikOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-              <span>Traefik UDP Labels &amp; Hostname Metadata</span>
+              <span>Traefik UDP Labels (optional / advanced)</span>
             </button>
             <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-300">
               <input
@@ -402,16 +506,16 @@ export function CreateServerView({ onCreated }) {
             <div className="space-y-4 border-t border-[#2a3441] p-4">
               {!traefikEnabled && (
                 <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 p-3 text-xs text-sky-200">
-                  <strong>Traefik labels are currently disabled.</strong> Entering a value in any field below will
-                  automatically check <strong>Enable Traefik UDP labels</strong>, or you can toggle the checkbox above.
+                  <strong>Traefik labels are currently disabled</strong> (recommended when exposing UDP directly on this Docker host).
+                  Entering Traefik-specific values below (entrypoint, network, router, service, or extra labels) will automatically
+                  enable Traefik UDP labels.
                 </div>
               )}
 
               <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
                 <strong>Traefik UDP note:</strong> Factorio game traffic is raw UDP (not HTTP/TLS), so Traefik cannot route by DNS
-                hostname alone. When enabled, the container attaches to your Traefik Docker network without publishing a
-                conflicting host UDP port — Traefik binds the public UDP entrypoint (e.g. <code>factorio-1</code>) and forwards
-                UDP traffic to internal container port <code>34197/udp</code>.
+                hostname alone. Only enable this if Traefik proxies UDP into this container over a shared Docker network — otherwise
+                leave it unchecked for direct host UDP port publishing.
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -421,7 +525,7 @@ export function CreateServerView({ onCreated }) {
                     id="cs-traefik-domain"
                     type="text"
                     value={traefikDomain}
-                    onChange={(e) => handleTraefikFieldChange(setTraefikDomain, e.target.value)}
+                    onChange={(e) => setTraefikDomain(e.target.value)}
                     placeholder="example.com"
                     className="input-field"
                   />
@@ -432,7 +536,7 @@ export function CreateServerView({ onCreated }) {
                     id="cs-traefik-hostname"
                     type="text"
                     value={traefikHostname}
-                    onChange={(e) => handleTraefikFieldChange(setTraefikHostname, e.target.value)}
+                    onChange={(e) => setTraefikHostname(e.target.value)}
                     placeholder="world-a or world-a.example.com"
                     className="input-field"
                   />
@@ -572,6 +676,9 @@ export function CreateServerView({ onCreated }) {
                 <div className="font-semibold text-slate-200">Container Plan</div>
                 <div className="grid gap-1.5 text-slate-300">
                   <div><span className="text-slate-400">Network:</span> {previewData.plan?.networkMode}</div>
+                  {previewData.plan?.publicEndpoint && (
+                    <div><span className="text-slate-400">Public Address:</span> <code className="text-amber-300">{previewData.plan.publicEndpoint}</code></div>
+                  )}
                   <div>
                     <span className="text-slate-400">Ports:</span>{' '}
                     {previewData.plan?.traefikEnabled

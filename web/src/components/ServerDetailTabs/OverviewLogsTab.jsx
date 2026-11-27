@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   HardDrive,
   History,
   Network,
@@ -26,6 +28,15 @@ export function OverviewLogsTab({ server, busyAction, actions, wideMode = false 
   const [historyData, setHistoryData] = useState(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');
+  const [copiedAddr, setCopiedAddr] = useState('');
+
+  function copyAddress(value) {
+    if (!value) return;
+    navigator.clipboard?.writeText(value).then(() => {
+      setCopiedAddr(value);
+      setTimeout(() => setCopiedAddr((curr) => (curr === value ? '' : curr)), 2000);
+    }).catch(() => {});
+  }
 
   const loadLogs = useCallback(async () => {
     if (!server || server.registrationStatus === 'missing') return;
@@ -335,7 +346,71 @@ export function OverviewLogsTab({ server, busyAction, actions, wideMode = false 
             </span>
           </div>
 
-          <div className="grid gap-4 md:grid-cols-3 text-xs">
+          <div className="grid gap-4 md:grid-cols-2 text-xs">
+            <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-3">
+              <div className="mb-1.5 font-semibold text-slate-300">Connect Addresses (Local Network / LAN)</div>
+              {net?.localEndpoints?.length ? (
+                <ul className="space-y-1.5 text-slate-300">
+                  {net.localEndpoints.map((ep, idx) => (
+                    <li key={idx} className="flex flex-wrap items-center justify-between gap-2 rounded bg-[#161c24] px-2.5 py-1.5">
+                      <div className="flex items-center gap-2">
+                        <span className="rounded bg-[#0f1419] px-1.5 py-0.5 text-[10px] font-medium text-slate-400">{ep.label}</span>
+                        <span className="font-mono text-emerald-300">{ep.address}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyAddress(ep.address)}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-[#1e2631] hover:text-slate-100"
+                        title="Copy LAN address"
+                      >
+                        {copiedAddr === ep.address ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                        {copiedAddr === ep.address ? 'Copied' : 'Copy'}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-slate-400">
+                  {gameUdpEp ? `Host UDP port ${gameUdpEp.hostPort} (host LAN IP unavailable)` : 'No host UDP port configured'}
+                </p>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-3">
+              <div className="mb-1.5 font-semibold text-slate-300">Public Server Address</div>
+              {net?.advertised?.endpoints?.length ? (
+                <ul className="space-y-1.5 text-slate-300">
+                  {net.advertised.endpoints.map((ep, idx) => (
+                    <li key={idx} className="flex flex-wrap items-center justify-between gap-2 rounded bg-[#161c24] px-2.5 py-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-amber-300">{ep.address}</span>
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          ep.hasPort === false
+                            ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                            : 'bg-[#0f1419] text-slate-300 border border-[#2a3441]'
+                        }`}>
+                          {ep.hasPort === false ? 'DNS SRV (no port)' : 'Direct host:port'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyAddress(ep.address)}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-[#1e2631] hover:text-slate-100"
+                        title="Copy public address"
+                      >
+                        {copiedAddr === ep.address ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                        {copiedAddr === ep.address ? 'Copied' : 'Copy'}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-slate-400">Not configured (use LAN addresses above)</p>
+              )}
+            </div>
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2 text-xs">
             <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-3">
               <div className="mb-1.5 font-semibold text-slate-300">Configured Endpoints</div>
               <ul className="space-y-1 font-mono text-slate-400">
@@ -351,17 +426,6 @@ export function OverviewLogsTab({ server, busyAction, actions, wideMode = false 
                 {net?.published?.length
                   ? net.published.map((ep, idx) => <li key={idx}>{formatEndpoint(ep)}</li>)
                   : <li>{server.state === 'running' ? 'None' : `None (container ${server.state})`}</li>}
-              </ul>
-            </div>
-
-            <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-3">
-              <div className="mb-1.5 font-semibold text-slate-300">Advertised Endpoints</div>
-              <ul className="space-y-1 text-slate-400">
-                {net?.advertised?.endpoints?.length
-                  ? net.advertised.endpoints.map((ep, idx) => (
-                    <li key={idx} className="font-mono">{ep.address} (reachability unverified)</li>
-                  ))
-                  : <li>Unknown (external reachability not verified)</li>}
               </ul>
             </div>
           </div>
@@ -388,7 +452,7 @@ export function OverviewLogsTab({ server, busyAction, actions, wideMode = false 
               <div className="rounded-lg border border-[#2a3441] bg-[#0f1419] px-3 py-2 text-slate-300">
                 <span className="text-slate-400">DNS SRV hint: </span>
                 <code className="font-mono text-amber-300">
-                  _factorio._udp.&lt;hostname&gt; IN SRV 0 5 {gameUdpEp.hostPort} &lt;target-host&gt;.
+                  _factorio._udp.{net?.advertised?.endpoints?.[0]?.address?.split(':')[0] || '<hostname>'} IN SRV 0 5 {gameUdpEp.hostPort} &lt;target-host&gt;.
                 </code>
               </div>
             )}

@@ -527,6 +527,33 @@ export function validateCreateServerRequest(body, savedDefaults = defaultServerD
     throw new ServerCreationError('Traefik Docker network labels cannot be combined with host networkMode; use bridge or a custom Docker network (e.g. traefik-public).', 400);
   }
 
+  let publicEndpoint = null;
+  if (body.publicEndpoint !== undefined && body.publicEndpoint !== null && String(body.publicEndpoint).trim() !== '') {
+    const rawPublic = String(body.publicEndpoint).trim().toLowerCase();
+    assertNoControlChars(rawPublic, 'publicEndpoint');
+    if (rawPublic.includes('/') || /\s/.test(rawPublic)) {
+      throw new ServerCreationError('publicEndpoint must be a hostname/FQDN or hostname:port (without scheme or path).', 400);
+    }
+    const colonIdx = rawPublic.indexOf(':');
+    if (colonIdx === -1) {
+      if (rawPublic.length > 253 || !HOSTNAME_RE.test(rawPublic)) {
+        throw new ServerCreationError('publicEndpoint must be a valid DNS hostname/FQDN or host:port.', 400);
+      }
+      publicEndpoint = rawPublic;
+    } else {
+      if (rawPublic.indexOf(':', colonIdx + 1) !== -1) {
+        throw new ServerCreationError('publicEndpoint must be a valid DNS hostname/FQDN or host:port.', 400);
+      }
+      const hostPart = rawPublic.slice(0, colonIdx);
+      const portPart = rawPublic.slice(colonIdx + 1);
+      if (!hostPart || hostPart.length > 253 || !HOSTNAME_RE.test(hostPart)) {
+        throw new ServerCreationError('publicEndpoint hostname must be a valid DNS hostname.', 400);
+      }
+      const parsedPort = parsePort(portPart, 'publicEndpoint port');
+      publicEndpoint = `${hostPart}:${parsedPort}`;
+    }
+  }
+
   return {
     name,
     containerName,
@@ -541,6 +568,7 @@ export function validateCreateServerRequest(body, savedDefaults = defaultServerD
     traefikEnabled,
     autoAdopt,
     saveAsDefault,
+    publicEndpoint,
     traefik: {
       domain,
       hostname,
@@ -628,10 +656,16 @@ export function buildServerContainerPlan(spec, { template, hostRoot = null, uid 
     };
   }
 
+  if (spec.publicEndpoint) {
+    labels['factorio-docker-manager.advertised-endpoint'] = spec.publicEndpoint;
+  }
+
   const hostDir = hostRoot ? `${hostRoot}/${spec.name}` : `\${DEDICATED_DATA_DIR}/${spec.name}`;
   const userString = Number.isInteger(uid) && Number.isInteger(gid) ? `${uid}:${gid}` : '${MANAGER_UID:-1000}:${MANAGER_GID:-1000}';
-  const dnsSrvExample = spec.traefik.hostname
-    ? `_factorio._udp.${spec.traefik.hostname} 300 IN SRV 0 5 ${spec.gamePort} <target-host>.`
+  const publicHostOnly = spec.publicEndpoint ? spec.publicEndpoint.split(':')[0] : '';
+  const srvHost = publicHostOnly || spec.traefik.hostname;
+  const dnsSrvExample = srvHost
+    ? `_factorio._udp.${srvHost} 300 IN SRV 0 5 ${spec.gamePort} <target-host>.`
     : `_factorio._udp.${spec.name}.<your-domain> 300 IN SRV 0 5 ${spec.gamePort} <target-host>.`;
 
   return {
@@ -654,6 +688,7 @@ export function buildServerContainerPlan(spec, { template, hostRoot = null, uid 
     env,
     labels,
     traefikEnabled: spec.traefikEnabled,
+    publicEndpoint: spec.publicEndpoint ?? null,
     autoAdopt: spec.autoAdopt,
     dnsSrvExample,
     traefikNote: TRAEFIK_UDP_NOTE,

@@ -643,3 +643,74 @@ test('blocks adoption, drift review, start and restart on UDP/TCP port conflicts
   while ((await getA()).operation?.status === 'running') await new Promise((r) => setTimeout(r, 10));
   assert.equal((await getA()).state, 'running');
 });
+
+test('unit: advertised-endpoint accepts SRV FQDN and direct host:port, rejects invalid, and builds localEndpoints from dockerHost', () => {
+  const id = '2'.repeat(64);
+  const srvDetails = {
+    Id: id,
+    Name: '/factorio-1',
+    State: { Status: 'running', Running: true },
+    Config: {
+      Env: [],
+      Cmd: null,
+      Labels: {
+        'factorio-docker-manager.advertised-endpoint': 'factorio-1.kriegelfam.dynv6.net',
+      },
+    },
+    HostConfig: {
+      NetworkMode: 'bridge',
+      PortBindings: { '34197/udp': [{ HostIp: '0.0.0.0', HostPort: '34198' }] },
+    },
+    NetworkSettings: {
+      Ports: { '34197/udp': [{ HostIp: '0.0.0.0', HostPort: '34198' }] },
+    },
+  };
+  const srvNet = buildServerNetworking(
+    { id, name: 'factorio-1', state: 'running' },
+    [],
+    new Map([[id, extractContainerNetworking(srvDetails)]]),
+    { dockerHost: { hostname: 'josef-rp4', ip: '192.168.50.24' } },
+  );
+  assert.equal(srvNet.advertised.status, 'declared');
+  assert.equal(srvNet.advertised.endpoints[0].address, 'factorio-1.kriegelfam.dynv6.net');
+  assert.equal(srvNet.advertised.endpoints[0].hasPort, false);
+  assert.equal(srvNet.advertised.endpoints[0].usesSrv, true);
+  assert.deepEqual(
+    srvNet.localEndpoints.map((ep) => ep.address),
+    ['192.168.50.24:34198', 'josef-rp4:34198'],
+  );
+
+  const directDetails = {
+    ...srvDetails,
+    Config: {
+      ...srvDetails.Config,
+      Labels: { 'factorio-docker-manager.advertised-endpoint': 'kriegelfam.dynv6.net:34197' },
+    },
+    HostConfig: {
+      NetworkMode: 'bridge',
+      PortBindings: { '34197/udp': [{ HostIp: '192.168.50.24', HostPort: '34197' }] },
+    },
+    NetworkSettings: {
+      Ports: { '34197/udp': [{ HostIp: '192.168.50.24', HostPort: '34197' }] },
+    },
+  };
+  const directNet = buildServerNetworking(
+    { id, name: 'factorio-1', state: 'running' },
+    [],
+    new Map([[id, extractContainerNetworking(directDetails)]]),
+    { dockerHost: { hostname: 'josef-rp4', ip: '192.168.50.24' } },
+  );
+  assert.equal(directNet.advertised.endpoints[0].address, 'kriegelfam.dynv6.net:34197');
+  assert.equal(directNet.advertised.endpoints[0].hasPort, true);
+  assert.equal(directNet.advertised.endpoints[0].usesSrv, false);
+  assert.deepEqual(directNet.localEndpoints.map((ep) => ep.address), ['192.168.50.24:34197']);
+
+  for (const invalid of ['http://bad', 'host:99999', 'bad host', 'a/b']) {
+    const invalidNet = extractContainerNetworking({
+      ...srvDetails,
+      Config: { ...srvDetails.Config, Labels: { 'factorio-docker-manager.advertised-endpoint': invalid } },
+    });
+    assert.equal(invalidNet.advertised.status, 'unknown');
+    assert.deepEqual(invalidNet.advertised.endpoints, []);
+  }
+});

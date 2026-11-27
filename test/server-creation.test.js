@@ -88,7 +88,12 @@ function createFakeDocker({
     const url = req.url ?? '';
     if (url === '/info') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ OSType: 'linux', SecurityOptions: ['name=seccomp,profile=builtin'] }));
+      res.end(JSON.stringify({
+        Name: 'josef-rp4',
+        OSType: 'linux',
+        SecurityOptions: ['name=seccomp,profile=builtin'],
+        Swarm: { NodeAddr: '192.168.50.24' },
+      }));
       return;
     }
     if (url.startsWith('/containers/json')) {
@@ -270,6 +275,33 @@ test('server creation validation, RCON loopback enforcement, and Traefik UDP lab
   const noRconYaml = renderFactorioCompose(noRconPlan);
   assert.doesNotMatch(noRconYaml, /^\s*ports:/m);
   assert.match(noRconYaml, /expose:\n\s+- "34197\/udp"/);
+
+  // Public endpoint without Traefik supports both SRV FQDN (no port) and direct host:port.
+  const srvDirectSpec = validateCreateServerRequest({
+    name: 'srv-direct',
+    gamePort: 34198,
+    traefikEnabled: false,
+    publicEndpoint: 'factorio-1.kriegelfam.dynv6.net',
+  });
+  const srvDirectPlan = buildServerContainerPlan(srvDirectSpec, { template, hostRoot: '/srv/factorio', uid: 1000, gid: 1000 });
+  assert.equal(srvDirectPlan.traefikEnabled, false);
+  assert.equal(srvDirectPlan.labels['traefik.enable'], undefined);
+  assert.equal(srvDirectPlan.labels['factorio-docker-manager.advertised-endpoint'], 'factorio-1.kriegelfam.dynv6.net');
+  assert.deepEqual(srvDirectPlan.portBindings['34197/udp'], [{ HostIp: '0.0.0.0', HostPort: '34198' }]);
+  assert.match(srvDirectPlan.dnsSrvExample, /^_factorio\._udp\.factorio-1\.kriegelfam\.dynv6\.net 300 IN SRV 0 5 34198 /);
+
+  const hostPortSpec = validateCreateServerRequest({
+    name: 'hostport-direct',
+    gamePort: 34197,
+    traefikEnabled: false,
+    publicEndpoint: 'kriegelfam.dynv6.net:34197',
+  });
+  const hostPortPlan = buildServerContainerPlan(hostPortSpec, { template, hostRoot: '/srv/factorio', uid: 1000, gid: 1000 });
+  assert.equal(hostPortPlan.labels['factorio-docker-manager.advertised-endpoint'], 'kriegelfam.dynv6.net:34197');
+  assert.equal(hostPortPlan.labels['traefik.enable'], undefined);
+
+  assert.throws(() => validateCreateServerRequest({ name: 'bad-pub', publicEndpoint: 'http://bad.example.com' }), ServerCreationError);
+  assert.throws(() => validateCreateServerRequest({ name: 'bad-port', publicEndpoint: 'bad.example.com:99999' }), ServerCreationError);
 });
 
 test('mountable Traefik template and persistent server-templates.json defaults survive restart with mode 0600', async () => {
@@ -302,6 +334,7 @@ test('mountable Traefik template and persistent server-templates.json defaults s
     assert.equal(initial.status, 200);
     assert.equal(initial.json.templateSource, customTemplatePath);
     assert.equal(initial.json.traefikTemplate.labels['org.example.managed'], 'yes');
+    assert.deepEqual(initial.json.dockerHost, { hostname: 'josef-rp4', ip: '192.168.50.24' });
 
     const saved = await requestHttp(port1, {
       method: 'PUT',
