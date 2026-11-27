@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Download, FileArchive, Play, RefreshCw, Sparkles, Upload } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, FileArchive, Play, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
 import { apiJson, liveSaveDownloadUrl, uploadSaveZip } from '../../api.js';
 import { ConfigVisualEditor } from '../ConfigVisualEditor.jsx';
 import { ConfirmModal } from '../ConfirmModal.jsx';
@@ -28,6 +28,8 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
 
   const [activateModal, setActivateModal] = useState(null);
   const [activating, setActivating] = useState(false);
+  const [deleteUploadTarget, setDeleteUploadTarget] = useState(null);
+  const [deletingUpload, setDeletingUpload] = useState(false);
   const [guidedModal, setGuidedModal] = useState(null);
 
   const [worldName, setWorldName] = useState('');
@@ -167,6 +169,27 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
     }
   }
 
+  async function confirmDeleteUpload() {
+    if (!deleteUploadTarget) return;
+    setDeletingUpload(true);
+    try {
+      await apiJson(
+        `/api/servers/${server.id}/uploads/${encodeURIComponent(deleteUploadTarget.id)}`,
+        { method: 'DELETE' },
+      );
+      pushToast(
+        `Deleted staged upload "${deleteUploadTarget.name || deleteUploadTarget.id}". Live saves were not modified.`,
+        { tone: 'success' },
+      );
+      setDeleteUploadTarget(null);
+      await loadUploads();
+    } catch (err) {
+      pushToast(err.message, { tone: 'error', title: 'Delete staged upload failed' });
+    } finally {
+      setDeletingUpload(false);
+    }
+  }
+
   function buildWorldGenPayload() {
     const cleanName = worldName.trim();
     if (!cleanName) {
@@ -258,13 +281,12 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
     <div className="space-y-6">
       <RconControlsCard server={server} compact />
 
-      {server.operation?.selection && (
+      {server.operation?.selection && !server.operation.selection.hasStarted && (
         <div className="card flex flex-wrap items-center justify-between gap-3 border-sky-500/40 bg-sky-500/10 p-4 text-xs text-sky-100">
           <div>
-            <div className="font-semibold text-sky-300">Selected Fixed-Name Save</div>
+            <div className="font-semibold text-sky-300">Pending Pre-Start Save Verification</div>
             <p className="mt-1">
-              Target: <code className="font-mono">{server.operation.selection.target}</code> (rechecked before manager starts).
-              Running world remains unknown; newer autosaves are not resumed automatically.
+              Target: <code className="font-mono">{server.operation.selection.target}</code> — its SHA-256 will be verified on the next server start, then cleared automatically so Factorio can save normally.
             </p>
           </div>
           {server.state === 'exited' && (
@@ -442,15 +464,15 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
           ) : (
             <div className="divide-y divide-[#2a3441]">
               {uploads.map((upload) => {
-                const isActiveUpload = activeUploadId === upload.id;
+                const isPendingActive = activeUploadId === upload.id && !server.operation?.selection?.hasStarted;
                 return (
                   <div key={upload.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs">
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono font-medium text-slate-100">{upload.name ?? upload.id}</span>
-                        {isActiveUpload ? (
+                        {isPendingActive ? (
                           <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-                            Active (installed as {activeTarget || 'configured save'})
+                            Pending start (installed as {activeTarget || 'configured save'})
                           </span>
                         ) : (
                           <span className="rounded-full border border-[#2a3441] bg-[#0f1419] px-2 py-0.5 text-[11px] text-slate-400">
@@ -458,23 +480,35 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
                           </span>
                         )}
                       </div>
-                      {isActiveUpload && (
+                      {isPendingActive && (
                         <div className="text-[11px] text-slate-400">
-                          Kept in staging so the manager can verify the save hash before starting the server.
+                          Kept in staging until the next server start verifies its hash, then unlocks automatically.
                         </div>
                       )}
                     </div>
-                    {upload.status === 'staged-unverified' && (
+                    <div className="flex shrink-0 items-center gap-2">
+                      {upload.status === 'staged-unverified' && (
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() => openActivationPreview(upload)}
+                          className={isPendingActive ? 'btn-secondary btn-sm' : 'btn-primary btn-sm'}
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          {isPendingActive ? 'Re-install as active save' : 'Preview & Activate'}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        disabled={busyAction}
-                        onClick={() => openActivationPreview(upload)}
-                        className={isActiveUpload ? 'btn-secondary btn-sm' : 'btn-primary btn-sm'}
+                        disabled={isPendingActive || busyAction || deletingUpload}
+                        title={isPendingActive ? 'Cannot delete the pending save before the server starts with it' : 'Delete staged upload'}
+                        onClick={() => setDeleteUploadTarget(upload)}
+                        className="btn-danger btn-sm"
                       >
-                        <Play className="h-3.5 w-3.5" />
-                        {isActiveUpload ? 'Re-install as active save' : 'Preview & Activate'}
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Delete
                       </button>
-                    )}
+                    </div>
                   </div>
                 );
               })}
@@ -677,7 +711,7 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
         }
         details={
           activateModal
-            ? `Staged archive SHA-256: ${activateModal.preview.uploadSha256}\nCurrent ${activateModal.preview.target} SHA-256: ${activateModal.preview.currentSha256}\nMode note: Because this container uses fixed SAVE_NAME mode (${activateModal.preview.target}), the active file is copied into ${activateModal.preview.target} and the staged entry stays listed so the manager can verify its hash on start.`
+            ? `Staged archive SHA-256: ${activateModal.preview.uploadSha256}\nCurrent ${activateModal.preview.target} SHA-256: ${activateModal.preview.currentSha256}\nMode note: Because this container uses fixed SAVE_NAME mode (${activateModal.preview.target}), the active file is copied into ${activateModal.preview.target} and kept in staging until the next server start verifies its hash.`
             : null
         }
         confirmLabel="Install as Active Save"
@@ -685,6 +719,21 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
         busy={activating}
         onCancel={() => setActivateModal(null)}
         onConfirm={confirmActivation}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteUploadTarget)}
+        title="Delete staged upload"
+        message={
+          deleteUploadTarget
+            ? `Delete staged archive "${deleteUploadTarget.name || deleteUploadTarget.id}" from .manager/uploads/? Live saves in /factorio/saves/ are not touched.`
+            : ''
+        }
+        confirmLabel="Delete staged upload"
+        tone="danger"
+        busy={deletingUpload}
+        onCancel={() => setDeleteUploadTarget(null)}
+        onConfirm={confirmDeleteUpload}
       />
     </div>
   );

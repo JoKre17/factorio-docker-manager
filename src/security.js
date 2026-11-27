@@ -392,6 +392,7 @@ export function classifyAuditEvent(method, pathname) {
   const op = /^\/api\/servers\/[a-f0-9]{64}\/operations\/([a-z-]+)$/.exec(pathname);
   if (op) return `server.operation.${op[1]}`;
   if (/^\/api\/servers\/[a-f0-9]{64}\/uploads$/.test(pathname)) return 'server.upload';
+  if (/^\/api\/servers\/[a-f0-9]{64}\/uploads\/[^/]+$/.test(pathname) && method === 'DELETE') return 'server.upload.delete';
   if (/^\/api\/servers\/[a-f0-9]{64}\/saves\/[^/]+\/stage$/.test(pathname)) return 'server.save_stage';
   if (/^\/api\/servers\/[a-f0-9]{64}\/rcon\/save$/.test(pathname)) return 'server.rcon_save';
   if (/^\/api\/servers\/[a-f0-9]{64}\/rcon\/announce$/.test(pathname)) return 'server.rcon_announce';

@@ -48,7 +48,7 @@ import {
   resolveAuthConfig,
   securityHeaders,
 } from './security.js';
-import { listUploads, stageUpload, uploadMaxBytes, UploadError, validUploadName } from './uploads.js';
+import { deleteUpload, listUploads, stageUpload, uploadMaxBytes, UploadError, validUploadName } from './uploads.js';
 import { MOD_MAX_BYTES, ModError, ModLibraryStore, validModName, validModVersion } from './mods.js';
 import {
   checkLatestReleases,
@@ -1131,6 +1131,49 @@ export function createApp({
         }, headers);
       } finally {
         if (isCreate) creatingServer = false;
+      }
+      return;
+    }
+
+    const uploadDeleteRoute = /^\/api\/servers\/([a-f0-9]{64})\/uploads\/((?:incomplete-)?[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/.exec(pathname);
+    if (uploadDeleteRoute) {
+      if (request.method !== 'DELETE') {
+        response.writeHead(405, { Allow: 'DELETE', 'Cache-Control': 'no-store' });
+        response.end();
+        return;
+      }
+      request.resume();
+      try {
+        const origin = request.headers.origin;
+        if (origin && (() => { try { return new URL(origin).host; } catch { return null; } })() !== request.headers.host) {
+          throw new UploadError('Cross-origin upload delete requests are not accepted.', 403);
+        }
+        const [, serverId, uploadId] = uploadDeleteRoute;
+        const before = await evaluate(serverId);
+        if (!before.registration || !before.server) {
+          throw new UploadError('The adopted container is missing.', 404);
+        }
+        if (before.ownership.status !== 'verified' || before.ownership.conflicts.length || before.drift.length) {
+          throw new UploadError('The data mapping or ownership is not verified.');
+        }
+        const location = dataDirectoryFor(before.server, before.ownershipContext);
+        if (!location) {
+          throw new UploadError('The verified data mapping is unavailable.');
+        }
+        const currentOp = await lifecycle.current(serverId);
+        if (currentOp?.status === 'running') {
+          throw new UploadError('Cannot delete staged uploads while an operation is running for this server.');
+        }
+        if (currentOp?.selection && !currentOp.selection.hasStarted && currentOp.selection.uploadId === uploadId) {
+          throw new UploadError('Cannot delete the pending selected upload before the server starts with it.');
+        }
+        json(response, 200, await deleteUpload(location.view, serverId, uploadId));
+      } catch (error) {
+        const known = error instanceof UploadError || error instanceof OperationError;
+        if (!known) console.error('Upload deletion failed:', error.message);
+        json(response, known ? error.statusCode : 503, {
+          error: known ? error.message : 'Staged upload could not be deleted.',
+        });
       }
       return;
     }

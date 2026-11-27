@@ -825,7 +825,7 @@ test('upload bounds, archive entry types and final rechecks fail closed', skip, 
   assert.ok(completed.filter((item) => item !== valid.id && item !== validNtfs.id).every((item) => item.startsWith('incomplete-')));
 });
 
-test('activates a fixed-name upload with recovery and checks selection across manager restarts', skip, async (t) => {
+test('activates a fixed-name upload with recovery, protects before first start, clears lock after start & rollback, and deletes inactive uploads', skip, async (t) => {
   const { docker, view, manager, launch } = await lab(t);
   docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
   const world = await seedWorld(view);
@@ -854,58 +854,65 @@ test('activates a fixed-name upload with recovery and checks selection across ma
   assert.deepEqual(await readFile(join(view, '.manager', 'backups', id, selected.preChangeBackupId, 'saves', 'world.zip')), old);
   assert.ok(selected.rollbackRestoreIds.includes(selected.id));
 
+  // Pending active upload cannot be deleted before first start
+  const blockedDelete = await fetch(`${manager.base}/api/servers/${id}/uploads/${upload.id}`, { method: 'DELETE' });
+  assert.equal(blockedDelete.status, 409);
+
   const restartedManager = await launch();
   assert.equal((await restartedManager.server()).operation.selection.target, 'world.zip');
+  // Pre-start tampering detection catches live save edits before first start
   await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['unexpected-before-start']));
   await restartedManager.run('start');
   assert.match((await restartedManager.finished()).message, /since activation/);
   assert.equal(docker.status, 'exited');
-  await writeFile(join(world, 'saves', 'world.zip'), bytes);
-  const uploadedPath = join(view, '.manager', 'uploads', id, upload.id, 'archive.zip');
-  await appendFile(uploadedPath, 'tampered');
-  await restartedManager.run('start');
-  assert.equal((await restartedManager.finished()).status, 'failed');
-  assert.equal(docker.status, 'exited');
-  await writeFile(uploadedPath, bytes);
-  await restartedManager.run('start');
-  assert.equal((await restartedManager.finished()).status, 'succeeded');
-  await restartedManager.run('stop');
-  assert.equal((await restartedManager.finished()).status, 'succeeded');
+  // Selection review accepts pre-start update after rejecting unsafe zip
   await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['../escape']));
-  await restartedManager.run('start');
-  assert.match((await restartedManager.finished()).message, /unsafe entry path/);
   assert.equal((await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`)).status, 409);
-  let changed = zipBytes(['saved-after-playing/level.dat']);
-  await writeFile(join(world, 'saves', 'world.zip'), changed);
-  await restartedManager.run('start');
-  let operation = await restartedManager.finished();
-  assert.equal(operation.status, 'failed');
-  assert.match(operation.message, /cannot be distinguished/);
-  assert.equal(docker.status, 'exited');
-  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), changed);
-
-  response = await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`);
-  assert.equal(response.status, 200);
-  let review = await response.json();
+  const reviewedSave = zipBytes(['prestart-reviewed/level.dat']);
+  await writeFile(join(world, 'saves', 'world.zip'), reviewedSave);
+  let review = await (await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`)).json();
   assert.notEqual(review.currentSha256, review.previouslyAcceptedSha256);
-  changed = zipBytes(['changed-after-review/level.dat']);
-  await writeFile(join(world, 'saves', 'world.zip'), changed);
+  const staleChange = zipBytes(['changed-after-review/level.dat']);
+  await writeFile(join(world, 'saves', 'world.zip'), staleChange);
   response = await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token: review.token, previewToken: review.fingerprint, confirm: true }),
   });
   assert.equal(response.status, 409);
+  await writeFile(join(world, 'saves', 'world.zip'), bytes);
   review = await (await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`)).json();
   response = await fetch(`${restartedManager.base}/api/servers/${id}/selection-review`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token: review.token, previewToken: review.fingerprint, confirm: true }),
   });
   assert.equal(response.status, 200);
+
+  // Tampered staged upload still blocks pre-start
+  const uploadedPath = join(view, '.manager', 'uploads', id, upload.id, 'archive.zip');
+  await appendFile(uploadedPath, 'tampered');
   await restartedManager.run('start');
-  operation = await restartedManager.finished();
-  assert.equal(operation.status, 'succeeded', operation.message);
+  assert.equal((await restartedManager.finished()).status, 'failed');
+  assert.equal(docker.status, 'exited');
+  await writeFile(uploadedPath, bytes);
+
+  // First start succeeds and clears the one-time pre-start selection lock
+  await restartedManager.run('start');
+  const firstStart = await restartedManager.finished();
+  assert.equal(firstStart.status, 'succeeded');
+  assert.equal(firstStart.selection, undefined);
   await restartedManager.run('stop');
   assert.equal((await restartedManager.finished()).status, 'succeeded');
+
+  // Subsequent Factorio saves modifying world.zip start cleanly without blocking
+  const changed = zipBytes(['saved-after-playing/level.dat']);
+  await writeFile(join(world, 'saves', 'world.zip'), changed);
+  await restartedManager.run('start');
+  const secondStart = await restartedManager.finished();
+  assert.equal(secondStart.status, 'succeeded', secondStart.message);
+  await restartedManager.run('stop');
+  assert.equal((await restartedManager.finished()).status, 'succeeded');
+
+  // Rollback restores pre-change world.zip and starts cleanly without blocking
   const rollbackResponse = await fetch(`${restartedManager.base}/api/servers/${id}/operations/${selected.id}/rollback-preview`);
   assert.equal(rollbackResponse.status, 200);
   const rollback = await rollbackResponse.json();
@@ -915,8 +922,22 @@ test('activates a fixed-name upload with recovery and checks selection across ma
   assert.equal(response.status, 202);
   const rolledBack = await restartedManager.finished();
   assert.equal(rolledBack.status, 'succeeded', rolledBack.message);
+  assert.equal(rolledBack.selection, undefined);
   assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), old);
   assert.deepEqual(await readFile(join(view, '.manager', 'restores', id, selected.id, 'replaced', rolledBack.id, 'saves', 'world.zip')), changed);
+
+  await restartedManager.run('start');
+  assert.equal((await restartedManager.finished()).status, 'succeeded');
+  await restartedManager.run('stop');
+  assert.equal((await restartedManager.finished()).status, 'succeeded');
+
+  // Once the selection lock has cleared, the staged upload can be deleted safely
+  const delRes = await fetch(`${restartedManager.base}/api/servers/${id}/uploads/${upload.id}`, { method: 'DELETE' });
+  assert.equal(delRes.status, 200);
+  assert.equal((await delRes.json()).deleted.id, upload.id);
+  const afterList = await (await fetch(`${restartedManager.base}/api/servers/${id}/uploads`)).json();
+  assert.deepEqual(afterList.uploads, []);
+  assert.equal((await fetch(`${restartedManager.base}/api/servers/${id}/uploads/${upload.id}`, { method: 'DELETE' })).status, 404);
 });
 
 test('a later restore invalidates selection until explicit review', skip, async (t) => {
@@ -2245,4 +2266,56 @@ test('allows restore when Factorio 2.1+ / Space Age / container-bundled mods are
   const blocked = await fetch(`${manager.base}/api/servers/${id}/backups/${customBackup.backupId}/restore-preview`);
   assert.equal(blocked.status, 409);
   assert.match((await blocked.json()).error, /Enabled mod "custom-mod" has no archived hash/);
+});
+
+test('clears legacy hasStarted selection locks on rollback/start and rejects unsafe staged upload deletions', skip, async (t) => {
+  const { docker, directory, view, manager, launch } = await lab(t);
+  docker.extraEnv = ['LOAD_LATEST_SAVE=false', 'SAVE_NAME=world'];
+  const world = await seedWorld(view);
+  const original = await readFile(join(world, 'saves', 'world.zip'));
+
+  const uploaded = await fetch(`${manager.base}/api/servers/${id}/uploads`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': 'legacy.zip' },
+    body: zipBytes(['legacy/level.dat']),
+  });
+  const { upload } = await uploaded.json();
+  const preview = await (await fetch(`${manager.base}/api/servers/${id}/uploads/${upload.id}/selection-preview`)).json();
+  assert.equal((await manager.post('select', {
+    token: preview.token, previewToken: preview.fingerprint, uploadId: upload.id, confirm: true,
+  })).status, 202);
+  const selected = await manager.finished();
+  assert.equal(selected.status, 'succeeded');
+
+  // Simulate a legacy journal record created before auto-clear that still has hasStarted: true
+  const journalPath = join(directory, 'operations.json');
+  const journal = JSON.parse(await readFile(journalPath, 'utf8'));
+  journal.operations[id].selection.hasStarted = true;
+  await writeFile(journalPath, `${JSON.stringify(journal, null, 2)}\n`);
+  const restarted = await launch();
+
+  // Even when world.zip differs from acceptedSha256, legacy hasStarted: true lock clears instead of blocking
+  await writeFile(join(world, 'saves', 'world.zip'), zipBytes(['modified-after-start/level.dat']));
+  await restarted.run('start');
+  const started = await restarted.finished();
+  assert.equal(started.status, 'succeeded', started.message);
+  assert.equal(started.selection, undefined);
+  await restarted.run('stop');
+  assert.equal((await restarted.finished()).status, 'succeeded');
+
+  // Rollback back to original save also works cleanly without selection blocking
+  const rbPreview = await (await fetch(`${restarted.base}/api/servers/${id}/operations/${selected.id}/rollback-preview`)).json();
+  assert.equal((await restarted.post('rollback', {
+    token: rbPreview.token, previewToken: rbPreview.fingerprint, restoreOperationId: selected.id, confirm: true,
+  })).status, 202);
+  const rolled = await restarted.finished();
+  assert.equal(rolled.status, 'succeeded');
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), original);
+
+  // Symlinked staged upload directory fails closed on DELETE
+  const badId = 'incomplete-11111111-1111-4111-8111-111111111111';
+  await symlink(world, join(view, '.manager', 'uploads', id, badId));
+  const symDel = await fetch(`${restarted.base}/api/servers/${id}/uploads/${badId}`, { method: 'DELETE' });
+  assert.equal(symDel.status, 409);
+  const missingDel = await fetch(`${restarted.base}/api/servers/${id}/uploads/22222222-2222-4222-8222-222222222222`, { method: 'DELETE' });
+  assert.equal(missingDel.status, 404);
 });

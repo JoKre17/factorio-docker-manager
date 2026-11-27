@@ -1799,11 +1799,11 @@ export class LifecycleController {
       outcome = { status: 'uncertain', message: 'The operation could not be verified.' };
     }
     const finalId = outcome.finalServerId ?? record.serverId ?? id;
-    if (outcome.status === 'succeeded' && ['start', 'restart'].includes(action) && record.selection) {
-      record.selection.hasStarted = true;
-    }
     const final = { ...record, serverId: finalId, status: outcome.status, phase: 'finished', message: outcome.message,
       finishedAt: this.#now().toISOString() };
+    if (outcome.status === 'succeeded' && ['start', 'restart'].includes(action) && final.selection) {
+      delete final.selection;
+    }
     if (outcome.upload) final.generatedUpload = outcome.upload;
     if (outcome.pruneResult) final.pruneResult = outcome.pruneResult;
     if (outcome.upgradeResult) final.upgradeResult = outcome.upgradeResult;
@@ -1819,6 +1819,9 @@ export class LifecycleController {
         if (context.restoreOperation.previousSelection) final.selection = { ...context.restoreOperation.previousSelection };
         else delete final.selection;
         final.message += ' The selection state was returned to its pre-operation state.';
+      }
+      if (final.selection && (final.selection.hasStarted || final.selection.startAttempted)) {
+        delete final.selection;
       }
     }
     if (outcome.forced || (['backup', 'restore', 'rollback', 'select', 'generate', 'apply-config', 'update-player-lists', 'update-credentials', 'prune-backups', 'apply-mods', 'upgrade'].includes(action) && outcome.status !== 'succeeded')) final.requiresAcknowledgement = true;
@@ -2714,7 +2717,7 @@ export class LifecycleController {
   }
 
   async #step(id, action, record, before) {
-    if (action === 'start' && record.selection) {
+    if (action === 'start' && record.selection && !record.selection.hasStarted) {
       try {
         if (record.selection.invalidated) {
           throw new OperationError('The selected save was changed by a restore; explicitly review it before starting.', 409);

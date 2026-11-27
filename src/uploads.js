@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, opendir, rename, statfs } from 'node:fs/promises';
+import { mkdir, open, opendir, rename, rmdir, statfs, unlink } from 'node:fs/promises';
 import { TextDecoder } from 'node:util';
 import { descriptorPath, mountId, openSaveMetadataDescriptor } from './saves.js';
 
@@ -566,4 +566,86 @@ export async function listUploads(view, serverId) {
     if (error instanceof UploadError) throw error;
     throw new UploadError('The staged uploads could not be listed.', 503);
   } finally { await Promise.all(handles.reverse().map((handle) => handle.close().catch(() => {}))); }
+}
+
+const VALID_STAGE_ID_RE = /^(?:incomplete-)?[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+
+/**
+ * Safely delete a staged upload directory after verifying ownership, mount identity,
+ * no symlinks, and that only regular files are inside.
+ */
+export async function deleteUpload(view, serverId, uploadId) {
+  if (!/^[a-f0-9]{64}$/.test(serverId)) throw new UploadError('Invalid server identity.', 400);
+  if (typeof uploadId !== 'string' || !VALID_STAGE_ID_RE.test(uploadId)) {
+    throw new UploadError('Invalid staged upload identifier.', 400);
+  }
+  const handles = [];
+  let folder = null;
+  try {
+    let parent = await openDirectory(null, view, null, false);
+    handles.push(parent);
+    const mount = await mountId(parent);
+    for (const component of ['.manager', 'uploads', serverId]) {
+      try {
+        parent = await openDirectory(parent, component, mount, false);
+      } catch (error) {
+        if (error.code === 'ENOENT') throw new UploadError('Staged upload not found.', 404);
+        throw error;
+      }
+      handles.push(parent);
+    }
+    try {
+      folder = await openDirectory(parent, uploadId, mount, false);
+    } catch (error) {
+      if (error.code === 'ENOENT') throw new UploadError('Staged upload not found.', 404);
+      if (error.code === 'ELOOP' || error.code === 'ENOTDIR') {
+        throw new UploadError('A symlink or non-directory was found in the staged upload path.', 409);
+      }
+      throw error;
+    }
+    const listing = await opendir(descriptorPath(folder));
+    const names = [];
+    try {
+      for await (const entry of listing) {
+        if (names.length >= 10) {
+          throw new UploadError('Staged upload directory contains unexpected extra entries.');
+        }
+        names.push(entry.name);
+      }
+    } finally {
+      await listing.close().catch(() => {});
+    }
+    for (const name of names) {
+      let pin;
+      try {
+        pin = await openSaveMetadataDescriptor(folder, name);
+        const info = await pin.stat({ bigint: true });
+        if (!info.isFile() || await mountId(pin) !== mount) {
+          throw new UploadError('Staged upload contains a non-file entry or foreign mount.');
+        }
+      } catch (error) {
+        if (error instanceof UploadError) throw error;
+        if (error.code === 'ELOOP' || error.code === 'ENOTDIR') {
+          throw new UploadError('Staged upload contains a symlink or unsafe entry.');
+        }
+        throw error;
+      } finally {
+        await pin?.close().catch(() => {});
+      }
+    }
+    for (const name of names) {
+      await unlink(descriptorPath(folder, name));
+    }
+    await folder.close().catch(() => {});
+    folder = null;
+    await rmdir(descriptorPath(parent, uploadId));
+    await parent.sync();
+    return { deleted: { id: uploadId } };
+  } catch (error) {
+    if (error instanceof UploadError) throw error;
+    throw new UploadError('The staged upload could not be deleted.', 503);
+  } finally {
+    await folder?.close().catch(() => {});
+    await Promise.all(handles.reverse().map((handle) => handle.close().catch(() => {})));
+  }
 }
