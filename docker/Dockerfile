@@ -4,7 +4,7 @@ WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
-RUN npm run build
+RUN npm run build && mkdir -p /rootfs/data && chmod 700 /rootfs/data
 
 FROM node:24-alpine
 
@@ -15,7 +15,7 @@ ENV NODE_ENV=production \
     PORT=3000
 
 WORKDIR /app
-RUN mkdir -p /data && chmod 700 /data && chown node:node /data
+COPY --from=web-builder --chown=node:node /rootfs/ /
 COPY --chown=node:node package.json ./
 COPY --chown=node:node src/ ./src/
 COPY --from=web-builder --chown=node:node /web/dist ./public
