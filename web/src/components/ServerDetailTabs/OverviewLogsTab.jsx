@@ -285,14 +285,122 @@ export function OverviewLogsTab({ server, busyAction, actions, wideMode = false 
 
             {server.ownership && (
               <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-2.5 text-xs">
-                <span className="text-slate-400">Ownership: </span>
-                <strong className={server.ownership.status === 'verified' ? 'text-emerald-300' : 'text-amber-300'}>
-                  {server.ownership.status}
-                </strong>
-                {[...(server.ownership.conflicts ?? []), ...(server.ownership.issues ?? [])].length > 0 && (
-                  <p className="mt-1 text-red-300">
-                    {[...server.ownership.conflicts, ...server.ownership.issues].join(' ')}
-                  </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-slate-400">Ownership: </span>
+                    <strong
+                      className={
+                        server.ownership.status === 'verified'
+                          ? 'text-emerald-300'
+                          : server.ownership.status === 'conflict'
+                            ? 'text-red-300'
+                            : 'text-amber-300'
+                      }
+                    >
+                      {server.ownership.status}
+                    </strong>
+                  </div>
+                  {(server.ownership.conflicts?.length > 0 || server.ownership.issues?.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      {server.ownership.conflicts?.length > 0 && (
+                        <span className="rounded bg-red-500/15 px-1.5 py-0.5 font-medium text-red-300">
+                          {server.ownership.conflicts.length} conflict{server.ownership.conflicts.length === 1 ? '' : 's'}
+                        </span>
+                      )}
+                      {server.ownership.issues?.length > 0 && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-300">
+                          {server.ownership.issues.length} issue{server.ownership.issues.length === 1 ? '' : 's'}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {server.ownership.diagnostics?.length > 0 ? (
+                  <ul className="mt-2.5 space-y-2">
+                    {server.ownership.diagnostics.map((diag, idx) => {
+                      const isConflict = diag.severity === 'conflict';
+                      const scopeLabel = diag.scope === 'server'
+                        ? 'This Server'
+                        : diag.scope === 'manager'
+                          ? 'Manager'
+                          : 'Other Container';
+                      const resolutionBadge = diag.resolution === 'manager-logic'
+                        ? { label: 'Needs manager logic', cls: 'border-violet-500/40 bg-violet-500/15 text-violet-200' }
+                        : diag.resolution === 'host-or-manager'
+                          ? { label: 'Host cleanup or manager logic', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-200' }
+                          : { label: 'Fix on host', cls: 'border-sky-500/40 bg-sky-500/15 text-sky-200' };
+                      const containerParts = [
+                        diag.containerName,
+                        diag.containerId,
+                        diag.containerState,
+                      ].filter(Boolean);
+                      const mountDisplay = diag.mountType === 'volume'
+                        ? `volume "${diag.volumeName ?? 'unnamed'}" -> ${diag.mountDestination ?? '?'}`
+                        : diag.mountType === 'bind'
+                          ? `bind "${diag.mountSource ?? '?'}" -> ${diag.mountDestination ?? '?'}`
+                          : diag.mountDestination
+                            ? `${diag.mountType ?? 'mount'} -> ${diag.mountDestination}`
+                            : null;
+
+                      return (
+                        <li
+                          key={`${diag.code}-${diag.containerId ?? ''}-${diag.mountDestination ?? ''}-${idx}`}
+                          className={`rounded-md border p-2.5 ${
+                            isConflict
+                              ? 'border-red-500/35 bg-red-950/20'
+                              : 'border-amber-500/30 bg-amber-950/15'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-semibold uppercase tracking-wide ${
+                                isConflict ? 'bg-red-500/20 text-red-200' : 'bg-amber-500/20 text-amber-200'
+                              }`}
+                            >
+                              {isConflict ? 'Conflict' : 'Issue'}
+                            </span>
+                            <span className="rounded border border-slate-600/60 bg-slate-800/80 px-1.5 py-0.5 text-slate-200">
+                              {scopeLabel}
+                            </span>
+                            <span className={`rounded border px-1.5 py-0.5 ${resolutionBadge.cls}`}>
+                              {resolutionBadge.label}
+                            </span>
+                            {containerParts.length > 0 && (
+                              <span className="font-mono text-slate-300">
+                                {containerParts[0]}
+                                {containerParts.length > 1 ? ` (${containerParts.slice(1).join(' · ')})` : ''}
+                              </span>
+                            )}
+                          </div>
+
+                          {mountDisplay && (
+                            <div className="mt-1.5 break-all rounded bg-[#090d11]/80 px-2 py-1 font-mono text-[11px] text-slate-300">
+                              {mountDisplay}
+                            </div>
+                          )}
+
+                          <p className={`mt-1.5 ${isConflict ? 'text-red-200' : 'text-amber-100'}`}>
+                            {diag.message}
+                          </p>
+
+                          {diag.hint && (
+                            <p className="mt-1.5 border-l-2 border-slate-600 pl-2 text-[11px] leading-relaxed text-slate-300">
+                              {diag.hint}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  [...(server.ownership.conflicts ?? []), ...(server.ownership.issues ?? [])].length > 0 && (
+                    <ul className="mt-2 list-disc space-y-1 pl-4 text-red-300">
+                      {[...(server.ownership.conflicts ?? []), ...(server.ownership.issues ?? [])].map((entry, idx) => (
+                        <li key={idx}>{entry}</li>
+                      ))}
+                    </ul>
+                  )
                 )}
               </div>
             )}

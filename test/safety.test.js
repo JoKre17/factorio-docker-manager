@@ -60,7 +60,7 @@ test('verifies a dedicated bind mapping only within the supported model', { skip
 
 test('requires a supported filesystem type in the unique data-view mount', { skip: process.getuid() === 0 }, async (t) => {
   const { server, containers, context, view } = await fixture(t);
-  for (const type of ['ext4', 'xfs', 'btrfs']) {
+  for (const type of ['ext4', 'xfs', 'btrfs', 'zfs']) {
     context.readMountInfo = async () => `1 0 0:1 / ${view} rw - ${type} /dev/test rw\n`;
     assert.equal((await ownershipFor(server, containers, context)).status, 'verified', type);
   }
@@ -198,4 +198,102 @@ test('exempts manager read-only /config bind mount while rejecting writable or o
   configMount.RW = false;
   configMount.Source = '/host-data/world';
   assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+});
+
+test('emits detailed container/mount diagnostics without cascading or leaking secrets', { skip: process.getuid() === 0 }, async (t) => {
+  const { server, containers, context } = await fixture(t);
+  context.volumes.set('traefik-certs', {
+    Name: 'traefik-certs',
+    Driver: 'local',
+    Scope: 'local',
+    Mountpoint: '/var/lib/docker/volumes/traefik-certs/_data',
+    Options: { secret: 'do-not-expose' },
+  });
+  containers.push({
+    Id: `${'d'.repeat(12)}${'0'.repeat(52)}`,
+    Names: ['/traefik_traefik.1.abc'],
+    State: 'running',
+    Mounts: [
+      {
+        Type: 'volume',
+        Name: 'traefik-certs',
+        Source: '/var/lib/docker/volumes/traefik-certs/_data',
+        Destination: '/certs',
+        RW: true,
+      },
+      {
+        Type: 'bind',
+        Source: '/mnt/other/app',
+        Destination: '/app',
+        RW: true,
+      },
+    ],
+  });
+
+  const result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'unverified');
+  assert.doesNotMatch(JSON.stringify(result), /do-not-expose/);
+  assert.equal(result.issues.some((issue) => /invalid or ambiguous/.test(issue)), false);
+  const volumeDiag = result.diagnostics.find((diag) => diag.code === 'unsupported_named_volume');
+  assert.ok(volumeDiag);
+  assert.equal(volumeDiag.containerName, 'traefik_traefik.1.abc');
+  assert.equal(volumeDiag.containerId, 'd'.repeat(12));
+  assert.equal(volumeDiag.containerState, 'running');
+  assert.equal(volumeDiag.volumeName, 'traefik-certs');
+  assert.equal(volumeDiag.mountDestination, '/certs');
+  assert.equal(volumeDiag.resolution, 'manager-logic');
+
+  const outsideDiag = result.diagnostics.find((diag) => diag.code === 'mount_outside_root');
+  assert.ok(outsideDiag);
+  assert.equal(outsideDiag.mountSource, '/mnt/other/app');
+  assert.equal(outsideDiag.mountDestination, '/app');
+  assert.equal(outsideDiag.resolution, 'manager-logic');
+});
+
+test('identifies exited previous Swarm manager tasks with overlapping mounts', { skip: process.getuid() === 0 }, async (t) => {
+  const { server, containers, context, view } = await fixture(t);
+  context.self.Config.Labels = { 'com.docker.swarm.service.id': 'swarm-service-secret-id' };
+  const prevId = `2d7776a5ef52${'9'.repeat(52)}`;
+  containers.push({
+    Id: prevId,
+    Names: ['/factorio-manager_manager.1.prevtask'],
+    State: 'exited',
+    Labels: { 'com.docker.swarm.service.id': 'swarm-service-secret-id' },
+    Mounts: [
+      { Type: 'bind', Source: '/host-data', Destination: view, RW: true },
+    ],
+  });
+
+  const result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'conflict');
+  assert.doesNotMatch(JSON.stringify(result), /swarm-service-secret-id/);
+  const taskDiag = result.diagnostics.find((diag) => diag.code === 'previous_manager_task_overlap');
+  assert.ok(taskDiag);
+  assert.equal(taskDiag.severity, 'conflict');
+  assert.equal(taskDiag.scope, 'other-container');
+  assert.equal(taskDiag.resolution, 'host-or-manager');
+  assert.equal(taskDiag.containerName, 'factorio-manager_manager.1.prevtask');
+  assert.equal(taskDiag.containerId, '2d7776a5ef52');
+  assert.equal(taskDiag.containerState, 'exited');
+  assert.match(taskDiag.hint, /docker rm 2d7776a5ef52/);
+  assert.ok(result.conflicts.some((c) => /previous manager Swarm task/.test(c) && /2d7776a5ef52/.test(c)));
+});
+
+test('reports nested mount paths and exact filesystem types in view diagnostics', { skip: process.getuid() === 0 }, async (t) => {
+  const { server, containers, context, view } = await fixture(t);
+  context.readMountInfo = async () => `1 0 0:1 / ${view} rw - nfs /dev/test rw\n`;
+  let result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'unverified');
+  const fsDiag = result.diagnostics.find((diag) => diag.code === 'unsupported_view_filesystem');
+  assert.ok(fsDiag);
+  assert.match(fsDiag.message, /nfs/);
+  assert.match(fsDiag.message, /unsupported or unknown filesystem type/);
+
+  context.readMountInfo = async () => `1 0 0:1 / ${view} rw - zfs /dev/test rw\n2 1 0:2 / ${view}/world rw - zfs /dev/test2 rw\n`;
+  result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'unverified');
+  const nestedDiag = result.diagnostics.find((diag) => diag.code === 'nested_view_mount');
+  assert.ok(nestedDiag);
+  assert.equal(nestedDiag.mountDestination, `${view}/world`);
+  assert.match(nestedDiag.message, /\/world/);
 });
