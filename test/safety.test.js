@@ -119,9 +119,7 @@ test('detects overlapping paths and symlink aliases, and blocks unresolved exter
   assert.equal(result.status, 'conflict');
   assert.ok(result.issues.some((issue) => /Symlinks/.test(issue)));
   other.Mounts[0].Source = '/outside/unknown';
-  result = await ownershipFor(server, containers, context);
-  assert.equal(result.status, 'unverified');
-  assert.ok(result.issues.some((issue) => /outside/.test(issue)));
+  assert.equal((await ownershipFor(server, containers, context)).status, 'verified');
   other.Mounts[0].Source = '/host-data/world/../other';
   assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
   other.Mounts[0].Source = '/host-data/missing';
@@ -129,6 +127,11 @@ test('detects overlapping paths and symlink aliases, and blocks unresolved exter
   await symlink('/outside', join(view, 'escape'));
   other.Mounts[0].Source = '/host-data/escape/nested';
   assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+  containers.pop();
+  server.mounts[0].source = '/outside/world';
+  result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'unverified');
+  assert.ok(result.issues.some((issue) => /outside/.test(issue)));
 });
 
 test('requires private accessible data directories and complete stable Docker metadata', { skip: process.getuid() === 0 }, async (t) => {
@@ -182,52 +185,34 @@ test('inspects local bind-backed volumes and detects unknown or shared mappings'
   assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
 });
 
-test('exempts manager read-only /config bind mount while rejecting writable or overlapping /config mounts', { skip: process.getuid() === 0 }, async (t) => {
+test('allows non-overlapping /config bind mount and blocks overlapping /config mount', { skip: process.getuid() === 0 }, async (t) => {
   const { server, containers, context } = await fixture(t);
-  const configDir = await mkdtemp(join(tmpdir(), 'factorio-config-mount-'));
-  t.after(() => rm(configDir, { recursive: true, force: true }));
-  context.configDir = configDir;
   const configMount = { Type: 'bind', Source: '/opt/manager-config', Destination: '/config', RW: false };
   context.self.Mounts.push(configMount);
   containers[1].Mounts.push(configMount);
   assert.equal((await ownershipFor(server, containers, context)).status, 'verified');
 
-  configMount.RW = true;
-  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
-
-  configMount.RW = false;
   configMount.Source = '/host-data/world';
   assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
 });
 
-test('emits detailed container/mount diagnostics without cascading or leaking secrets', { skip: process.getuid() === 0 }, async (t) => {
+test('emits server mount diagnostics without cascading or leaking secrets', { skip: process.getuid() === 0 }, async (t) => {
   const { server, containers, context } = await fixture(t);
-  context.volumes.set('traefik-certs', {
-    Name: 'traefik-certs',
+  const badMount = {
+    Type: 'volume',
+    Name: 'factorio-named',
+    Source: '/var/lib/docker/volumes/factorio-named/_data',
+    Destination: '/factorio',
+    RW: true,
+  };
+  server.mounts = [{ type: 'volume', name: badMount.Name, source: badMount.Source, destination: '/factorio', readWrite: true }];
+  containers[0].Mounts = [badMount];
+  context.volumes.set('factorio-named', {
+    Name: 'factorio-named',
     Driver: 'local',
     Scope: 'local',
-    Mountpoint: '/var/lib/docker/volumes/traefik-certs/_data',
+    Mountpoint: badMount.Source,
     Options: { secret: 'do-not-expose' },
-  });
-  containers.push({
-    Id: `${'d'.repeat(12)}${'0'.repeat(52)}`,
-    Names: ['/traefik_traefik.1.abc'],
-    State: 'running',
-    Mounts: [
-      {
-        Type: 'volume',
-        Name: 'traefik-certs',
-        Source: '/var/lib/docker/volumes/traefik-certs/_data',
-        Destination: '/certs',
-        RW: true,
-      },
-      {
-        Type: 'bind',
-        Source: '/mnt/other/app',
-        Destination: '/app',
-        RW: true,
-      },
-    ],
   });
 
   const result = await ownershipFor(server, containers, context);
@@ -236,47 +221,9 @@ test('emits detailed container/mount diagnostics without cascading or leaking se
   assert.equal(result.issues.some((issue) => /invalid or ambiguous/.test(issue)), false);
   const volumeDiag = result.diagnostics.find((diag) => diag.code === 'unsupported_named_volume');
   assert.ok(volumeDiag);
-  assert.equal(volumeDiag.containerName, 'traefik_traefik.1.abc');
-  assert.equal(volumeDiag.containerId, 'd'.repeat(12));
-  assert.equal(volumeDiag.containerState, 'running');
-  assert.equal(volumeDiag.volumeName, 'traefik-certs');
-  assert.equal(volumeDiag.mountDestination, '/certs');
-  assert.equal(volumeDiag.resolution, 'manager-logic');
-
-  const outsideDiag = result.diagnostics.find((diag) => diag.code === 'mount_outside_root');
-  assert.ok(outsideDiag);
-  assert.equal(outsideDiag.mountSource, '/mnt/other/app');
-  assert.equal(outsideDiag.mountDestination, '/app');
-  assert.equal(outsideDiag.resolution, 'manager-logic');
-});
-
-test('identifies exited previous Swarm manager tasks with overlapping mounts', { skip: process.getuid() === 0 }, async (t) => {
-  const { server, containers, context, view } = await fixture(t);
-  context.self.Config.Labels = { 'com.docker.swarm.service.id': 'swarm-service-secret-id' };
-  const prevId = `2d7776a5ef52${'9'.repeat(52)}`;
-  containers.push({
-    Id: prevId,
-    Names: ['/factorio-manager_manager.1.prevtask'],
-    State: 'exited',
-    Labels: { 'com.docker.swarm.service.id': 'swarm-service-secret-id' },
-    Mounts: [
-      { Type: 'bind', Source: '/host-data', Destination: view, RW: true },
-    ],
-  });
-
-  const result = await ownershipFor(server, containers, context);
-  assert.equal(result.status, 'conflict');
-  assert.doesNotMatch(JSON.stringify(result), /swarm-service-secret-id/);
-  const taskDiag = result.diagnostics.find((diag) => diag.code === 'previous_manager_task_overlap');
-  assert.ok(taskDiag);
-  assert.equal(taskDiag.severity, 'conflict');
-  assert.equal(taskDiag.scope, 'other-container');
-  assert.equal(taskDiag.resolution, 'host-or-manager');
-  assert.equal(taskDiag.containerName, 'factorio-manager_manager.1.prevtask');
-  assert.equal(taskDiag.containerId, '2d7776a5ef52');
-  assert.equal(taskDiag.containerState, 'exited');
-  assert.match(taskDiag.hint, /docker rm 2d7776a5ef52/);
-  assert.ok(result.conflicts.some((c) => /previous manager Swarm task/.test(c) && /2d7776a5ef52/.test(c)));
+  assert.equal(volumeDiag.scope, 'server');
+  assert.equal(volumeDiag.volumeName, 'factorio-named');
+  assert.equal(volumeDiag.mountDestination, '/factorio');
 });
 
 test('reports nested mount paths and exact filesystem types in view diagnostics', { skip: process.getuid() === 0 }, async (t) => {
@@ -298,9 +245,9 @@ test('reports nested mount paths and exact filesystem types in view diagnostics'
   assert.match(nestedDiag.message, /\/world/);
 });
 
-test('allowSharedHost verifies when unrelated containers and exited manager Swarm tasks are disjoint, while failing closed on overlaps and symlinks', { skip: process.getuid() === 0 }, async (t) => {
+test('allows disjoint mounts on other containers and exited manager Swarm tasks by default while blocking overlaps and symlinks', { skip: process.getuid() === 0 }, async (t) => {
   const { view, server, containers, context } = await fixture(t);
-  context.self.Config.Labels = { 'com.docker.swarm.service.id': 'swarm-service-id' };
+  context.self.Config.Labels = { 'com.docker.swarm.service.id': 'swarm-service-secret-id' };
   context.volumes.set('ix-nextcloud_redis-data', {
     Name: 'ix-nextcloud_redis-data',
     Driver: 'local',
@@ -335,10 +282,10 @@ test('allowSharedHost verifies when unrelated containers and exited manager Swar
       ],
     },
     {
-      Id: `${'f'.repeat(12)}${'0'.repeat(52)}`,
+      Id: `2d7776a5ef52${'9'.repeat(52)}`,
       Names: ['/factorio-manager_manager.1.old'],
       State: 'exited',
-      Labels: { 'com.docker.swarm.service.id': 'swarm-service-id' },
+      Labels: { 'com.docker.swarm.service.id': 'swarm-service-secret-id' },
       Mounts: [
         { Type: 'bind', Source: '/host-data', Destination: view, RW: true },
         { Type: 'bind', Source: '/var/run/docker.sock', Destination: '/unavailable-socket', RW: true },
@@ -346,15 +293,17 @@ test('allowSharedHost verifies when unrelated containers and exited manager Swar
     },
   );
 
-  // Strict default mode blocks these external/Swarm mounts.
-  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
-
-  // Opt-in shared-host mode verifies cleanly.
-  context.allowSharedHost = true;
   let result = await ownershipFor(server, containers, context);
   assert.equal(result.status, 'verified');
-  assert.equal(result.sharedHostMode, true);
   assert.deepEqual(result.diagnostics, []);
+  assert.doesNotMatch(JSON.stringify(result), /swarm-service-secret-id/);
+
+  // A running duplicate Swarm task sharing the manager view mount is NOT exempted.
+  containers[containers.length - 1].State = 'running';
+  result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'conflict');
+  assert.ok(result.conflicts.some((c) => /factorio-manager_manager\.1\.old/.test(c) && /2d7776a5ef52/.test(c)));
+  containers[containers.length - 1].State = 'exited';
 
   // Any overlap with root or server directory still triggers conflict.
   const overlapContainer = {
@@ -366,18 +315,15 @@ test('allowSharedHost verifies when unrelated containers and exited manager Swar
   containers.push(overlapContainer);
   assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
 
-  // Mounting a parent of root (/) also still triggers conflict.
   overlapContainer.Mounts[0].Source = '/';
   assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
 
-  // Symlink inside dedicated data root still triggers conflict.
   await symlink('world', join(view, 'alias'));
   overlapContainer.Mounts[0].Source = '/host-data/alias';
   result = await ownershipFor(server, containers, context);
   assert.equal(result.status, 'conflict');
   assert.ok(result.issues.some((issue) => /Symlinks/.test(issue)));
 
-  // Unnormalized path under root still fails closed as unverified.
   overlapContainer.Mounts[0].Source = '/host-data/world/../other';
   assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
   containers.pop();
@@ -398,10 +344,5 @@ test('allowSharedHost verifies when unrelated containers and exited manager Swar
       { Type: 'volume', Name: 'sneaky-bind-vol', Source: '/var/lib/docker/volumes/sneaky-bind-vol/_data', Destination: '/data', RW: true },
     ],
   });
-  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
-  containers.pop();
-
-  // A running Swarm duplicate task with the same service ID is NOT exempted.
-  containers[containers.length - 1].State = 'running';
   assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
 });

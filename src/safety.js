@@ -53,28 +53,18 @@ function dockerMount(mount) {
     readWrite: mount?.RW, name: mount?.Name ?? null };
 }
 
-function isDisjointExternalVolume(other, volumes, root) {
-  if (!root || other?.type !== 'volume') return false;
-  if (other.source !== undefined && other.source !== null && other.source !== '') {
-    if (!cleanAbsolute(other.source) || overlaps(other.source, root)) return false;
-  }
-  const volume = typeof other.name === 'string' && other.name ? volumes?.get(other.name) : null;
-  if (volume) {
-    if (typeof volume.Mountpoint === 'string' && volume.Mountpoint !== '') {
-      if (!cleanAbsolute(volume.Mountpoint) || overlaps(volume.Mountpoint, root)) return false;
-    }
-    if (volume.Options && typeof volume.Options === 'object' && !Array.isArray(volume.Options)
-      && typeof volume.Options.device === 'string' && posix.isAbsolute(volume.Options.device)) {
-      if (!cleanAbsolute(volume.Options.device) || overlaps(volume.Options.device, root)) return false;
-    }
-  }
-  return true;
-}
-
-function declaredVolumeDevice(other, volumes) {
+function otherMountHostPath(other, volumes, root) {
+  if (other?.type === 'bind') return other.source;
   if (other?.type !== 'volume' || typeof other.name !== 'string' || !other.name) return null;
-  const device = volumes?.get(other.name)?.Options?.device;
-  return typeof device === 'string' && comparablePath(device) ? device : null;
+  const volume = volumes?.get(other.name);
+  const device = volume?.Options && typeof volume.Options === 'object' && !Array.isArray(volume.Options)
+    ? volume.Options.device : null;
+  if (typeof device === 'string' && posix.isAbsolute(device)) return device;
+  const mountpoint = volume?.Mountpoint;
+  if (typeof mountpoint === 'string' && root && comparablePath(mountpoint) && overlaps(mountpoint, root)) {
+    return mountpoint;
+  }
+  return null;
 }
 
 function containerNameOf(container) {
@@ -195,12 +185,10 @@ function effectiveSource(mount, volumes, issues, meta = null) {
       meta.report('issue', {
         scope,
         code: 'unsupported_mount_type',
-        resolution: scope === 'other-container' ? 'manager-logic' : 'host-config',
+        resolution: 'host-config',
         ...fields,
         message,
-        hint: scope === 'other-container'
-          ? 'Another container uses a mount type other than a host bind or local bind-backed volume. Strict dedicated-host verification cannot inspect it without shared-host exemption logic.'
-          : 'Configure this Factorio server to use a single writable host bind mount (or local bind-backed volume) at /factorio.',
+        hint: 'Configure this Factorio server to use a single writable host bind mount (or local bind-backed volume) at /factorio.',
       });
     } else {
       issues.add('A mount has unsupported or incomplete ownership metadata.');
@@ -214,18 +202,15 @@ function effectiveSource(mount, volumes, issues, meta = null) {
     || !options || typeof options !== 'object'
     || Array.isArray(options) || Object.keys(options).sort().join(',') !== 'device,o,type'
     || options.type !== 'none' || options.o !== 'bind' || !cleanAbsolute(options.device)) {
-    if (meta?.suppressUnsupportedNamedVolume) return null;
     const message = `${prefix} uses ${mountDesc}, which is unavailable or is not a supported local bind-backed volume.`;
     if (meta?.report) {
       meta.report('issue', {
         scope,
         code: 'unsupported_named_volume',
-        resolution: scope === 'other-container' ? 'manager-logic' : 'host-config',
+        resolution: 'host-config',
         ...fields,
         message,
-        hint: scope === 'other-container'
-          ? `Volume "${mount.name}" is on another container and is not a local bind-backed Docker volume (driver=local, o=bind). Set ALLOW_SHARED_HOST=1 on the manager if unrelated host apps run alongside Factorio.`
-          : `Replace named volume "${mount.name}" with a host bind mount under the dedicated data directory (or a local volume created with type=none, o=bind, device=<dedicated-dir>/<server>).`,
+        hint: `Replace named volume "${mount.name}" with a host bind mount under the dedicated data directory (or a local volume created with type=none, o=bind, device=<dedicated-dir>/<server>).`,
       });
     } else {
       issues.add('A named volume is unavailable or is not a supported local bind-backed volume.');
@@ -406,16 +391,12 @@ async function mappedPath(source, root, view, report, meta = null) {
     report('issue', {
       scope,
       code: 'mount_outside_root',
-      resolution: scope === 'other-container' ? 'manager-logic' : 'host-config',
+      resolution: 'host-config',
       ...fields,
       message: `${prefix} mounts ${mountDesc}, which is outside the dedicated data directory${rootNote} and cannot be checked for aliases.`,
-      hint: scope === 'other-container'
-        ? (root
-          ? `This unrelated container mounts a path outside ${root}. In strict dedicated-host mode every bind mount on the Docker daemon is checked for symlink/path aliases; set ALLOW_SHARED_HOST=1 on the manager to allow disjoint mounts on unrelated host containers, or isolate Factorio on its own Docker host.`
-          : 'Resolve manager dedicated-data mount verification issues first so the manager knows the dedicated host root path.')
-        : (root
-          ? `Move or bind this server's /factorio data into an immediate subdirectory under ${root} (for example, ${root}/<server-name>:/factorio).`
-          : 'Fix the manager dedicated data mount first so server paths can be mapped against the host data root.'),
+      hint: root
+        ? `Move or bind this server's /factorio data into an immediate subdirectory under ${root} (for example, ${root}/<server-name>:/factorio).`
+        : 'Fix the manager dedicated data mount first so server paths can be mapped against the host data root.',
     });
     return null;
   }
@@ -489,7 +470,6 @@ async function mappedPath(source, root, view, report, meta = null) {
 
 export async function ownershipFor(server, containers, context = null) {
   const { conflicts, issues, record, sortedDiagnostics } = createOwnershipCollector();
-  const allowSharedHost = Boolean(context?.allowSharedHost);
   const view = context?.view;
   const self = context?.self;
   const selfId = context?.selfId;
@@ -693,68 +673,20 @@ export async function ownershipFor(server, containers, context = null) {
           hint: 'Inspect this container with docker inspect to verify its mount destination and read/write flags.',
         });
       }
-      if (container.Id === self?.Id && selfMappingValid && other.destination === view && same(other, dataMounts[0])) continue;
-      if (container.Id === self?.Id && other.type === 'bind' && other.destination === context?.socketPath) {
-        try {
-          if (cleanAbsolute(other.source) && (await lstat(context.socketPath)).isSocket()) {
-            if (own.some((mount) => cleanAbsolute(mount.effective) && overlaps(mount.effective, other.source))) {
-              record('conflict', {
-                scope: 'manager',
-                code: 'manager_socket_overlap',
-                resolution: 'host-config',
-                ...mountDiagnosticFields(other, containerMeta),
-                message: `The manager socket mount (${describeMount(other)}) overlaps server data.`,
-                hint: 'Keep /var/run/docker.sock outside the dedicated Factorio data directory.',
-              });
-            }
-            continue;
-          }
-        } catch { /* Treat inaccessible sockets as unknown mounts. */ }
-      }
-      if (container.Id === self?.Id && other.type === 'bind' && other.readWrite === false && other.destination === '/config') {
-        try {
-          const configStat = await lstat(context?.configDir ?? '/config');
-          if (cleanAbsolute(other.source) && configStat.isDirectory() && !configStat.isSymbolicLink()) {
-            if (own.some((mount) => cleanAbsolute(mount.effective) && overlaps(mount.effective, other.source))) {
-              record('conflict', {
-                scope: 'manager',
-                code: 'manager_config_overlap',
-                resolution: 'host-config',
-                ...mountDiagnosticFields(other, containerMeta),
-                message: `The manager config mount (${describeMount(other)}) overlaps server data.`,
-                hint: 'Move the read-only /config directory outside the dedicated Factorio server data path.',
-              });
-            }
-            continue;
-          }
-        } catch { /* Treat inaccessible config mounts as unknown mounts. */ }
-      }
+      const isManagerContainer = container.Id === self?.Id
+        || (containerMeta.isPreviousManagerTask && ['exited', 'dead'].includes(container.State));
+      if (isManagerContainer && selfMappingValid && other.destination === view && same(other, dataMounts[0])) continue;
       if (other.type === 'tmpfs') continue;
-      if (allowSharedHost && selfMappingValid && root && containerMeta.isPreviousManagerTask
-        && ['exited', 'dead'].includes(container.State)) {
-        if (other.destination === view && same(other, dataMounts[0])) continue;
-        if (other.type === 'bind' && other.destination === context?.socketPath
-          && cleanAbsolute(other.source) && !overlaps(other.source, root)) continue;
-        if (other.type === 'bind' && other.readWrite === false && other.destination === '/config'
-          && cleanAbsolute(other.source) && !overlaps(other.source, root)) continue;
-      }
-      const exemptNamedVolume = Boolean(allowSharedHost && root && other.type === 'volume'
-        && isDisjointExternalVolume(other, context?.volumes, root));
       const otherMountMeta = {
         scope: 'other-container',
         prefix: containerMeta.label,
         containerMeta,
         mount: other,
         report: record,
-        suppressUnsupportedNamedVolume: exemptNamedVolume,
       };
-      const source = effectiveSource(other, context?.volumes, issues, otherMountMeta);
-      const skipDisjointMappedCheck = Boolean(allowSharedHost && root && source !== null
-        && cleanAbsolute(source) && !overlaps(source, root));
-      const canonical = source !== null && !skipDisjointMappedCheck
-        ? await mappedPath(source, root, view, record, otherMountMeta)
-        : null;
-      const volumeDevice = declaredVolumeDevice(other, context?.volumes);
+      const source = otherMountHostPath(other, context?.volumes, root);
+      const shouldCheckPath = source !== null && (!cleanAbsolute(source) || (root && overlaps(source, root)));
+      const canonical = shouldCheckPath ? await mappedPath(source, root, view, record, otherMountMeta) : null;
       for (const mount of own) {
         const sameVolume = mount.type === 'volume' && other.type === 'volume'
           && mount.name && mount.name === other.name;
@@ -763,9 +695,7 @@ export async function ownershipFor(server, containers, context = null) {
         const sameRaw = comparablePath(other.source) && comparablePath(mount.source)
           && overlaps(other.source, mount.source);
         const sameResolved = mount.canonical && canonical && overlaps(mount.canonical, canonical);
-        const sameVolumeDevice = Boolean(volumeDevice && mount.effective && comparablePath(mount.effective)
-          && overlaps(volumeDevice, mount.effective));
-        if (sameVolume || samePath || sameRaw || sameResolved || sameVolumeDevice) {
+        if (sameVolume || samePath || sameRaw || sameResolved) {
           record('conflict', {
             scope: 'other-container',
             code: containerMeta.isPreviousManagerTask ? 'previous_manager_task_overlap' : 'overlapping_mount',
@@ -773,7 +703,7 @@ export async function ownershipFor(server, containers, context = null) {
             ...mountDiagnosticFields(other, containerMeta),
             message: `${containerMeta.label} has an overlapping mount (${describeMount(other)} overlaps ${describeMount(mount)}).`,
             hint: containerMeta.isPreviousManagerTask
-              ? `This looks like an exited previous Swarm task of the manager service. Remove it on the host (docker rm ${containerMeta.id}) to clear the conflict, or enable ALLOW_SHARED_HOST=1.`
+              ? `Remove this previous Swarm manager task (${containerMeta.id}) if it is still running or overlaps a server directory.`
               : 'Ensure each Factorio server has its own exclusive directory under the dedicated data root and remove any duplicate or stale container sharing that path or volume.',
           });
         }
@@ -791,7 +721,6 @@ export async function ownershipFor(server, containers, context = null) {
     conflicts: [...conflicts].sort(),
     issues: [...issues].sort(),
     diagnostics,
-    sharedHostMode: allowSharedHost,
     mappingFingerprint,
   };
 }

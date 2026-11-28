@@ -607,7 +607,7 @@ test('verifies a scoped volume through Docker inspection and detects backend map
   assert.equal((await fetch(`${base}/api/servers/${id}/review/${server.reviewToken}`, { method: 'POST' })).status, 200);
   assert.deepEqual((await inventory()).drift, []);
   extra = [{ Id: 'c'.repeat(64), Image: 'unknown', Mounts: [{ Type: 'volume', Name: 'unknown', Source: '/outside', Destination: '/data', RW: true }] }];
-  assert.equal((await inventory()).ownership.status, 'unverified');
+  assert.equal((await inventory()).ownership.status, 'verified');
   extra[0].Mounts = [{ Type: 'bind', Source: '/host-data/two', Destination: '/data', RW: true }];
   assert.equal((await inventory()).ownership.status, 'conflict');
 });
@@ -791,7 +791,7 @@ test('DELETE /api/servers/:id/container removes stopped adopted or unadopted con
   assert.deepEqual(listed.servers.map((s) => s.id), [idRun]);
 });
 
-test('createApp passes allowSharedHost to ownership verification while preserving strict default', { skip: process.getuid() === 0 }, async (t) => {
+test('verifies ownership on ZFS alongside unrelated containers with external bind mounts and named volumes by default', { skip: process.getuid() === 0 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'factorio-shared-host-'));
   const view = join(directory, 'view');
   const { mkdir } = await import('node:fs/promises');
@@ -836,39 +836,24 @@ test('createApp passes allowSharedHost to ownership verification while preservin
   });
   await listen(docker, socketPath);
 
-  const strictApp = createApp({
+  const app = createApp({
     dockerSocketPath: socketPath,
-    stateFilePath: join(directory, 'strict-state.json'),
+    stateFilePath: join(directory, 'state.json'),
     dataView: view,
     selfId,
-    allowSharedHost: false,
     readMountInfo: async () => `1 0 0:1 / ${view} rw - zfs /dev/test rw\n`,
   });
-  const sharedApp = createApp({
-    dockerSocketPath: socketPath,
-    stateFilePath: join(directory, 'shared-state.json'),
-    dataView: view,
-    selfId,
-    allowSharedHost: true,
-    readMountInfo: async () => `1 0 0:1 / ${view} rw - zfs /dev/test rw\n`,
-  });
-  await Promise.all([listen(strictApp, 0, '127.0.0.1'), listen(sharedApp, 0, '127.0.0.1')]);
+  await listen(app, 0, '127.0.0.1');
   t.after(async () => {
-    await close(strictApp);
-    await close(sharedApp);
+    await close(app);
     await close(docker);
     await rm(directory, { recursive: true, force: true });
   });
 
-  assert.equal((await fetch(`http://127.0.0.1:${strictApp.address().port}/api/servers/${id}/adopt`, { method: 'POST' })).status, 201);
-  assert.equal((await fetch(`http://127.0.0.1:${sharedApp.address().port}/api/servers/${id}/adopt`, { method: 'POST' })).status, 201);
+  const base = `http://127.0.0.1:${app.address().port}`;
+  assert.equal((await fetch(`${base}/api/servers/${id}/adopt`, { method: 'POST' })).status, 201);
 
-  const strictServers = (await (await fetch(`http://127.0.0.1:${strictApp.address().port}/api/servers`)).json()).servers;
-  assert.equal(strictServers[0].ownership.status, 'unverified');
-  assert.equal(strictServers[0].ownership.sharedHostMode, false);
-
-  const sharedServers = (await (await fetch(`http://127.0.0.1:${sharedApp.address().port}/api/servers`)).json()).servers;
-  assert.equal(sharedServers[0].ownership.status, 'verified');
-  assert.equal(sharedServers[0].ownership.sharedHostMode, true);
-  assert.deepEqual(sharedServers[0].ownership.diagnostics, []);
+  const { servers } = await (await fetch(`${base}/api/servers`)).json();
+  assert.equal(servers[0].ownership.status, 'verified');
+  assert.deepEqual(servers[0].ownership.diagnostics, []);
 });

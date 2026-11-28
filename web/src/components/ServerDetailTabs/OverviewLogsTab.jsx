@@ -286,29 +286,19 @@ export function OverviewLogsTab({ server, busyAction, actions, wideMode = false 
             {server.ownership && (
               <div className="rounded-lg border border-[#2a3441] bg-[#0f1419]/70 p-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span>
-                      <span className="text-slate-400">Ownership: </span>
-                      <strong
-                        className={
-                          server.ownership.status === 'verified'
-                            ? 'text-emerald-300'
-                            : server.ownership.status === 'conflict'
-                              ? 'text-red-300'
-                              : 'text-amber-300'
-                        }
-                      >
-                        {server.ownership.status}
-                      </strong>
-                    </span>
-                    {server.ownership.sharedHostMode && (
-                      <span
-                        className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[11px] font-medium text-sky-200"
-                        title="ALLOW_SHARED_HOST is enabled: disjoint mounts on unrelated containers and exited previous manager Swarm tasks are ignored, while overlaps and symlinks under the dedicated data root remain enforced."
-                      >
-                        Shared-host mode
-                      </span>
-                    )}
+                  <div>
+                    <span className="text-slate-400">Ownership: </span>
+                    <strong
+                      className={
+                        server.ownership.status === 'verified'
+                          ? 'text-emerald-300'
+                          : server.ownership.status === 'conflict'
+                            ? 'text-red-300'
+                            : 'text-amber-300'
+                      }
+                    >
+                      {server.ownership.status}
+                    </strong>
                   </div>
                   {(server.ownership.conflicts?.length > 0 || server.ownership.issues?.length > 0) && (
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">

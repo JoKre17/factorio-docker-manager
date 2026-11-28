@@ -23,8 +23,6 @@ services:
       DEDICATED_DATA_ENABLED: "1"
       RCON_ENABLED: "${RCON_ENABLED:-1}"
       STATE_FILE: /managed-data/.manager/registrations.json
-      # Optional: set to 1 on shared hosts / NAS (e.g. TrueNAS) running unrelated containers alongside Factorio
-      # ALLOW_SHARED_HOST: "${ALLOW_SHARED_HOST:-0}"
       # Optional: explicit host LAN IP to display for same-network player connections
       # MANAGER_HOST_IP: "192.168.1.50"
       # Optional: operator authentication (recommended if exposed beyond localhost)
