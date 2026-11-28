@@ -26,7 +26,7 @@ services:
       # AUTH_PASSWORD_HASH: "${AUTH_PASSWORD_HASH:-}"
       # COOKIE_SECURE: "${COOKIE_SECURE:-false}"
     ports:
-      - "127.0.0.1:${MANAGER_PORT:-3000}:${PORT:-3000}"
+      - "0.0.0.0:${MANAGER_PORT:-3000}:${PORT:-3000}"
     volumes:
       - type: bind
         source: "${DEDICATED_DATA_DIR:?Set DEDICATED_DATA_DIR in .env to an existing absolute mode-0700 directory}"
