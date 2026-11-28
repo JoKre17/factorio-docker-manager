@@ -28,47 +28,85 @@ It runs as an independent container alongside your Factorio server containers—
 - A local `ext4`, `xfs`, or `btrfs` filesystem for the dedicated Factorio data directory
 - Rootful Linux Docker daemon without user-namespace remapping (required for verified ownership checks)
 
-### 1. Prepare `.env` and the dedicated data directory
+### Quick Start (Prebuilt GHCR Image — No `.env` or Repo Clone Needed)
 
-Create a dedicated, non-symlink directory owned by the non-root user that will run both the manager and your Factorio containers (mode `0700`):
+Multi-architecture images (`linux/amd64` and `linux/arm64`, e.g. x86_64 servers and Raspberry Pi) are published to GitHub Container Registry at `ghcr.io/jokre17/factorio-docker-manager`.
+
+1. **Create the dedicated Factorio data directory** (non-symlink, owned by UID/GID `1000:1000`, mode `0700`) and check your host's Docker socket group ID:
 
 ```sh
 sudo mkdir -p /srv/factorio-data
 sudo chown 1000:1000 /srv/factorio-data
 sudo chmod 700 /srv/factorio-data
+stat -c '%g' /var/run/docker.sock   # note this numeric GID (e.g. 999 or 988)
 ```
 
-Copy `.env.example` to `.env` and set `DEDICATED_DATA_DIR` and `DOCKER_GID`:
+2. **Create a standalone `docker-compose.yml`** anywhere on your host (all settings are built directly into the Compose file—no `.env` file required):
+
+```yaml
+services:
+  manager:
+    image: ghcr.io/jokre17/factorio-docker-manager:latest
+    container_name: factorio-docker-manager
+    restart: unless-stopped
+    user: "1000:1000"
+    group_add:
+      - "999" # Replace with the output of: stat -c '%g' /var/run/docker.sock
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3000"
+      DEDICATED_DATA_ENABLED: "1"
+      RCON_ENABLED: "1"
+      STATE_FILE: /managed-data/.manager/registrations.json
+      # Optional: explicit host LAN IP to display for same-network player connections
+      # MANAGER_HOST_IP: "192.168.1.50"
+      # Optional: operator authentication (recommended if exposed beyond localhost)
+      # AUTH_REQUIRED: "true"
+      # AUTH_PASSWORD_HASH: ""
+      # COOKIE_SECURE: "true"
+    ports:
+      - "127.0.0.1:3000:3000" # Change 127.0.0.1 to 0.0.0.0 only with AUTH_REQUIRED=true or HTTPS reverse proxy
+    volumes:
+      - /srv/factorio-data:/managed-data
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Optional: mount a custom Traefik label template directory (read-only)
+      # - ./config:/config:ro
+```
+
+> **Security note:** Mounting `/var/run/docker.sock` grants effectively host-level Docker privileges. Keep the port bound to loopback (`127.0.0.1:3000:3000`), or place the manager behind a TLS reverse proxy with operator authentication enabled (see [Enabling Operator Authentication](#enabling-operator-authentication)).
+
+3. **Start the manager:**
 
 ```sh
-cp .env.example .env
-stat -c '%g' /var/run/docker.sock   # put this numeric group ID in DOCKER_GID
+docker compose up -d
 ```
 
-Edit `.env`:
+Open <http://127.0.0.1:3000>. All manager state (`registrations.json`, `operations.json`, `config-templates.json`, `retention-policies.json`, `server-templates.json`, `audit.jsonl`) and backups are persisted automatically under `/srv/factorio-data/.manager/`.
 
-```dotenv
-DEDICATED_DATA_DIR=/srv/factorio-data
-DOCKER_GID=999
-MANAGER_UID=1000
-MANAGER_GID=1000
-MANAGER_PORT=3000
-```
-
-> **Security note:** Mounting `/var/run/docker.sock` grants effectively host-level Docker privileges. Keep `MANAGER_PORT` bound to loopback (`127.0.0.1:3000`, the default), or place the manager behind a TLS reverse proxy with operator authentication enabled (see [Enabling Operator Authentication](#enabling-operator-authentication)).
-
-### 2. Start the manager
+To update or stop the manager:
 
 ```sh
-docker compose up --build -d
+docker compose pull && docker compose up -d   # update to newest image
+docker compose down                           # stop manager
 ```
 
-Open <http://127.0.0.1:3000>. All manager state (`registrations.json`, `operations.json`, `config-templates.json`, `retention-policies.json`, `server-templates.json`, `audit.jsonl`) and backups are persisted automatically under `${DEDICATED_DATA_DIR}/.manager/`.
+### Image Tags & Versioning
 
-To stop the manager:
+The project follows Semantic Versioning starting at **`1.0.0`**, published automatically by GitHub Actions after all container tests pass:
+
+| Tag | Meaning |
+| --- | --- |
+| `ghcr.io/jokre17/factorio-docker-manager:latest` | Updated on every push to `main` and every stable release tag (`vX.Y.Z`) |
+| `ghcr.io/jokre17/factorio-docker-manager:1.0.0` | Exact pinned release (`v1.0.0`) |
+| `ghcr.io/jokre17/factorio-docker-manager:1.0` | Latest patch in the `1.0.x` series |
+| `ghcr.io/jokre17/factorio-docker-manager:1` | Latest minor/patch in the `1.x` series |
+| `ghcr.io/jokre17/factorio-docker-manager:main` / `:sha-<short>` | Branch and commit tags |
+
+To publish a new version release after committing changes to `main`:
 
 ```sh
-docker compose down
+git tag -a v1.1.0 -m "Release v1.1.0"
+git push origin v1.1.0
 ```
 
 ### 3. Create one or more Factorio servers
@@ -129,26 +167,34 @@ For exposing the **manager Web UI/API** itself over HTTPS, standard Traefik HTTP
 
 ### Enabling Operator Authentication
 
-Generate a `scrypt` password hash offline:
+Generate a `scrypt` password hash offline (using the container image or local Node.js):
 
 ```sh
-node -e "import('./src/security.js').then(m => console.log(m.hashPassword(process.argv[1])))" 'your-strong-password'
+docker run --rm ghcr.io/jokre17/factorio-docker-manager:latest \
+  node -e "import('./src/security.js').then(m => console.log(m.hashPassword(process.argv[1])))" 'your-strong-password'
 ```
 
-Set `AUTH_REQUIRED=true`, `AUTH_PASSWORD_HASH=<hash>` (or mount a mode-`0600` `AUTH_PASSWORD_FILE`), and `COOKIE_SECURE=true` (when behind HTTPS) in `.env` and uncomment the auth lines in [docker-compose.yml](docker-compose.yml). See [docs/security-and-hostnames.md](docs/security-and-hostnames.md) for the complete threat model and hardening checklist.
+Set `AUTH_REQUIRED: "true"`, `AUTH_PASSWORD_HASH: "<hash>"` (or mount a mode-`0600` `AUTH_PASSWORD_FILE`), and `COOKIE_SECURE: "true"` (when behind HTTPS) directly in your Compose `environment:` block (or in `.env` when building from source). See [docs/security-and-hostnames.md](docs/security-and-hostnames.md) for the complete threat model and hardening checklist.
 
 ---
 
-## Local Development
+## Local Development & Building from Source
 
-Run directly with Node.js 18+ (no `npm install` needed):
+Run directly with Node.js 18+ (no `npm install` needed for the backend):
 
 ```sh
 npm start
 npm test
 ```
 
-Or run with hot-reload in Docker:
+Or clone the repository, copy `.env.example` to `.env`, set `DEDICATED_DATA_DIR` and `DOCKER_GID`, and build locally:
+
+```sh
+cp .env.example .env
+docker compose up --build -d
+```
+
+For hot-reload development in Docker:
 
 ```sh
 docker compose -f docker-compose.yml -f docker/docker-compose.yml up --build

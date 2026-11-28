@@ -1,4 +1,4 @@
-FROM node:24-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:24-alpine AS web-builder
 
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
@@ -7,6 +7,8 @@ COPY web/ ./
 RUN npm run build
 
 FROM node:24-alpine
+
+LABEL org.opencontainers.image.source="https://github.com/JoKre17/factorio-docker-manager"
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \

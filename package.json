@@ -1,6 +1,6 @@
 {
   "name": "factorio-docker-manager",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "A separate management service for Factorio Docker servers",
   "type": "module",
