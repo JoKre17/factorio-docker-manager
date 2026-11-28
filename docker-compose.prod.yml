@@ -1,0 +1,44 @@
+# Factorio Docker Manager — production Compose entrypoint using the prebuilt GHCR image.
+# Works out-of-the-box without a .env file (with optional overrides via env vars or .env):
+#   docker compose -f docker-compose.prod.yml pull && docker compose -f docker-compose.prod.yml up -d
+#
+# Prerequisites on the Docker host:
+#   mkdir -p /srv/factorio-data && chown 1000:1000 /srv/factorio-data && chmod 700 /srv/factorio-data
+#   stat -c '%g' /var/run/docker.sock   # set DOCKER_GID if different from 999
+#
+# Security note: Mounting /var/run/docker.sock grants effectively host-level
+# Docker privileges. Keep MANAGER_BIND_IP on loopback (127.0.0.1, default) or behind a
+# TLS reverse proxy with operator authentication enabled (AUTH_REQUIRED=true).
+services:
+  manager:
+    image: ghcr.io/jokre17/factorio-docker-manager:main
+    container_name: factorio-docker-manager
+    restart: unless-stopped
+    user: "${MANAGER_UID:-1000}:${MANAGER_GID:-1000}"
+    group_add:
+      - "${DOCKER_GID:-999}" # Replace or set DOCKER_GID to the GID of /var/run/docker.sock
+    environment:
+      HOST: "${HOST:-0.0.0.0}"
+      PORT: "${PORT:-3000}"
+      DEDICATED_DATA_ENABLED: "1"
+      RCON_ENABLED: "${RCON_ENABLED:-1}"
+      STATE_FILE: /managed-data/.manager/registrations.json
+      # Optional: explicit host LAN IP to display for same-network player connections
+      # MANAGER_HOST_IP: "192.168.1.50"
+      # Optional: operator authentication (recommended if exposed beyond localhost)
+      # AUTH_REQUIRED: "${AUTH_REQUIRED:-false}"
+      # AUTH_PASSWORD_HASH: "${AUTH_PASSWORD_HASH:-}"
+      # COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+    ports:
+      - "${MANAGER_BIND_IP:-127.0.0.1}:${MANAGER_PORT:-3000}:${PORT:-3000}"
+    volumes:
+      - type: bind
+        source: "${DEDICATED_DATA_DIR:-/srv/factorio-data}"
+        target: /managed-data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false

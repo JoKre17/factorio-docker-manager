@@ -79,6 +79,12 @@ services:
 docker compose up -d
 ```
 
+Or if you cloned the repository, run the included [docker-compose.prod.yml](docker-compose.prod.yml) directly (tracks `ghcr.io/jokre17/factorio-docker-manager:main`):
+
+```sh
+docker compose -f docker-compose.prod.yml up -d
+```
+
 Open <http://127.0.0.1:3000>. All manager state (`registrations.json`, `operations.json`, `config-templates.json`, `retention-policies.json`, `server-templates.json`, `audit.jsonl`) and backups are persisted automatically under `/srv/factorio-data/.manager/`.
 
 To update or stop the manager:
