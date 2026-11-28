@@ -539,3 +539,109 @@ test('live save download, backup save download, and staging an existing live sav
   assert.equal(selectOp.status, 'succeeded', selectOp.message);
   assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), autosaveBytes);
 });
+
+test('allows activating an initial uploaded save on a fresh fixed-name server without existing saves or mod-list', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'factorio-initial-save-'));
+  const view = join(directory, 'view');
+  await mkdir(view, { mode: 0o700 });
+  const world = join(view, 'world');
+  await mkdir(join(world, 'saves'), { recursive: true });
+  await mkdir(join(world, 'config'), { recursive: true });
+  await mkdir(join(world, 'mods'), { recursive: true });
+  await writeFile(join(world, 'config', 'server-settings.json'), '{"name":"Fresh"}\n');
+
+  const uploadedBytes = buildTestZip([['world/level.dat', 'initial-world-upload']]);
+  const socketPath = join(directory, 'docker.sock');
+  const bindMount = { Type: 'bind', Source: '/host-data/world', Destination: '/factorio', RW: true };
+  const managerMount = { Type: 'bind', Source: '/host-data', Destination: view, RW: true, Propagation: 'rprivate' };
+
+  const docker = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/info') {
+      response.end(JSON.stringify({ OSType: 'linux', SecurityOptions: [] }));
+    } else if (request.url === '/containers/json?all=1') {
+      response.end(JSON.stringify([
+        { Id: id, Image: 'factoriotools/factorio:2.1.24', Ports: [], Mounts: [bindMount] },
+        { Id: managerId, Image: 'manager', Mounts: [managerMount] },
+      ]));
+    } else if (request.url === `/containers/${id}/json`) {
+      response.end(JSON.stringify({
+        Id: id,
+        Name: '/world',
+        Image: 'sha256:' + '2'.repeat(64),
+        State: { Status: 'created', Running: false, ExitCode: null, StartedAt: '', FinishedAt: '' },
+        Config: {
+          Image: 'factoriotools/factorio:2.1.24',
+          Env: [
+            'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'SAVES=/factorio/saves',
+            'CONFIG=/factorio/config',
+            'MODS=/factorio/mods',
+            'SCENARIOS=/factorio/scenarios',
+            'SCRIPTOUTPUT=/factorio/script-output',
+            'LOAD_LATEST_SAVE=false',
+            'SAVE_NAME=world',
+          ],
+          Entrypoint: ['/docker-entrypoint.sh'],
+          Cmd: null,
+        },
+        HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null },
+        Mounts: [bindMount],
+      }));
+    } else if (request.url === `/containers/${selfId}/json`) {
+      response.end(JSON.stringify({ Id: managerId, Config: { Hostname: selfId }, Mounts: [managerMount] }));
+    } else {
+      response.writeHead(404);
+      response.end();
+    }
+  });
+  await listen(docker, socketPath);
+
+  const app = createApp({
+    dockerSocketPath: socketPath,
+    stateFilePath: join(directory, 'registrations.json'),
+    dataView: view,
+    selfId,
+    readMountInfo: async () => `1 0 0:1 / ${view} rw - ext4 /dev/test rw\n`,
+  });
+  await listen(app, 0, '127.0.0.1');
+  t.after(async () => {
+    await close(app);
+    await close(docker);
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${app.address().port}`;
+  assert.equal((await fetch(`${base}/api/servers/${id}/adopt`, { method: 'POST' })).status, 201);
+
+  const uploadRes = await fetch(`${base}/api/servers/${id}/uploads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Save-Name': 'starter.zip' },
+    body: uploadedBytes,
+  });
+  assert.equal(uploadRes.status, 201);
+  const { upload } = await uploadRes.json();
+
+  const previewRes = await fetch(`${base}/api/servers/${id}/uploads/${upload.id}/selection-preview`);
+  assert.equal(previewRes.status, 200);
+  const preview = await previewRes.json();
+  assert.equal(preview.target, 'world.zip');
+  assert.equal(preview.currentSha256, null);
+  assert.ok(preview.warnings.some((w) => /without overwriting anything/.test(w)));
+
+  const selectRes = await fetch(`${base}/api/servers/${id}/operations/select`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      token: preview.token,
+      previewToken: preview.fingerprint,
+      uploadId: upload.id,
+      confirm: true,
+    }),
+  });
+  assert.equal(selectRes.status, 202);
+  const selectOp = await waitForOp(base, id, (await selectRes.json()).operation.id);
+  assert.equal(selectOp.status, 'succeeded', selectOp.message);
+  assert.ok(selectOp.warnings.some((w) => /No save archive existed in saves\//.test(w)));
+  assert.deepEqual(await readFile(join(world, 'saves', 'world.zip')), uploadedBytes);
+});

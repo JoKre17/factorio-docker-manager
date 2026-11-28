@@ -1469,6 +1469,7 @@ export class LifecycleController {
       activeEvaluation,
       { location: context.location, configuration: context.configuration },
       true,
+      { allowEmptySaves: true },
     );
     if (backupOutcome.status !== 'succeeded') {
       return {
@@ -1567,43 +1568,45 @@ export class LifecycleController {
         });
         currentId = restoredId;
 
-        const restoredEval = await this.#evaluate(restoredId);
-        const restoredProfile = await this.#restoreProfile(restoredEval.server);
-        if (!restoredEval.server || !restoredProfile) {
-          throw new OperationError('Downgraded container profile could not be verified before backup restore.', 409);
+        if (backupOutcome.hasSaves) {
+          const restoredEval = await this.#evaluate(restoredId);
+          const restoredProfile = await this.#restoreProfile(restoredEval.server);
+          if (!restoredEval.server || !restoredProfile) {
+            throw new OperationError('Downgraded container profile could not be verified before backup restore.', 409);
+          }
+          const restoreBundledCheck = (name) => isContainerBundledMod({
+            socketPath: this.#socketPath,
+            server: restoredEval.server,
+            modName: name,
+          });
+          const restorePreview = await this.#backups.previewRestore({
+            view: context.location.view,
+            child: context.location.child,
+            serverId: restoredId,
+            backupId: record.preChangeBackupId,
+            loadingMode: restoredProfile.loadingMode,
+            imageId: record.previousImageId,
+            isBundledMod: restoreBundledCheck,
+          });
+          await this.#backups.restore({
+            view: context.location.view,
+            child: context.location.child,
+            serverId: restoredId,
+            backupId: record.preChangeBackupId,
+            operationId: record.id,
+            loadingMode: restoredProfile.loadingMode,
+            imageId: record.previousImageId,
+            expectedFingerprint: restorePreview.fingerprint,
+            preChangeBackupId: record.preChangeBackupId,
+            isBundledMod: restoreBundledCheck,
+            recheck: async () => {},
+            onState: async (state) => {
+              if (state.recovery) record.recovery = state.recovery;
+              record.rollbackRecoveryState = state;
+              await this.#journal.update((current) => ({ ...current, [restoredId]: { ...current[restoredId], ...record } }));
+            },
+          });
         }
-        const restoreBundledCheck = (name) => isContainerBundledMod({
-          socketPath: this.#socketPath,
-          server: restoredEval.server,
-          modName: name,
-        });
-        const restorePreview = await this.#backups.previewRestore({
-          view: context.location.view,
-          child: context.location.child,
-          serverId: restoredId,
-          backupId: record.preChangeBackupId,
-          loadingMode: restoredProfile.loadingMode,
-          imageId: record.previousImageId,
-          isBundledMod: restoreBundledCheck,
-        });
-        await this.#backups.restore({
-          view: context.location.view,
-          child: context.location.child,
-          serverId: restoredId,
-          backupId: record.preChangeBackupId,
-          operationId: record.id,
-          loadingMode: restoredProfile.loadingMode,
-          imageId: record.previousImageId,
-          expectedFingerprint: restorePreview.fingerprint,
-          preChangeBackupId: record.preChangeBackupId,
-          isBundledMod: restoreBundledCheck,
-          recheck: async () => {},
-          onState: async (state) => {
-            if (state.recovery) record.recovery = state.recovery;
-            record.rollbackRecoveryState = state;
-            await this.#journal.update((current) => ({ ...current, [restoredId]: { ...current[restoredId], ...record } }));
-          },
-        });
 
         await controlContainer(this.#socketPath, restoredId, 'start', {
           graceSeconds: this.#grace,
@@ -2159,7 +2162,7 @@ export class LifecycleController {
   }
 
   async #applyConfig(id, record, before, context) {
-    const protectedBackup = await this.#backup(id, record, before, context, true);
+    const protectedBackup = await this.#backup(id, record, before, context, true, { allowEmptySaves: true });
     if (protectedBackup.status !== 'succeeded') {
       return {
         status: protectedBackup.status,
@@ -2233,7 +2236,7 @@ export class LifecycleController {
   }
 
   async #applyMods(id, record, before, context) {
-    const protectedBackup = await this.#backup(id, record, before, context, true);
+    const protectedBackup = await this.#backup(id, record, before, context, true, { allowEmptySaves: true });
     if (protectedBackup.status !== 'succeeded') {
       return {
         status: protectedBackup.status,
@@ -2326,7 +2329,7 @@ export class LifecycleController {
   }
 
   async #updatePlayerLists(id, record, before, context) {
-    const protectedBackup = await this.#backup(id, record, before, context, true);
+    const protectedBackup = await this.#backup(id, record, before, context, true, { allowEmptySaves: true });
     if (protectedBackup.status !== 'succeeded') {
       return {
         status: protectedBackup.status,
@@ -2366,7 +2369,7 @@ export class LifecycleController {
   }
 
   async #updateCredentials(id, record, before, context) {
-    const protectedBackup = await this.#backup(id, record, before, context, true);
+    const protectedBackup = await this.#backup(id, record, before, context, true, { allowEmptySaves: true });
     if (protectedBackup.status !== 'succeeded') {
       return {
         status: protectedBackup.status,
@@ -2468,7 +2471,7 @@ export class LifecycleController {
   }
 
   // A backup never starts the container, whatever its outcome.
-  async #backup(id, record, before, context, protectedBackup = false) {
+  async #backup(id, record, before, context, protectedBackup = false, { allowEmptySaves = false } = {}) {
     const unchanged = (value, other, fields) => fields.every((field) => same(value[field], other[field]));
     const recheck = async () => {
       let evaluation;
@@ -2494,7 +2497,7 @@ export class LifecycleController {
     const server = before.server;
     try {
       const summary = await this.#backups.create({
-        view: context.location.view, child: context.location.child, serverId: id, backupId: record.backupId, recheck,
+        view: context.location.view, child: context.location.child, serverId: id, backupId: record.backupId, recheck, allowEmptySaves,
         onPhase: (phase, message) => { record.phase = phase; record.message = message; },
         metadata: {
           createdAt: record.startedAt, operationId: record.id,
@@ -2503,8 +2506,17 @@ export class LifecycleController {
             exitCode: server.exitCode, startedAt: server.startedAt, finishedAt: server.finishedAt, restartPolicy: server.restartPolicy },
         },
       });
-      if (server.exitCode !== 0) record.warnings.push(`The container had exited with code ${server.exitCode}; the latest save may be incomplete.`);
-      return { status: 'succeeded', message: `Backup ${summary.id} was created and its copies verified (${summary.totalBytes} bytes; structural archive checks only, loadability is not verified). The server remains stopped.` };
+      const hasSaves = summary.saves.length > 0;
+      if (!hasSaves) {
+        record.warnings.push('No save archive existed in saves/ yet; the pre-change backup captured configuration and mod state only.');
+      } else if (server.exitCode !== null && server.exitCode !== 0) {
+        record.warnings.push(`The container had exited with code ${server.exitCode}; the latest save may be incomplete.`);
+      }
+      return {
+        status: 'succeeded',
+        hasSaves,
+        message: `Backup ${summary.id} was created and its copies verified (${summary.totalBytes} bytes; structural archive checks only, loadability is not verified). The server remains stopped.`,
+      };
     } catch (error) {
       if (!(error instanceof BackupError)) {
         console.error('Backup failed unexpectedly:', error.message);
@@ -2545,7 +2557,7 @@ export class LifecycleController {
   }
 
   async #restore(id, record, before, context) {
-    const protectedBackup = await this.#backup(id, record, before, context, true);
+    const protectedBackup = await this.#backup(id, record, before, context, true, { allowEmptySaves: true });
     if (protectedBackup.status !== 'succeeded') {
       return {
         status: protectedBackup.status,
@@ -2589,7 +2601,7 @@ export class LifecycleController {
   }
 
   async #select(id, record, before, context) {
-    const protectedBackup = await this.#backup(id, record, before, context, true);
+    const protectedBackup = await this.#backup(id, record, before, context, true, { allowEmptySaves: true });
     if (protectedBackup.status !== 'succeeded') {
       return { status: protectedBackup.status, message: `Selection was not applied because the protected backup failed. ${protectedBackup.message}` };
     }

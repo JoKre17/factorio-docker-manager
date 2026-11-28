@@ -1256,3 +1256,48 @@ test('API: reads container example defaults with fallback and applies/rolls back
   // Verify rollbackTargets carries human-readable label and rollback removes the created file
   assert.ok(op.rollbackTargets.some((target) => target.id === op.id && target.label === 'Update map-gen-settings.json'));
 });
+
+test('allows apply-config and update-player-lists with warnings on a fresh server without saves', async (t) => {
+  const env = await lab(t);
+  await rm(join(env.world, 'saves', 'world.zip'));
+  env.docker.status = 'created';
+  env.docker.exitCode = null;
+
+  const preview = await env.api(`/api/servers/${id}/config/preview`, {
+    method: 'POST',
+    body: {
+      templateId: null,
+      targetFile: 'map-gen-settings.json',
+      overrides: { starting_area: 1.5 },
+    },
+  });
+  assert.equal(preview.status, 200);
+
+  const applyRes = await env.api(`/api/servers/${id}/operations/apply-config`, {
+    method: 'POST',
+    body: {
+      token: preview.data.token,
+      previewToken: preview.data.fingerprint,
+      templateId: null,
+      targetFile: 'map-gen-settings.json',
+      overrides: { starting_area: 1.5 },
+      confirm: true,
+    },
+  });
+  assert.equal(applyRes.status, 202);
+  const cfgOp = await env.waitOperation();
+  assert.equal(cfgOp.status, 'succeeded', cfgOp.message);
+  assert.ok(cfgOp.warnings.some((w) => /No save archive existed in saves\//.test(w)));
+
+  const servers = await env.api('/api/servers');
+  const token = servers.data.servers.find((s) => s.id === id).lifecycle.playerLists.token;
+  const plRes = await env.api(`/api/servers/${id}/operations/update-player-lists`, {
+    method: 'POST',
+    body: { token, confirm: true, whitelist: ['freshplayer'], adminlist: [], banlist: [] },
+  });
+  assert.equal(plRes.status, 202);
+  const plOp = await env.waitOperation();
+  assert.equal(plOp.status, 'succeeded', plOp.message);
+  assert.ok(plOp.warnings.some((w) => /No save archive existed in saves\//.test(w)));
+  assert.deepEqual(JSON.parse(await readFile(join(env.world, 'config', 'server-whitelist.json'), 'utf8')), ['freshplayer']);
+});

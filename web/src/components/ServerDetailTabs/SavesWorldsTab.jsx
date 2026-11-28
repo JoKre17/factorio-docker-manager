@@ -711,7 +711,12 @@ export function SavesWorldsTab({ server, busyAction, actions, onRefreshServers }
         }
         details={
           activateModal
-            ? `Staged archive SHA-256: ${activateModal.preview.uploadSha256}\nCurrent ${activateModal.preview.target} SHA-256: ${activateModal.preview.currentSha256}\nMode note: Because this container uses fixed SAVE_NAME mode (${activateModal.preview.target}), the active file is copied into ${activateModal.preview.target} and kept in staging until the next server start verifies its hash.`
+            ? [
+                `Staged archive SHA-256: ${activateModal.preview.uploadSha256}`,
+                `Current ${activateModal.preview.target} SHA-256: ${activateModal.preview.currentSha256 ?? '(none yet — will be created)'}`,
+                `Mode note: Because this container uses fixed SAVE_NAME mode (${activateModal.preview.target}), the active file is copied into ${activateModal.preview.target} and kept in staging until the next server start verifies its hash.`,
+                ...(activateModal.preview.warnings?.map((w) => `Warning: ${w}`) ?? []),
+              ].join('\n')
             : null
         }
         confirmLabel="Install as Active Save"

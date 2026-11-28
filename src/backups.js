@@ -380,7 +380,8 @@ function validManifest(manifest, id, serverId) {
     && new Set(list.map((file) => file.name)).size === list.length;
   const valid = manifest?.version === 1 && manifest.id === id && manifest.serverId === serverId
     && typeof manifest.createdAt === 'string' && typeof manifest.completedAt === 'string'
-    && files(manifest.saves) && manifest.saves.length > 0 && files(manifest.config?.files) && manifest.mods
+    && (manifest.allowEmptySaves === undefined || typeof manifest.allowEmptySaves === 'boolean')
+    && files(manifest.saves) && (manifest.saves.length > 0 || manifest.allowEmptySaves === true) && files(manifest.config?.files) && manifest.mods
     && files(manifest.mods.files) && files(manifest.mods.copied) && manifest.mods.selfContained === false && Number.isSafeInteger(manifest.totalBytes) && manifest.source
     && Array.isArray(manifest.notes)
     && (manifest.protected === undefined || typeof manifest.protected === 'boolean')
@@ -765,25 +766,29 @@ export class BackupStore {
         snapshots.push({ signature: snapshot.signature, hashes });
       }
       const current = snapshots[0].hashes.find((file) => file.name === target);
-      if (!current || !targetEntry) throw fail(`The configured fixed save "${target}" is missing; selection is blocked.`);
-      const pin = await openSaveMetadataDescriptor(folders[0], target);
-      let reader;
-      try {
-        const info = await pin.stat({ bigint: true });
-        if (!info.isFile() || key(info) !== targetEntry.key || await mountId(pin) !== mount) {
-          throw fail('The current fixed save changed during validation.');
+      const warnings = [];
+      if (current && targetEntry) {
+        const pin = await openSaveMetadataDescriptor(folders[0], target);
+        let reader;
+        try {
+          const info = await pin.stat({ bigint: true });
+          if (!info.isFile() || key(info) !== targetEntry.key || await mountId(pin) !== mount) {
+            throw fail('The current fixed save changed during validation.');
+          }
+          reader = await open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
+          try { await validateUploadZip(reader, targetEntry.size); } catch (error) {
+            if (error instanceof UploadError) throw fail(`The current fixed save is unsupported or invalid: ${error.message}`);
+            throw error;
+          }
+          if (key(await reader.stat({ bigint: true })) !== targetEntry.key) {
+            throw fail('The current fixed save changed during validation.');
+          }
+        } finally {
+          await reader?.close().catch(() => {});
+          await pin.close().catch(() => {});
         }
-        reader = await open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
-        try { await validateUploadZip(reader, targetEntry.size); } catch (error) {
-          if (error instanceof UploadError) throw fail(`The current fixed save is unsupported or invalid: ${error.message}`);
-          throw error;
-        }
-        if (key(await reader.stat({ bigint: true })) !== targetEntry.key) {
-          throw fail('The current fixed save changed during validation.');
-        }
-      } finally {
-        await reader?.close().catch(() => {});
-        await pin.close().catch(() => {});
+      } else {
+        warnings.push(`No existing save "${target}" was found; activating this upload will create it as the initial save without overwriting anything.`);
       }
       upload = await this.#verifiedUpload(root, mount, serverId, uploadId);
       const freshData = await openDir(root, child, { mount });
@@ -804,8 +809,8 @@ export class BackupStore {
       })).digest('hex');
       return {
         uploadId, uploadName: upload.manifest.name, target, uploadSha256: upload.manifest.sha256,
-        currentSha256: current.sha256, liveCounts: snapshots.map((snapshot) => snapshot.hashes.length),
-        totalBytes, fingerprint,
+        currentSha256: current?.sha256 ?? null, liveCounts: snapshots.map((snapshot) => snapshot.hashes.length),
+        totalBytes, warnings, fingerprint,
       };
     } catch (error) {
       throw describe(error);
@@ -853,14 +858,16 @@ export class BackupStore {
         config: await scan(config, 'live configuration', this.#limits.maxConfigFiles, context.mount),
         mods: await scan(mods, 'live mods', this.#limits.maxModEntries, context.mount),
       };
-      saved = await this.#verifiedBackup(context, backupId, serverId);
+      saved = await this.#verifiedBackup(context, backupId, serverId, { requireModList: !uploadId });
       let manifest = saved.manifest;
       if (typeof imageId !== 'string' || imageId.length === 0 || manifest.source.imageId !== imageId) {
         throw fail('The backup was created from a different or unidentified Factorio image; restore requires an exact image ID match.');
       }
+      const emptyFreshMods = Boolean(uploadId && manifest.mods.files.length === 0
+        && !manifest.mods.copied.some((file) => file.name === 'mod-list.json'));
       if (!manifest.config.present || !manifest.mods.present
-        || !manifest.mods.copied.some((file) => file.name === 'mod-list.json')
-        || !Array.isArray(manifest.mods.enabled)) {
+        || (!emptyFreshMods && (!manifest.mods.copied.some((file) => file.name === 'mod-list.json')
+          || !Array.isArray(manifest.mods.enabled)))) {
         throw fail('This backup lacks the required configuration or mod-list metadata; restore was blocked.');
       }
 
@@ -883,7 +890,7 @@ export class BackupStore {
         }
         presentHashes.push(required.name);
       }
-      for (const name of manifest.mods.enabled) {
+      for (const name of manifest.mods.enabled ?? []) {
         if (BUNDLED_DLC_MOD_SET.has(name)) continue;
         const prefix = `${name}_`;
         if (hashOnly.some((file) => file.name.startsWith(prefix) && /\.zip$/i.test(file.name))) continue;
@@ -904,7 +911,7 @@ export class BackupStore {
         if (!loadingMode.saveName) throw fail('The upstream fixed-save mode has no SAVE_NAME; restore was blocked.');
         const filename = loadingMode.saveName.endsWith('.zip')
           ? loadingMode.saveName : `${loadingMode.saveName}.zip`;
-        if (!saveNames.includes(filename)) {
+        if (!uploadId && !saveNames.includes(filename)) {
           throw fail(`The backup does not contain the configured fixed save "${filename}"; restore was blocked.`);
         }
         willLoad = filename;
@@ -913,12 +920,13 @@ export class BackupStore {
       if (uploadId) {
         if (loadingMode.loadLatestSave) throw fail('Uploaded save activation requires fixed-name mode.');
         upload = await this.#verifiedUpload(context.root, context.mount, serverId, uploadId);
-        manifest = {
-          ...manifest,
-          saves: manifest.saves.map((file) => file.name === willLoad
-            ? { name: file.name, size: upload.manifest.size, sha256: upload.manifest.sha256, archive: 'central-directory-ok' }
-            : file),
+        const uploadedEntry = {
+          name: willLoad, size: upload.manifest.size, sha256: upload.manifest.sha256, archive: 'central-directory-ok',
         };
+        const updatedSaves = manifest.saves.some((file) => file.name === willLoad)
+          ? manifest.saves.map((file) => (file.name === willLoad ? uploadedEntry : file))
+          : [...manifest.saves, uploadedEntry].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        manifest = { ...manifest, saves: updatedSaves };
       }
 
       const stageBytes = manifest.saves.concat(manifest.config.files, manifest.mods.copied)
@@ -1137,7 +1145,7 @@ export class BackupStore {
       backupContext = await this.#open(view, serverId, false);
       if (!backupContext.directory || backupContext.mount !== mount) throw fail('The protected pre-change backup is unavailable.');
       protectedBackup = await this.#verifiedBackup(backupContext, recovery.backupId, serverId, {
-        requireModList: !recovery.directories,
+        requireModList: false,
       });
       const expectedFiles = {
         saves: protectedBackup.manifest.saves,
@@ -1595,7 +1603,7 @@ export class BackupStore {
 
   // Reopens every path from the root and requires the same directories (and the same optional absences)
   // as the pinned handles, so a renamed or newly created directory cannot hide behind old descriptors.
-  async #revalidate({ view, child, serverId, mount, original, scanLimits }) {
+  async #revalidate({ view, child, serverId, mount, original, scanLimits, allowEmptySaves = false }) {
     const changed = () => fail('The data directories were replaced, created or removed during the backup; it is not a consistent offline snapshot.');
     const opened = [];
     try {
@@ -1607,7 +1615,7 @@ export class BackupStore {
       opened.push(data);
       if (!await sameDirectory(data, original.data)) throw changed();
       const result = {};
-      for (const [name, label, max, required] of [['saves', 'saves', scanLimits.maxSaves, true],
+      for (const [name, label, max, required] of [['saves', 'saves', scanLimits.maxSaves, !allowEmptySaves],
         ['config', 'config', scanLimits.maxConfigFiles, false], ['mods', 'mods', scanLimits.maxModEntries, false]]) {
         const handle = await openDir(data, name, { mount, optional: !required });
         if (handle) opened.push(handle);
@@ -1621,7 +1629,7 @@ export class BackupStore {
   }
 
   // Copies into a private staging directory, verifies it, re-checks the source, and only then commits with a rename.
-  async create({ view, child, serverId, backupId, metadata, recheck, onPhase = () => {} }) {
+  async create({ view, child, serverId, backupId, metadata, recheck, onPhase = () => {}, allowEmptySaves = false }) {
     if (!backupIdPattern.test(backupId)) throw fail('Invalid backup identifier.');
     const handles = [];
     const track = (handle) => { handles.push(handle); return handle; };
@@ -1637,7 +1645,8 @@ export class BackupStore {
       if ((await data.stat()).uid !== process.geteuid()) {
         throw fail('The server data directory ownership changed; backups were blocked.');
       }
-      const saves = track(await openDir(data, 'saves', { mount }));
+      const saves = await openDir(data, 'saves', { mount, optional: allowEmptySaves });
+      if (saves) track(saves);
       const config = await openDir(data, 'config', { mount, optional: true });
       if (config) track(config);
       const mods = await openDir(data, 'mods', { mount, optional: true });
@@ -1646,12 +1655,14 @@ export class BackupStore {
       onPhase('scanning', 'Scanning saves, configuration and mod metadata.');
       const limits = this.#limits;
       const scanAll = async () => ({
-        saves: await scan(saves, 'saves', limits.maxSaves, mount),
+        saves: saves ? await scan(saves, 'saves', limits.maxSaves, mount) : null,
         config: config ? await scan(config, 'config', limits.maxConfigFiles, mount) : null,
         mods: mods ? await scan(mods, 'mods', limits.maxModEntries, mount) : null,
       });
       const sources = await scanAll();
-      if (!sources.saves.entries.some((entry) => /\.zip$/i.test(entry.name))) {
+      const saveEntries = sources.saves?.entries ?? [];
+      const hasSaveArchive = saveEntries.some((entry) => /\.zip$/i.test(entry.name));
+      if (!hasSaveArchive && !allowEmptySaves) {
         throw fail('The saves directory contains no save archive to back up.');
       }
       const modCopies = (sources.mods?.entries ?? []).filter((entry) => smallModFiles.has(entry.name));
@@ -1659,7 +1670,7 @@ export class BackupStore {
         throw fail('A configuration or mod settings file is too large to back up safely.');
       }
       const copies = [
-        ...sources.saves.entries.map((entry) => ['saves', saves, entry]),
+        ...saveEntries.map((entry) => ['saves', saves, entry]),
         ...(sources.config?.entries ?? []).map((entry) => ['config', config, entry]),
         ...modCopies.map((entry) => ['mods', mods, entry]),
       ];
@@ -1725,11 +1736,12 @@ export class BackupStore {
         completedAt: new Date().toISOString(),
         operationId: metadata.operationId,
         protected: metadata.protected === true,
+        ...(allowEmptySaves && !hasSaveArchive ? { allowEmptySaves: true } : {}),
         consistency: 'offline-container-exited-before-and-after-copy',
         source: metadata.source,
         saves: results.saves.map(({ name, size, sha256, archive }) => ({
           name, size, sha256, archive,
-          mtimeNs: sources.saves.entries.find((entry) => entry.name === name).mtimeNs,
+          mtimeNs: saveEntries.find((entry) => entry.name === name).mtimeNs,
         })),
         config: {
           present: Boolean(config),
@@ -1746,6 +1758,7 @@ export class BackupStore {
         },
         totalBytes,
         notes: [
+          ...(!hasSaveArchive ? ['No save archive existed at backup time; this backup records configuration and mod metadata only.'] : []),
           'Archive checks are structural only and do not establish that Factorio can load a save.',
           'Mod archives are NOT copied; only their sha256 hashes are recorded. This backup is not self-contained for modded worlds, and a restore must fail closed unless every listed mod file with an identical hash is available.',
           'Configuration files are copied privately; their contents and the container environment are never exposed.',
@@ -1762,7 +1775,9 @@ export class BackupStore {
       onPhase('committing', 'Rechecking the container and data before committing the backup.');
       await recheck();
       const rescanned = await scanAll();
-      const fresh = await this.#revalidate({ view, child, serverId, mount, original: { root: context.root, backupDir, data, saves, config, mods }, scanLimits: limits });
+      const fresh = await this.#revalidate({
+        view, child, serverId, mount, original: { root: context.root, backupDir, data, saves, config, mods }, scanLimits: limits, allowEmptySaves,
+      });
       for (const group of ['saves', 'config', 'mods']) {
         if (rescanned[group]?.signature !== sources[group]?.signature || fresh[group]?.signature !== sources[group]?.signature) {
           throw fail(`The ${group} directory changed during the backup; it is not a consistent offline snapshot.`);

@@ -933,3 +933,63 @@ test('API: allows upload, deployment, inspection, rollback, and deletion of mods
   assert.equal(del.status, 200);
   assert.equal(del.data.deleted.filename, 'Some Mod_1.0.0.zip');
 });
+
+test('API: allows applying mods and rolling back on a fresh unstarted server with empty saves and mods', async (t) => {
+  const { world, docker, api, waitOperation } = await lab(t);
+  await rm(join(world, 'saves', 'world.zip'));
+  docker.status = 'created';
+  docker.exitCode = null;
+
+  const helperZip = makeModZip({
+    name: 'starter-mod',
+    version: '1.0.0',
+    title: 'Starter Mod',
+    author: 'Tester',
+    factorio_version: '2.1',
+  });
+  assert.equal((await api('/api/mods', { method: 'POST', body: helperZip })).status, 201);
+
+  const plan = { install: [{ name: 'starter-mod', version: '1.0.0' }] };
+  const preview = await api(`/api/servers/${id}/mods/preview`, { method: 'POST', body: plan });
+  assert.equal(preview.status, 200);
+  assert.deepEqual(preview.data.filesToAdd.map((f) => f.filename), ['starter-mod_1.0.0.zip']);
+
+  const applyRes = await api(`/api/servers/${id}/operations/apply-mods`, {
+    method: 'POST',
+    body: { token: preview.data.token, previewToken: preview.data.fingerprint, confirm: true, ...plan },
+  });
+  assert.equal(applyRes.status, 202);
+  const applyOp = await waitOperation();
+  assert.equal(applyOp.status, 'succeeded', applyOp.message);
+  assert.ok(applyOp.warnings.some((w) => /No save archive existed in saves\//.test(w)));
+  assert.equal(applyOp.warnings.some((w) => /code null/.test(w)), false);
+
+  await assert.doesNotReject(stat(join(world, 'mods', 'starter-mod_1.0.0.zip')));
+  const modList = JSON.parse(await readFile(join(world, 'mods', 'mod-list.json'), 'utf8'));
+  assert.ok(modList.mods.some((m) => m.name === 'starter-mod' && m.enabled === true));
+
+  const backups = await api(`/api/servers/${id}/backups`);
+  assert.equal(backups.status, 200);
+  const preChange = backups.data.backups.find((b) => b.id === applyOp.preChangeBackupId);
+  assert.ok(preChange);
+  assert.equal(preChange.protected, true);
+  assert.deepEqual(preChange.saves, []);
+
+  // Rollback restores empty mods state cleanly.
+  const rbPreview = await api(`/api/servers/${id}/operations/${applyOp.id}/rollback-preview`);
+  assert.equal(rbPreview.status, 200);
+  const rbExec = await api(`/api/servers/${id}/operations/rollback`, {
+    method: 'POST',
+    body: {
+      token: rbPreview.data.token,
+      previewToken: rbPreview.data.fingerprint,
+      restoreOperationId: applyOp.id,
+      confirm: true,
+    },
+  });
+  assert.equal(rbExec.status, 202);
+  const rbOp = await waitOperation();
+  assert.equal(rbOp.status, 'succeeded', rbOp.message);
+  await assert.rejects(stat(join(world, 'mods', 'starter-mod_1.0.0.zip')));
+  await assert.rejects(stat(join(world, 'mods', 'mod-list.json')));
+});
