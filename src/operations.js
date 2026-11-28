@@ -223,15 +223,20 @@ function previousBlock(record) {
   return null;
 }
 
+function summarizeReasons(items, noun) {
+  if (items.length <= 2) return items.join(' ');
+  return `${items.slice(0, 2).join(' ')} (+${items.length - 2} more ${noun}; see Ownership diagnostics.)`;
+}
+
 export function lifecycleFor(evaluation, record, journalError = null) {
   const { server, ownership, drift } = evaluation;
   const portConflicts = evaluation.networking?.conflicts ?? server.networking?.conflicts ?? [];
   let blockedReason = null;
   if (journalError) blockedReason = `${journalError} Lifecycle controls fail closed.`;
   else if (previousBlock(record)) blockedReason = previousBlock(record);
-  else if (ownership.conflicts.length) blockedReason = `Mount conflict: ${ownership.conflicts.join(' ')}`;
+  else if (ownership.conflicts.length) blockedReason = `Mount conflict: ${summarizeReasons(ownership.conflicts, 'conflicts')}`;
   else if (ownership.status !== 'verified') {
-    blockedReason = `Ownership is not verified under the supported model. ${ownership.issues.join(' ')}`.trim();
+    blockedReason = `Ownership is not verified under the supported model. ${summarizeReasons(ownership.issues, 'issues')}`.trim();
   } else if (drift.length) blockedReason = 'The container changed since registration; review the changes before controlling it.';
 
   const portConflictReason = portConflicts.length

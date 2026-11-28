@@ -790,3 +790,85 @@ test('DELETE /api/servers/:id/container removes stopped adopted or unadopted con
   const listed = await (await fetch(`${base}/api/servers`)).json();
   assert.deepEqual(listed.servers.map((s) => s.id), [idRun]);
 });
+
+test('createApp passes allowSharedHost to ownership verification while preserving strict default', { skip: process.getuid() === 0 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'factorio-shared-host-'));
+  const view = join(directory, 'view');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(view, { mode: 0o700 });
+  await mkdir(join(view, 'one'));
+  const socketPath = join(directory, 'docker.sock');
+  const id = 'a'.repeat(64);
+  const selfId = 'b'.repeat(12);
+  const managerId = 'b'.repeat(64);
+  const mount = { Type: 'bind', Source: '/host-data/one', Destination: '/factorio', RW: true };
+  const managerMount = { Type: 'bind', Source: '/host-data', Destination: view, RW: true, Propagation: 'rprivate' };
+  const docker = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/info') return response.end(JSON.stringify({ OSType: 'linux', SecurityOptions: [] }));
+    if (request.url === '/containers/json?all=1') return response.end(JSON.stringify([
+      { Id: id, Image: 'factoriotools/factorio:stable', Ports: [], Mounts: [mount] },
+      { Id: managerId, Image: 'manager', Mounts: [managerMount] },
+      {
+        Id: 'c'.repeat(64),
+        Names: ['/ix-plex-plex-1'],
+        State: 'running',
+        Image: 'plexinc/pms-docker',
+        Mounts: [
+          { Type: 'bind', Source: '/mnt/hdd_pool/media/movies', Destination: '/movies', RW: false },
+          { Type: 'volume', Name: 'ix-plex_plex-logs', Source: '/var/lib/docker/volumes/ix-plex_plex-logs/_data', Destination: '/logs', RW: true },
+        ],
+      },
+    ]));
+    if (request.url === `/containers/${id}/json`) return response.end(JSON.stringify({
+      Id: id, Image: 'image-id', Name: '/one', State: { Status: 'exited', Running: false, ExitCode: 0 },
+      Config: { Image: 'factoriotools/factorio:stable', Env: [] },
+      HostConfig: { RestartPolicy: { Name: 'no' }, NetworkMode: 'bridge', PortBindings: null }, Mounts: [mount],
+    }));
+    if (request.url === `/containers/${selfId}/json`) return response.end(JSON.stringify({
+      Id: managerId, Config: { Hostname: selfId }, Mounts: [managerMount],
+    }));
+    if (request.url === '/volumes/ix-plex_plex-logs') return response.end(JSON.stringify({
+      Name: 'ix-plex_plex-logs', Driver: 'local', Scope: 'local',
+      Mountpoint: '/var/lib/docker/volumes/ix-plex_plex-logs/_data', Options: null,
+    }));
+    response.writeHead(404); response.end();
+  });
+  await listen(docker, socketPath);
+
+  const strictApp = createApp({
+    dockerSocketPath: socketPath,
+    stateFilePath: join(directory, 'strict-state.json'),
+    dataView: view,
+    selfId,
+    allowSharedHost: false,
+    readMountInfo: async () => `1 0 0:1 / ${view} rw - zfs /dev/test rw\n`,
+  });
+  const sharedApp = createApp({
+    dockerSocketPath: socketPath,
+    stateFilePath: join(directory, 'shared-state.json'),
+    dataView: view,
+    selfId,
+    allowSharedHost: true,
+    readMountInfo: async () => `1 0 0:1 / ${view} rw - zfs /dev/test rw\n`,
+  });
+  await Promise.all([listen(strictApp, 0, '127.0.0.1'), listen(sharedApp, 0, '127.0.0.1')]);
+  t.after(async () => {
+    await close(strictApp);
+    await close(sharedApp);
+    await close(docker);
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  assert.equal((await fetch(`http://127.0.0.1:${strictApp.address().port}/api/servers/${id}/adopt`, { method: 'POST' })).status, 201);
+  assert.equal((await fetch(`http://127.0.0.1:${sharedApp.address().port}/api/servers/${id}/adopt`, { method: 'POST' })).status, 201);
+
+  const strictServers = (await (await fetch(`http://127.0.0.1:${strictApp.address().port}/api/servers`)).json()).servers;
+  assert.equal(strictServers[0].ownership.status, 'unverified');
+  assert.equal(strictServers[0].ownership.sharedHostMode, false);
+
+  const sharedServers = (await (await fetch(`http://127.0.0.1:${sharedApp.address().port}/api/servers`)).json()).servers;
+  assert.equal(sharedServers[0].ownership.status, 'verified');
+  assert.equal(sharedServers[0].ownership.sharedHostMode, true);
+  assert.deepEqual(sharedServers[0].ownership.diagnostics, []);
+});

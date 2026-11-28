@@ -297,3 +297,111 @@ test('reports nested mount paths and exact filesystem types in view diagnostics'
   assert.equal(nestedDiag.mountDestination, `${view}/world`);
   assert.match(nestedDiag.message, /\/world/);
 });
+
+test('allowSharedHost verifies when unrelated containers and exited manager Swarm tasks are disjoint, while failing closed on overlaps and symlinks', { skip: process.getuid() === 0 }, async (t) => {
+  const { view, server, containers, context } = await fixture(t);
+  context.self.Config.Labels = { 'com.docker.swarm.service.id': 'swarm-service-id' };
+  context.volumes.set('ix-nextcloud_redis-data', {
+    Name: 'ix-nextcloud_redis-data',
+    Driver: 'local',
+    Scope: 'local',
+    Mountpoint: '/var/lib/docker/volumes/ix-nextcloud_redis-data/_data',
+    Options: null,
+  });
+  context.volumes.set('bind-outside', {
+    Name: 'bind-outside',
+    Driver: 'local',
+    Scope: 'local',
+    Mountpoint: '/var/lib/docker/volumes/bind-outside/_data',
+    Options: { type: 'none', o: 'bind', device: '/mnt/other/outside-bind' },
+  });
+  containers.push(
+    {
+      Id: `${'d'.repeat(12)}${'0'.repeat(52)}`,
+      Names: ['/ix-nextcloud-nextcloud-1'],
+      State: 'running',
+      Mounts: [
+        { Type: 'bind', Source: '/mnt/.ix-apps/app_mounts/nextcloud/data', Destination: '/var/www/html/data', RW: true },
+        { Type: 'volume', Name: 'ix-nextcloud_redis-data', Source: '/var/lib/docker/volumes/ix-nextcloud_redis-data/_data', Destination: '/data', RW: true },
+        { Type: 'volume', Name: 'bind-outside', Source: '/var/lib/docker/volumes/bind-outside/_data', Destination: '/ext', RW: true },
+      ],
+    },
+    {
+      Id: `${'e'.repeat(12)}${'0'.repeat(52)}`,
+      Names: ['/traefik_traefik.1.xyz'],
+      State: 'running',
+      Mounts: [
+        { Type: 'bind', Source: '/var/run/docker.sock', Destination: '/var/run/docker.sock', RW: false },
+      ],
+    },
+    {
+      Id: `${'f'.repeat(12)}${'0'.repeat(52)}`,
+      Names: ['/factorio-manager_manager.1.old'],
+      State: 'exited',
+      Labels: { 'com.docker.swarm.service.id': 'swarm-service-id' },
+      Mounts: [
+        { Type: 'bind', Source: '/host-data', Destination: view, RW: true },
+        { Type: 'bind', Source: '/var/run/docker.sock', Destination: '/unavailable-socket', RW: true },
+      ],
+    },
+  );
+
+  // Strict default mode blocks these external/Swarm mounts.
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+
+  // Opt-in shared-host mode verifies cleanly.
+  context.allowSharedHost = true;
+  let result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'verified');
+  assert.equal(result.sharedHostMode, true);
+  assert.deepEqual(result.diagnostics, []);
+
+  // Any overlap with root or server directory still triggers conflict.
+  const overlapContainer = {
+    Id: `${'1'.repeat(12)}${'0'.repeat(52)}`,
+    Names: ['/sneaky-overlap'],
+    State: 'running',
+    Mounts: [{ Type: 'bind', Source: '/host-data/world/nested', Destination: '/data', RW: true }],
+  };
+  containers.push(overlapContainer);
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+
+  // Mounting a parent of root (/) also still triggers conflict.
+  overlapContainer.Mounts[0].Source = '/';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+
+  // Symlink inside dedicated data root still triggers conflict.
+  await symlink('world', join(view, 'alias'));
+  overlapContainer.Mounts[0].Source = '/host-data/alias';
+  result = await ownershipFor(server, containers, context);
+  assert.equal(result.status, 'conflict');
+  assert.ok(result.issues.some((issue) => /Symlinks/.test(issue)));
+
+  // Unnormalized path under root still fails closed as unverified.
+  overlapContainer.Mounts[0].Source = '/host-data/world/../other';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'unverified');
+  containers.pop();
+
+  // Named volume with a bind device pointing inside server dir still triggers conflict even with invalid options.
+  context.volumes.set('sneaky-bind-vol', {
+    Name: 'sneaky-bind-vol',
+    Driver: 'local',
+    Scope: 'local',
+    Mountpoint: '/var/lib/docker/volumes/sneaky-bind-vol/_data',
+    Options: { type: 'none', o: 'bind,rw', device: '/host-data/world' },
+  });
+  containers.push({
+    Id: `${'2'.repeat(12)}${'0'.repeat(52)}`,
+    Names: ['/sneaky-volume'],
+    State: 'running',
+    Mounts: [
+      { Type: 'volume', Name: 'sneaky-bind-vol', Source: '/var/lib/docker/volumes/sneaky-bind-vol/_data', Destination: '/data', RW: true },
+    ],
+  });
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+  containers.pop();
+
+  // A running Swarm duplicate task with the same service ID is NOT exempted.
+  containers[containers.length - 1].State = 'running';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+});

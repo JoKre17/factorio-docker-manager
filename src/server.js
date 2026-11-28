@@ -277,6 +277,7 @@ export function createApp({
   dockerSocketPath = '/var/run/docker.sock',
   stateFilePath = process.env.STATE_FILE || '/data/registrations.json',
   dataView = process.env.DEDICATED_DATA_ENABLED === '1' ? '/managed-data' : null,
+  allowSharedHost = parseOptionalBoolean('ALLOW_SHARED_HOST', process.env.ALLOW_SHARED_HOST, false),
   selfId = process.env.HOSTNAME,
   readMountInfo,
   operationsFilePath = join(dirname(stateFilePath), 'operations.json'),
@@ -353,7 +354,14 @@ export function createApp({
   async function inventory() {
     const result = await discoverInventory(dockerSocketPath, { selfId: dataView ? selfId : null });
     result.ownershipContext = dataView
-      ? { ...result.ownershipContext, selfId, view: dataView, socketPath: dockerSocketPath, readMountInfo }
+      ? {
+        ...result.ownershipContext,
+        selfId,
+        view: dataView,
+        socketPath: dockerSocketPath,
+        readMountInfo,
+        allowSharedHost: Boolean(allowSharedHost),
+      }
       : null;
     return result;
   }
