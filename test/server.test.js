@@ -582,6 +582,10 @@ test('verifies a scoped volume through Docker inspection and detects backend map
   server = await inventory();
   assert.equal(server.ownership.status, 'unverified');
   assert.ok(server.ownership.issues.some((issue) => /filesystem type/.test(issue)));
+  filesystemType = 'zfs';
+  server = await inventory();
+  assert.equal(server.ownership.status, 'verified');
+  assert.equal(server.managementBlocked, false);
   filesystemType = 'ext4';
   await chmod(join(view, 'one'), 0o500);
   server = await inventory();

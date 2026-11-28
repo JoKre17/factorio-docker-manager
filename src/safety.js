@@ -120,8 +120,8 @@ async function checkView(view, issues, readMountInfo = () => readFile('/proc/sel
       issues.add('The dedicated data view is not a unique filesystem mount.');
       return false;
     }
-    if (!['ext4', 'xfs', 'btrfs'].includes(filesystemType)) {
-      issues.add('The dedicated data view has an unsupported or unknown filesystem type; use a local ext4, xfs, or btrfs filesystem.');
+    if (!['ext4', 'xfs', 'btrfs', 'zfs'].includes(filesystemType)) {
+      issues.add('The dedicated data view has an unsupported or unknown filesystem type; use a local ext4, xfs, btrfs, or zfs filesystem.');
       return false;
     }
     return true;

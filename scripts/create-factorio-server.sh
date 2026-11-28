@@ -8,8 +8,7 @@ set -eu
 #   DEDICATED_DATA_DIR=/srv/factorio-data ./scripts/create-factorio-server.sh \
 #     --name world-a --port 34197 [--image factoriotools/factorio:stable] \
 #     [--rcon-port 27015] [--save-mode fixed|latest] [--save-name world] \
-#     [--traefik-entrypoint factorio-34197] [--traefik-network traefik-public] \
-#     [--hostname world-a.example.com]
+#     [--public-endpoint world-a.example.com]
 
 NAME=""
 GAME_PORT="34197"
@@ -17,9 +16,7 @@ RCON_PORT=""
 IMAGE="factoriotools/factorio:stable"
 SAVE_MODE="fixed"
 SAVE_NAME="world"
-TRAEFIK_ENTRYPOINT=""
-TRAEFIK_NETWORK="traefik-public"
-HOSTNAME=""
+PUBLIC_ENDPOINT=""
 UID_VAL="${MANAGER_UID:-$(id -u)}"
 GID_VAL="${MANAGER_GID:-$(id -g)}"
 DATA_DIR="${DEDICATED_DATA_DIR:-}"
@@ -32,12 +29,11 @@ while [ "$#" -gt 0 ]; do
     --image) IMAGE="$2"; shift 2 ;;
     --save-mode) SAVE_MODE="$2"; shift 2 ;;
     --save-name) SAVE_NAME="$2"; shift 2 ;;
-    --traefik-entrypoint) TRAEFIK_ENTRYPOINT="$2"; shift 2 ;;
-    --traefik-network) TRAEFIK_NETWORK="$2"; shift 2 ;;
-    --hostname) HOSTNAME="$2"; shift 2 ;;
+    --public-endpoint) PUBLIC_ENDPOINT="$2"; shift 2 ;;
+    --hostname) PUBLIC_ENDPOINT="${2}:${GAME_PORT}"; shift 2 ;;
     --data-dir) DATA_DIR="$2"; shift 2 ;;
     -h|--help)
-      sed -n '3,14p' "$0"
+      sed -n '3,13p' "$0"
       exit 0
       ;;
     *)
@@ -95,25 +91,9 @@ fi
   echo "      GENERATE_NEW_SAVE: \"false\""
   echo "    volumes:"
   echo "      - \"${TARGET_DIR}:/factorio:rw\""
-  if [ -n "$TRAEFIK_ENTRYPOINT" ] || [ -n "$HOSTNAME" ]; then
+  if [ -n "$PUBLIC_ENDPOINT" ]; then
     echo "    labels:"
-    if [ -n "$TRAEFIK_ENTRYPOINT" ]; then
-      echo "      \"traefik.enable\": \"true\""
-      echo "      \"traefik.udp.routers.factorio-${NAME}.entrypoints\": \"${TRAEFIK_ENTRYPOINT}\""
-      echo "      \"traefik.udp.routers.factorio-${NAME}.service\": \"factorio-${NAME}\""
-      echo "      \"traefik.udp.services.factorio-${NAME}.loadbalancer.server.port\": \"34197\""
-    fi
-    if [ -n "$HOSTNAME" ]; then
-      echo "      \"factorio-docker-manager.advertised-endpoint\": \"${HOSTNAME}:${GAME_PORT}\""
-    fi
-  fi
-  if [ -n "$TRAEFIK_ENTRYPOINT" ]; then
-    echo "    networks:"
-    echo "      - ${TRAEFIK_NETWORK}"
-    echo ""
-    echo "networks:"
-    echo "  ${TRAEFIK_NETWORK}:"
-    echo "    external: true"
+    echo "      \"factorio-docker-manager.advertised-endpoint\": \"${PUBLIC_ENDPOINT}\""
   fi
 } > "$OUT_FILE"
 

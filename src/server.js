@@ -34,7 +34,6 @@ import {
   checkServerCreationConflicts,
   cleanupServerDirectories,
   createServerDirectories,
-  loadTraefikTemplate,
   renderFactorioCompose,
   ServerCreationError,
   ServerTemplateStore,
@@ -285,7 +284,6 @@ export function createApp({
   retentionFilePath = join(dirname(stateFilePath), 'retention-policies.json'),
   updatePoliciesFilePath = join(dirname(stateFilePath), 'update-policies.json'),
   serverTemplatesFilePath = join(dirname(stateFilePath), 'server-templates.json'),
-  traefikTemplateFilePath = process.env.TRAEFIK_TEMPLATE_FILE || null,
   auditFilePath = join(dirname(stateFilePath), 'audit.jsonl'),
   auth = null,
   nowFn = () => new Date(),
@@ -888,14 +886,11 @@ export function createApp({
       }
       if (request.method === 'GET') {
         try {
-          const [loaded, defaults, dockerHost] = await Promise.all([
-            loadTraefikTemplate(traefikTemplateFilePath),
+          const [defaults, dockerHost] = await Promise.all([
             serverTemplates.getDefaults(),
             readDockerHostInfo(dockerSocketPath),
           ]);
           json(response, 200, {
-            templateSource: loaded.source,
-            traefikTemplate: loaded.template,
             defaults,
             dockerHost,
             dedicatedDataEnabled: Boolean(dataView),
@@ -971,10 +966,7 @@ export function createApp({
           throw new ServerCreationError('Server creation requires a JSON object body.', 400);
         }
 
-        const [loaded, savedDefaults] = await Promise.all([
-          loadTraefikTemplate(traefikTemplateFilePath),
-          serverTemplates.getDefaults(),
-        ]);
+        const savedDefaults = await serverTemplates.getDefaults();
         const spec = validateCreateServerRequest(body, savedDefaults);
 
         let inv = null;
@@ -993,7 +985,6 @@ export function createApp({
         const uid = typeof process.geteuid === 'function' ? process.geteuid() : null;
         const gid = typeof process.getegid === 'function' ? process.getegid() : null;
         const plan = buildServerContainerPlan(spec, {
-          template: loaded.template,
           hostRoot,
           uid: uid && uid > 0 ? uid : null,
           gid: gid !== null ? gid : null,
@@ -1068,16 +1059,7 @@ export function createApp({
             generateNewSave: spec.generateNewSave,
             rconEnabled: spec.rconEnabled,
             networkMode: spec.networkMode,
-            traefikEnabled: spec.traefikEnabled,
             autoAdopt: spec.autoAdopt,
-            traefik: {
-              domain: spec.traefik.domain,
-              network: spec.traefik.network,
-              udpEntrypointPrefix: spec.traefik.udpEntrypointPrefix,
-              routerNameTemplate: spec.traefik.routerNameTemplate,
-              serviceNameTemplate: spec.traefik.serviceNameTemplate,
-              extraLabels: spec.traefik.extraLabels,
-            },
           }, nowFn());
         }
 

@@ -8,7 +8,7 @@ It runs as an independent container alongside your Factorio server containers—
 
 ## Key Features
 
-- **Server creation & Traefik UDP templating**: Provision new stopped Factorio servers directly from the Web UI (or CLI/Compose template) with private `0700` data directories, loopback-only RCON, restart policy `no`, optional auto-adoption, mountable Traefik UDP label templates (`config/traefik-labels.template.json`), persistent saved defaults (`server-templates.json`), and live `docker-compose.yml` snippet previews.
+- **Server provisioning & DNS SRV helpers**: Provision new stopped Factorio servers directly from the Web UI (or CLI/Compose template) with private `0700` data directories, direct host UDP port publishing, loopback-only RCON, restart policy `no`, optional auto-adoption, persistent saved defaults (`server-templates.json`), default LAN host/IP connection hints, optional Public Server Address labels (`factorio-docker-manager.advertised-endpoint`), and live `docker-compose.yml` snippet previews.
 - **Discovery, explicit adoption & drift tracking**: Discovers Factorio containers (running and stopped), stores credential-free snapshots, detects configuration/mount/port drift, and requires explicit operator adoption and review.
 - **Verified ownership & lifecycle controls**: Start, graceful stop (with configurable grace period and force-kill detection), and verified restart—blocked automatically on drift, mount conflicts, port conflicts, or unresolved operations.
 - **Read-only saves listing & staged uploads**: Bounded metadata listing of `/factorio/saves` (using pinned Linux descriptors) plus structural ZIP validation and deterministic fixed-name next-start activation with protected backups and rollback.
@@ -25,7 +25,7 @@ It runs as an independent container alongside your Factorio server containers—
 ### Prerequisites
 
 - A **Linux host** with Docker and the Docker Compose plugin (`docker compose`)
-- A local `ext4`, `xfs`, or `btrfs` filesystem for the dedicated Factorio data directory
+- A local `ext4`, `xfs`, `btrfs`, or `zfs` filesystem for the dedicated Factorio data directory
 - Rootful Linux Docker daemon without user-namespace remapping (required for verified ownership checks)
 
 ### Quick Start (Prebuilt GHCR Image — No `.env` or Repo Clone Needed)
@@ -69,8 +69,6 @@ services:
     volumes:
       - /srv/factorio-data:/managed-data
       - /var/run/docker.sock:/var/run/docker.sock
-      # Optional: mount a custom Traefik label template directory (read-only)
-      # - ./config:/config:ro
 ```
 
 > **Security note:** Mounting `/var/run/docker.sock` grants effectively host-level Docker privileges. Keep the port bound to loopback (`127.0.0.1:3000:3000`), or place the manager behind a TLS reverse proxy with operator authentication enabled (see [Enabling Operator Authentication](#enabling-operator-authentication)).
@@ -113,12 +111,12 @@ git push origin v1.1.0
 
 #### Option A: From the Web UI (recommended)
 
-1. Click **Create Factorio server** in the dashboard.
+1. Click **Create Server** in the dashboard.
 2. Enter a server name (e.g. `world-a`), Factorio image (e.g. `factoriotools/factorio:stable`), and a unique UDP game port (`34197` for the first server, `34198` for the second, etc.).
 3. Choose **Fixed save name** (recommended for deterministic save selection and staged uploads) or **Load latest save**.
-4. Optionally enable **loopback RCON** (`127.0.0.1` only) and/or **Traefik UDP labels**.
-5. Check **Save Traefik & server settings as default template** (or click **Save defaults now**) so your domain, Traefik network, and image pre-fill automatically for every future server.
-6. Click **Preview (labels & Compose)** to check for port/name/directory conflicts and inspect the resolved Docker labels and `docker-compose.yml` snippet.
+4. Optionally enable **loopback RCON** (`127.0.0.1` only) and/or configure a **Public Server Address** (either a DNS SRV-backed FQDN without a port, or a direct `host:port`). Players on the same LAN can always use the shown Docker host name/IP and UDP port by default.
+5. Check **Save server settings as defaults when creating** (or click **Save as defaults**) so your preferred image, save mode, and network mode pre-fill automatically for future servers.
+6. Click **Preview Compose YAML** to check for port/name/directory conflicts and inspect the resolved `docker-compose.yml` snippet.
 7. Click **Create Server** to create `${DEDICATED_DATA_DIR}/<name>` (`0700`), create the stopped Factorio container (`restart: "no"`), and auto-adopt it.
 
 #### Option B: Via CLI script or Compose template
@@ -136,25 +134,19 @@ docker compose -f docker-compose.world-a.yml create
 
 Or copy [templates/factorio-server.compose.yml](templates/factorio-server.compose.yml) and adopt the container from the dashboard.
 
-### 4. Optional: Traefik UDP Labels & DNS SRV Setup
+### 4. Optional: Direct UDP Port Forwarding & DNS SRV Setup
 
-> **Important Traefik UDP constraint:** Factorio game traffic runs over raw **UDP** (`34197/udp`), not HTTP or TLS. Unlike HTTP (`Host` header) or TLS (`SNI`), raw UDP packets carry no DNS hostname—so **Traefik cannot multiplex multiple Factorio servers onto one UDP port by hostname alone**.
+Factorio multiplayer traffic uses raw **UDP** (`34197/udp` inside each container), so exposing each server directly on a unique host UDP port (`34197`, `34198`, ...) gives the lowest latency without proxy overhead:
 
-Instead:
-1. Define one dedicated UDP entrypoint per Factorio server in your Traefik static configuration (e.g. `factorio-34197: ":34197/udp"`, `factorio-34198: ":34198/udp"`).
-2. Enable **Traefik UDP labels** in the Create Server panel (or customize the mountable [config/traefik-labels.template.json](config/traefik-labels.template.json) mounted at `/config/traefik-labels.template.json`). The manager renders:
-   - `traefik.enable=true`
-   - `traefik.udp.routers.<router>.entrypoints=<udp-entrypoint>`
-   - `traefik.udp.routers.<router>.service=<service>`
-   - `traefik.udp.services.<service>.loadbalancer.server.port=34197`
-   - `factorio-docker-manager.advertised-endpoint=<hostname>:<public-port>` (optional non-secret metadata used by the dashboard's endpoint & DNS SRV advisories)
-3. Optionally publish a DNS `SRV` record so players can connect by hostname without typing a port number:
+1. Forward each server's **UDP** port (`34197/udp`, `34198/udp`, ...) on your router to your Docker host's LAN IP.
+2. Optionally publish a DNS `SRV` record so players can connect by hostname without typing a port number (remember the trailing dot on the target host in DNS providers such as dynv6):
    ```dns
    _factorio._udp.world-a.example.com. 300 IN SRV 0 5 34197 gamehost.example.com.
    _factorio._udp.world-b.example.com. 300 IN SRV 0 5 34198 gamehost.example.com.
    ```
+3. In **Create Server** (or container labels), optionally set the public address label (`factorio-docker-manager.advertised-endpoint`) to either `world-a.example.com` (SRV, no port) or `gamehost.example.com:34198` (direct `host:port`) so the dashboard displays copy-ready connect addresses alongside the host LAN IP/hostname.
 
-For exposing the **manager Web UI/API** itself over HTTPS, standard Traefik HTTP/HTTPS routers work normally—always enable operator authentication and `COOKIE_SECURE=true` before exposing it off-loopback.
+For exposing the **manager Web UI/API** itself over HTTPS, you can place a TLS reverse proxy (such as Traefik, Caddy, or Nginx) in front of port `3000/tcp`—always enable operator authentication (`AUTH_REQUIRED=true`) and `COOKIE_SECURE=true` before exposing it off-loopback.
 
 ---
 

@@ -5,11 +5,9 @@
 #   mkdir -p "${DEDICATED_DATA_DIR}/${SERVER_NAME}"/{saves,config,mods}
 #   chmod 700 "${DEDICATED_DATA_DIR}/${SERVER_NAME}"
 #
-# Note on Traefik UDP routing:
-#   Factorio game traffic is raw UDP (not HTTP/TLS), so Traefik cannot route by
-#   hostname alone. Each server needs its own unique host UDP port (or dedicated
-#   Traefik UDP entrypoint) and optional DNS SRV record:
-#     _factorio._udp.<hostname> 300 IN SRV 0 5 <GAME_PORT> <target-host>.
+# Players on your LAN can connect via <docker-host>:<GAME_PORT>.
+# For a custom domain without typing a port, configure a DNS SRV record:
+#   _factorio._udp.<fqdn> 300 IN SRV 0 5 <GAME_PORT> <target-host>.
 
 services:
   factorio:
@@ -28,16 +26,6 @@ services:
       GENERATE_NEW_SAVE: "${GENERATE_NEW_SAVE:-false}"
     volumes:
       - "${DEDICATED_DATA_DIR:?Set DEDICATED_DATA_DIR}/${SERVER_NAME}:/factorio:rw"
-    # Optional Traefik UDP labels (uncomment and attach to your Traefik network):
+    # Optional public address metadata (SRV FQDN without port, or direct host:port):
     # labels:
-    #   traefik.enable: "true"
-    #   traefik.udp.routers.factorio-${SERVER_NAME}.entrypoints: "factorio-${GAME_PORT:-34197}"
-    #   traefik.udp.routers.factorio-${SERVER_NAME}.service: "factorio-${SERVER_NAME}"
-    #   traefik.udp.services.factorio-${SERVER_NAME}.loadbalancer.server.port: "34197"
-    #   factorio-docker-manager.advertised-endpoint: "${SERVER_HOSTNAME:-world.example.com}:${GAME_PORT:-34197}"
-    # networks:
-    #   - traefik-public
-
-# networks:
-#   traefik-public:
-#     external: true
+    #   factorio-docker-manager.advertised-endpoint: "${PUBLIC_ENDPOINT:-world.example.com}"
