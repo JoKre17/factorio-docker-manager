@@ -994,6 +994,7 @@ export function createApp({
           view: dataView,
           hostRoot,
           selfId: inv?.ownershipContext?.self?.Id ?? null,
+          self: inv?.ownershipContext?.self ?? null,
           containers: inv?.containers ?? [],
           networkProfiles: inv?.networkProfiles ?? new Map(),
           registrations: storedRegistrations,

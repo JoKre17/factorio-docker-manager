@@ -35,7 +35,11 @@ export function driftFor(server, registration) {
   return changes;
 }
 
-function overlaps(a, b) {
+/**
+ * Check whether two normalized POSIX host paths overlap (equal or ancestor/descendant).
+ */
+export function overlaps(a, b) {
+  if (!a || !b) return false;
   return a === b || a.startsWith(`${b === '/' ? '' : b}/`) || b.startsWith(`${a === '/' ? '' : a}/`);
 }
 
@@ -48,7 +52,10 @@ function comparablePath(path) {
   return path === '/' || cleanAbsolute(path);
 }
 
-function dockerMount(mount) {
+/**
+ * Normalize a raw Docker mount object into internal ownership/conflict fields.
+ */
+export function dockerMount(mount) {
   return { type: mount?.Type, source: mount?.Source, destination: mount?.Destination,
     readWrite: mount?.RW, name: mount?.Name ?? null };
 }
@@ -74,20 +81,95 @@ function containerNameOf(container) {
   return cleaned || null;
 }
 
+const MANAGER_IMAGE_SOURCE = 'https://github.com/JoKre17/factorio-docker-manager';
+const FACTORIO_IMAGE_RE = /^(?:(?:docker\.io|index\.docker\.io)\/)?factoriotools\/factorio(?::[^/\s]+|@sha256:[a-f0-9]{64})?$/i;
+const MANAGER_IMAGE_RE = /(?:^|\/)factorio-(?:docker|server)-manager(?::|@|$)/i;
+
+function containerLabelsOf(container) {
+  if (container?.Labels && typeof container.Labels === 'object' && !Array.isArray(container.Labels)) {
+    return container.Labels;
+  }
+  if (container?.Config?.Labels && typeof container.Config.Labels === 'object' && !Array.isArray(container.Config.Labels)) {
+    return container.Config.Labels;
+  }
+  return {};
+}
+
+function containerStateOf(container) {
+  if (typeof container?.State === 'string' && container.State) return container.State;
+  if (typeof container?.State?.Status === 'string' && container.State.Status) return container.State.Status;
+  return null;
+}
+
+function isFactorioServerContainer(container) {
+  const labels = containerLabelsOf(container);
+  const image = typeof container?.Image === 'string' ? container.Image
+    : (typeof container?.Config?.Image === 'string' ? container.Config.Image : '');
+  return FACTORIO_IMAGE_RE.test(image)
+    || FACTORIO_IMAGE_RE.test(labels['factorio-docker-manager.managed-image'] ?? '')
+    || typeof labels['factorio.version'] === 'string';
+}
+
 function isPreviousManagerSwarmTask(container, self) {
   const selfServiceId = typeof self?.Config?.Labels?.['com.docker.swarm.service.id'] === 'string'
     ? self.Config.Labels['com.docker.swarm.service.id'] : '';
-  const otherServiceId = typeof container?.Labels?.['com.docker.swarm.service.id'] === 'string'
-    ? container.Labels['com.docker.swarm.service.id'] : '';
+  const otherServiceId = typeof containerLabelsOf(container)['com.docker.swarm.service.id'] === 'string'
+    ? containerLabelsOf(container)['com.docker.swarm.service.id'] : '';
+  const state = containerStateOf(container);
   return Boolean(selfServiceId && otherServiceId === selfServiceId
     && container?.Id && container.Id !== self?.Id
-    && container?.State !== 'running');
+    && state !== 'running');
 }
 
-function describeContainer(container, self = null) {
+/**
+ * Identify stopped (`exited` or `dead`) previous instances of this manager container
+ * left behind across Swarm rollouts, Compose recreations, or container restarts.
+ */
+export function isPreviousManagerContainer(container, self = null, { selfId = null } = {}) {
+  const effectiveSelfId = self?.Id ?? selfId;
+  if (!container?.Id || !effectiveSelfId || container.Id === effectiveSelfId) return false;
+  const state = containerStateOf(container);
+  if (!['exited', 'dead'].includes(state)) return false;
+  if (isFactorioServerContainer(container)) return false;
+
+  if (self && isPreviousManagerSwarmTask(container, self)) return true;
+
+  const selfLabels = containerLabelsOf(self);
+  const otherLabels = containerLabelsOf(container);
+  const selfProject = typeof selfLabels['com.docker.compose.project'] === 'string' ? selfLabels['com.docker.compose.project'] : '';
+  const selfService = typeof selfLabels['com.docker.compose.service'] === 'string' ? selfLabels['com.docker.compose.service'] : '';
+  if (selfProject && selfService
+    && otherLabels['com.docker.compose.project'] === selfProject
+    && otherLabels['com.docker.compose.service'] === selfService
+    && otherLabels['com.docker.compose.oneoff'] !== 'True') {
+    return true;
+  }
+
+  const otherSource = typeof otherLabels['org.opencontainers.image.source'] === 'string'
+    ? otherLabels['org.opencontainers.image.source'].trim().toLowerCase() : '';
+  const selfSource = typeof selfLabels['org.opencontainers.image.source'] === 'string'
+    ? selfLabels['org.opencontainers.image.source'].trim().toLowerCase() : '';
+  if (otherSource && (otherSource === MANAGER_IMAGE_SOURCE.toLowerCase() || (selfSource && otherSource === selfSource))) {
+    return true;
+  }
+
+  const otherImage = typeof container?.Image === 'string' ? container.Image
+    : (typeof container?.Config?.Image === 'string' ? container.Config.Image : '');
+  const selfConfigImage = typeof self?.Config?.Image === 'string' ? self.Config.Image : '';
+  if (selfConfigImage && otherImage && otherImage === selfConfigImage) return true;
+  if (typeof self?.Image === 'string' && self.Image && container?.ImageID === self.Image) return true;
+  if (otherImage && MANAGER_IMAGE_RE.test(otherImage)) return true;
+
+  return false;
+}
+
+/**
+ * Format human-readable container identity metadata for conflict and verification diagnostics.
+ */
+export function describeContainer(container, self = null) {
   const id = typeof container?.Id === 'string' && container.Id.length >= 12 ? container.Id.slice(0, 12) : null;
   const name = containerNameOf(container);
-  const state = typeof container?.State === 'string' && container.State ? container.State : null;
+  const state = containerStateOf(container);
   const isPreviousManagerTask = self ? isPreviousManagerSwarmTask(container, self) : false;
   const metaParts = [id, state].filter(Boolean);
   let label = name ? `Container "${name}"` : (id ? `Container ${id}` : 'Another container');
@@ -97,7 +179,10 @@ function describeContainer(container, self = null) {
   return { id, name, state, isPreviousManagerTask, label };
 }
 
-function describeMount(mount) {
+/**
+ * Format a normalized mount into a concise human-readable description.
+ */
+export function describeMount(mount) {
   const dest = mount?.destination ?? '?';
   if (mount?.type === 'volume') return `volume "${mount.name || 'unnamed'}" -> ${dest}`;
   if (mount?.type === 'bind') return `bind "${mount.source ?? '?'}" -> ${dest}`;
@@ -673,8 +758,7 @@ export async function ownershipFor(server, containers, context = null) {
           hint: 'Inspect this container with docker inspect to verify its mount destination and read/write flags.',
         });
       }
-      const isManagerContainer = container.Id === self?.Id
-        || (containerMeta.isPreviousManagerTask && ['exited', 'dead'].includes(container.State));
+      const isManagerContainer = container.Id === self?.Id || isPreviousManagerContainer(container, self);
       if (isManagerContainer && selfMappingValid && other.destination === view && same(other, dataMounts[0])) continue;
       if (other.type === 'tmpfs') continue;
       const otherMountMeta = {

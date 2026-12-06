@@ -8,6 +8,7 @@ import { createApp } from '../src/server.js';
 import { hashPassword } from '../src/security.js';
 import {
   buildServerContainerPlan,
+  checkServerCreationConflicts,
   renderFactorioCompose,
   ServerCreationError,
   validateCreateServerRequest,
@@ -683,4 +684,188 @@ test('POST /api/servers/create auto-pulls missing Factorio image and fails close
       await rm(dir, { recursive: true, force: true });
     }
   }
+});
+
+test('server creation ignores stopped previous manager containers while blocking stopped Factorio, unrelated, and running duplicate manager containers', { skip: process.getuid() === 0 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'fdm-prev-mgr-'));
+  const view = join(dir, 'data');
+  await mkdir(view, { mode: 0o700 });
+  const socketPath = join(dir, 'docker.sock');
+  const stateFilePath = join(view, '.manager', 'registrations.json');
+  const selfId = 'f'.repeat(64);
+  const readMountInfo = async () => `10 1 8:1 / ${view} rw - ext4 /dev/sda1 rw\n`;
+
+  const initialContainers = [
+    // Stopped previous manager Swarm task (e.g. from earlier service deployment)
+    {
+      Id: `22a31b256b3a${'0'.repeat(52)}`,
+      Name: '/factorio-manager_manager.1.old1',
+      Image: 'sha256:8888888888888888888888888888888888888888888888888888888888888888',
+      Config: {
+        Image: 'ghcr.io/jokre17/factorio-docker-manager:main',
+        Labels: {
+          'com.docker.swarm.service.id': 'swarm-mgr-svc-1',
+          'org.opencontainers.image.source': 'https://github.com/JoKre17/factorio-docker-manager',
+        },
+        Env: [],
+        Cmd: null,
+      },
+      State: { Status: 'exited', Running: false, ExitCode: 0, StartedAt: '2026-01-01T00:00:00Z', FinishedAt: '2026-01-02T00:00:00Z' },
+      HostConfig: { NetworkMode: 'bridge', RestartPolicy: { Name: 'no', MaximumRetryCount: 0 }, PortBindings: {} },
+      NetworkSettings: { Ports: {} },
+      Mounts: [{ Type: 'bind', Source: view, Destination: view, RW: true }],
+    },
+    // Stopped previous non-Swarm manager container left behind after restart/recreate
+    {
+      Id: `e7e9a9f284e5${'0'.repeat(52)}`,
+      Name: '/factorio-docker-manager-prev',
+      Image: 'sha256:7777777777777777777777777777777777777777777777777777777777777777',
+      Config: {
+        Image: 'ghcr.io/jokre17/factorio-docker-manager:v1.0.0',
+        Labels: {
+          'org.opencontainers.image.source': 'https://github.com/JoKre17/factorio-docker-manager',
+        },
+        Env: [],
+        Cmd: null,
+      },
+      State: { Status: 'exited', Running: false, ExitCode: 0, StartedAt: '2026-01-02T00:00:00Z', FinishedAt: '2026-01-03T00:00:00Z' },
+      HostConfig: { NetworkMode: 'bridge', RestartPolicy: { Name: 'no', MaximumRetryCount: 0 }, PortBindings: {} },
+      NetworkSettings: { Ports: {} },
+      Mounts: [{ Type: 'bind', Source: view, Destination: view, RW: true }],
+    },
+  ];
+
+  const fakeDocker = createFakeDocker({ selfId, hostRoot: view, view, initialContainers });
+  let app;
+  try {
+    await listenServer(fakeDocker.server, socketPath);
+    app = createApp({ dockerSocketPath: socketPath, stateFilePath, dataView: view, selfId, readMountInfo });
+    const port = await listenServer(app);
+
+    const preview = await requestHttp(port, {
+      method: 'POST',
+      path: '/api/servers/create-preview',
+      headers: { 'Content-Type': 'application/json' },
+      body: { name: 'factorio_savegame_demo', gamePort: 34210 },
+    });
+    assert.equal(preview.status, 200);
+    assert.equal(preview.json.valid, true);
+    assert.deepEqual(preview.json.conflicts, []);
+
+    const created = await requestHttp(port, {
+      method: 'POST',
+      path: '/api/servers/create',
+      headers: { 'Content-Type': 'application/json' },
+      body: { name: 'factorio_savegame_demo', gamePort: 34210, autoAdopt: true },
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.json.adopted, true);
+  } finally {
+    if (app) await closeServer(app);
+    await closeServer(fakeDocker.server);
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // Unit-level verification of non-exempt cases with checkServerCreationConflicts.
+  const plan = buildServerContainerPlan(validateCreateServerRequest({ name: 'demo', gamePort: 34211 }), {
+    hostRoot: '/host-data',
+    uid: 1000,
+    gid: 1000,
+  });
+  const self = {
+    Id: selfId,
+    Image: 'sha256:mgr',
+    Config: {
+      Image: 'ghcr.io/jokre17/factorio-docker-manager:main',
+      Labels: {
+        'com.docker.swarm.service.id': 'swarm-svc',
+        'org.opencontainers.image.source': 'https://github.com/JoKre17/factorio-docker-manager',
+      },
+    },
+    Mounts: [{ Type: 'bind', Source: '/host-data', Destination: '/managed-data', RW: true }],
+  };
+
+  // Stopped Factorio container mounting /host-data/demo must still conflict and include name + state.
+  const factorioConflicts = await checkServerCreationConflicts(plan, {
+    view: '/managed-data',
+    hostRoot: '/host-data',
+    selfId,
+    self,
+    containers: [
+      {
+        Id: `111111111111${'0'.repeat(52)}`,
+        Names: ['/factorio-demo-old'],
+        Image: 'factoriotools/factorio:stable',
+        State: 'exited',
+        Labels: {},
+        Mounts: [{ Type: 'bind', Source: '/host-data/demo', Destination: '/factorio', RW: true }],
+      },
+    ],
+  });
+  assert.equal(factorioConflicts.length, 1);
+  assert.match(factorioConflicts[0], /factorio-demo-old/);
+  assert.match(factorioConflicts[0], /exited/);
+  assert.match(factorioConflicts[0], /111111111111/);
+
+  // Stopped unrelated container mounting /host-data must still conflict and include name + state.
+  const unrelatedConflicts = await checkServerCreationConflicts(plan, {
+    view: '/managed-data',
+    hostRoot: '/host-data',
+    selfId,
+    self,
+    containers: [
+      {
+        Id: `222222222222${'0'.repeat(52)}`,
+        Names: ['/backup-job'],
+        Image: 'alpine:latest',
+        State: 'exited',
+        Labels: {},
+        Mounts: [{ Type: 'bind', Source: '/host-data', Destination: '/backup', RW: true }],
+      },
+    ],
+  });
+  assert.equal(unrelatedConflicts.length, 1);
+  assert.match(unrelatedConflicts[0], /backup-job/);
+  assert.match(unrelatedConflicts[0], /exited/);
+
+  // Running duplicate manager container must still conflict.
+  const runningDupConflicts = await checkServerCreationConflicts(plan, {
+    view: '/managed-data',
+    hostRoot: '/host-data',
+    selfId,
+    self,
+    containers: [
+      {
+        Id: `333333333333${'0'.repeat(52)}`,
+        Names: ['/factorio-manager-dup'],
+        Image: 'ghcr.io/jokre17/factorio-docker-manager:main',
+        State: 'running',
+        Labels: { 'org.opencontainers.image.source': 'https://github.com/JoKre17/factorio-docker-manager' },
+        Mounts: [{ Type: 'bind', Source: '/host-data', Destination: '/managed-data', RW: true }],
+      },
+    ],
+  });
+  assert.equal(runningDupConflicts.length, 1);
+  assert.match(runningDupConflicts[0], /factorio-manager-dup/);
+  assert.match(runningDupConflicts[0], /running/);
+
+  // Stopped previous manager container with a non-view overlapping mount must still conflict.
+  const extraMountConflicts = await checkServerCreationConflicts(plan, {
+    view: '/managed-data',
+    hostRoot: '/host-data',
+    selfId,
+    self,
+    containers: [
+      {
+        Id: `444444444444${'0'.repeat(52)}`,
+        Names: ['/factorio-manager-old'],
+        Image: 'ghcr.io/jokre17/factorio-docker-manager:main',
+        State: 'exited',
+        Labels: { 'org.opencontainers.image.source': 'https://github.com/JoKre17/factorio-docker-manager' },
+        Mounts: [{ Type: 'bind', Source: '/host-data/demo', Destination: '/other', RW: true }],
+      },
+    ],
+  });
+  assert.equal(extraMountConflicts.length, 1);
+  assert.match(extraMountConflicts[0], /factorio-manager-old/);
 });

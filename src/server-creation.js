@@ -2,6 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
 import { detectPortConflicts, extractContainerNetworking } from './networking.js';
+import {
+  describeContainer,
+  describeMount,
+  dockerMount,
+  isPreviousManagerContainer,
+  overlaps,
+} from './safety.js';
 
 const FACTORIO_IMAGE_RE = /^(?:(?:docker\.io|index\.docker\.io)\/)?factoriotools\/factorio(?::[^/\s]+|@sha256:[a-f0-9]{64})?$/i;
 const SERVER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -417,15 +424,11 @@ export function renderFactorioCompose(plan) {
   return `${lines.join('\n')}\n`;
 }
 
-function pathsOverlap(a, b) {
-  if (!a || !b) return false;
-  return a === b || a.startsWith(`${b === '/' ? '' : b}/`) || b.startsWith(`${a === '/' ? '' : a}/`);
-}
-
 export async function checkServerCreationConflicts(plan, {
   view = null,
   hostRoot = null,
   selfId = null,
+  self = null,
   containers = [],
   networkProfiles = new Map(),
   registrations = [],
@@ -450,23 +453,35 @@ export async function checkServerCreationConflicts(plan, {
     }
   }
 
+  const effectiveSelfId = self?.Id ?? selfId;
+  const normalizedView = typeof view === 'string' && view ? posix.normalize(view) : null;
   const targetHostDir = hostRoot ? posix.normalize(`${hostRoot}/${plan.name}`) : null;
   const normalizedHostRoot = hostRoot ? posix.normalize(hostRoot) : null;
   for (const container of containers) {
+    const containerMeta = describeContainer(container, self);
     const names = Array.isArray(container?.Names) ? container.Names.map((n) => String(n).replace(/^\//, '')) : [];
     if (names.includes(plan.containerName)) {
-      conflicts.push(`Docker container "${plan.containerName}" already exists (${String(container.Id || '').slice(0, 12)}).`);
+      const details = [containerMeta.id, containerMeta.state].filter(Boolean).join(', ');
+      conflicts.push(`Docker container "${plan.containerName}" already exists${details ? ` (${details})` : ''}.`);
     }
+    const isManagerContainer = Boolean(
+      (effectiveSelfId && container?.Id === effectiveSelfId)
+      || isPreviousManagerContainer(container, self, { selfId: effectiveSelfId }),
+    );
     if (targetHostDir && Array.isArray(container?.Mounts)) {
       for (const mount of container.Mounts) {
         if (mount?.Type !== 'bind' || typeof mount.Source !== 'string') continue;
         const normalizedSource = posix.normalize(mount.Source);
-        // Skip the manager container's own dedicated-data-root bind mount.
-        if (selfId && container.Id === selfId && mount.Destination === view && normalizedSource === normalizedHostRoot) {
+        const normalizedDest = typeof mount.Destination === 'string' ? posix.normalize(mount.Destination) : null;
+        // Skip the current or stopped previous manager container's own dedicated-data-root bind mount.
+        if (isManagerContainer && normalizedView && normalizedHostRoot
+          && normalizedDest === normalizedView && normalizedSource === normalizedHostRoot) {
           continue;
         }
-        if (pathsOverlap(normalizedSource, targetHostDir)) {
-          conflicts.push(`Host data path "${targetHostDir}" overlaps an existing mount on container ${String(container.Id || '').slice(0, 12)}.`);
+        if (overlaps(normalizedSource, targetHostDir)) {
+          conflicts.push(
+            `Host data path "${targetHostDir}" overlaps an existing mount (${describeMount(dockerMount(mount))}) on ${containerMeta.label}.`,
+          );
         }
       }
     }

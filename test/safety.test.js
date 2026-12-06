@@ -346,3 +346,55 @@ test('allows disjoint mounts on other containers and exited manager Swarm tasks 
   });
   assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
 });
+
+test('allows stopped previous non-Swarm manager containers while blocking running duplicates and stopped non-manager containers', { skip: process.getuid() === 0 }, async (t) => {
+  const { view, server, containers, context } = await fixture(t);
+  context.self.Image = 'sha256:managerold';
+  context.self.Config.Image = 'ghcr.io/jokre17/factorio-docker-manager:main';
+  context.self.Config.Labels = {
+    'com.docker.compose.project': 'factorio-docker-manager',
+    'com.docker.compose.service': 'manager',
+    'org.opencontainers.image.source': 'https://github.com/JoKre17/factorio-docker-manager',
+  };
+
+  // Exited previous manager container restarted via docker run / Compose / Portainer.
+  const exitedManager = {
+    Id: `22a31b256b3a${'0'.repeat(52)}`,
+    Names: ['/factorio-docker-manager-old'],
+    Image: 'ghcr.io/jokre17/factorio-docker-manager:v1.0.0',
+    State: 'exited',
+    Labels: { 'org.opencontainers.image.source': 'https://github.com/JoKre17/factorio-docker-manager' },
+    Mounts: [{ Type: 'bind', Source: '/host-data', Destination: view, RW: true }],
+  };
+  const deadComposeManager = {
+    Id: `e7e9a9f284e5${'0'.repeat(52)}`,
+    Names: ['/factorio-docker-manager-prev'],
+    Image: 'custom-image:latest',
+    State: 'dead',
+    Labels: {
+      'com.docker.compose.project': 'factorio-docker-manager',
+      'com.docker.compose.service': 'manager',
+    },
+    Mounts: [{ Type: 'bind', Source: '/host-data', Destination: view, RW: true }],
+  };
+  containers.push(exitedManager, deadComposeManager);
+  assert.equal((await ownershipFor(server, containers, context)).status, 'verified');
+
+  // A running duplicate manager container is NOT exempted.
+  exitedManager.State = 'running';
+  assert.equal((await ownershipFor(server, containers, context)).status, 'conflict');
+  exitedManager.State = 'exited';
+
+  // An exited unrelated container mounting the data root is NOT exempted.
+  containers.push({
+    Id: `333333333333${'0'.repeat(52)}`,
+    Names: ['/old-backup'],
+    Image: 'alpine:latest',
+    State: 'exited',
+    Labels: {},
+    Mounts: [{ Type: 'bind', Source: '/host-data', Destination: '/backup', RW: true }],
+  });
+  const unrelatedConflict = await ownershipFor(server, containers, context);
+  assert.equal(unrelatedConflict.status, 'conflict');
+  assert.ok(unrelatedConflict.conflicts.some((c) => /old-backup/.test(c) && /exited/.test(c)));
+});
