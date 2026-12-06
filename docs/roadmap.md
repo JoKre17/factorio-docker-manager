@@ -441,3 +441,40 @@ Automate Factorio image patch tracking and recoverable server upgrades:
 auto-upgrade, container recreation, post-upgrade health/log verification, and
 automatic image downgrade + pre-upgrade backup restore are verified in unit and
 isolated Docker tests with zero silent data loss.
+
+### Phase 5 (Feature 18): Live save snapshots, tiered retention, RCON networking & unified timeline
+
+**Prerequisites:** 6, 7, 11, 12, 14, 15 and 17.
+
+**Status: planned** — detailed implementation plan in
+[feature-18-save-management-and-timeline](feature-18-save-management-and-timeline.md).
+
+Expand save management, RCON reachability, retention granularity, and operator
+visibility without introducing extra game pauses or breaking fail-closed safety:
+
+- **Default RCON provisioning & shared internal Docker network:** enable
+  loopback/private RCON by default during server provisioning and support an
+  `internal: true` Docker bridge network (`RCON_DOCKER_NETWORK`) shared between
+  the manager container and Factorio containers (fixing multi-network handling
+  in `recreateManagedContainer` and non-retry after command send in `rcon.js`).
+- **Passive live save capture & explicit named RCON saves:** watch
+  `/factorio/saves/` via pinned descriptors with a 30 s settle window,
+  SHA-256 deduplication, and ZIP validation to archive autosaves into
+  `.manager/save-snapshots/<serverId>/` with zero extra game pauses; extend
+  `/rcon/save` (`/server-save`, never achievement-disabling `/c`) to support
+  operator-named, optionally pinned milestone snapshots.
+- **Multi-tier sub-daily retention & opt-in auto-pruning:** extend retention
+  policies with count-in-window and sub-daily bucket tiers (e.g., 30 in 24 h,
+  12/day for 7 days, 1/day for 30 days), safe `maxTotalBytes` eviction, and
+  lock-aware automatic pruning while keeping protected and newest-usable
+  invariants fail-closed.
+- **1-click snapshot reload & unified timeline UI:** add `activate-snapshot`
+  (supporting both fixed `SAVE_NAME` and `LOAD_LATEST_SAVE=true` modes with
+  protected pre-change backups and explicit rollback) and a chronological server
+  timeline combining lifecycle events, config/mod changes, backups, live saves,
+  and captured snapshots.
+
+**Done when:** passive autosave capture, named RCON live saves, multi-tier
+retention/auto-pruning, fixed/latest snapshot activation with rollback, shared
+internal RCON networking, and the unified timeline UI pass unit, SPA build, and
+isolated Docker integration tests.
